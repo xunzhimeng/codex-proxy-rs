@@ -534,7 +534,7 @@ fn inspect_responses_video_read_distinguishes_client_native_and_staged_modes() {
     assert!(inspect_responses_video_read(&missing_tool).is_err());
 
     // tool_choice: "none" must fail closed.
-    let mut choice_none = staged_server.clone();
+    let mut choice_none = staged_server;
     choice_none.insert("tool_choice".to_owned(), Value::String("none".to_owned()));
     assert!(inspect_responses_video_read(&choice_none).is_err());
 }
