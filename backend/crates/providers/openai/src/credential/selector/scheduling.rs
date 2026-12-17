@@ -72,6 +72,8 @@ pub(crate) struct GenerationConstraints<'a> {
     pub requires_websocket: bool,
     pub guardian: bool,
     pub daybreak: Option<Daybreak>,
+    pub pinned_account_override: Option<&'a ProviderAccountId>,
+    pub require_oauth_only: bool,
 }
 
 struct CredentialSelectionInput<'a> {
@@ -85,6 +87,10 @@ struct CredentialSelectionInput<'a> {
     session_affinity_observation: Option<&'a CodexSessionAffinity>,
     /// Codex Guardian 自动审批请求；仅在配置独立额度时使用审批容量池
     guardian: bool,
+    /// 文件归属钉住的账号覆盖；与请求自带 required/continuation 冲突时必须拒绝
+    pinned_account_override: Option<&'a ProviderAccountId>,
+    /// 仅允许选择 Codex OAuth 账号（例如服务端暂存视频桥接）
+    require_oauth_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +292,7 @@ impl<'a> AccountConstraints<'a> {
         attempt: &'a AttemptContext,
         provider: &ProviderKind,
         model: CodexSelectionModel<'a>,
+        pinned_account_override: Option<&'a ProviderAccountId>,
     ) -> Result<Self, CredentialSelectionError> {
         let continuation_account = match attempt.continuation_attempt() {
             ContinuationAttempt::Native => attempt
@@ -305,17 +312,24 @@ impl<'a> AccountConstraints<'a> {
             CodexSelectionModel::Video(_, owner) => owner,
             _ => None,
         };
+        let existing_pin = attempt
+            .required_account()
+            .or(continuation_account)
+            .or(file_account);
         if attempt
             .required_account()
             .zip(continuation_account.or(file_account))
             .is_some_and(|(required, owner)| required != owner)
+            || existing_pin
+                .zip(pinned_account_override)
+                .is_some_and(|(existing, override_id)| existing != override_id)
         {
             return Err(CredentialSelectionError::NoEligibleCredential);
         }
         Ok(Self {
             attempt,
             continuation_account,
-            file_account,
+            file_account: file_account.or(pinned_account_override),
         })
     }
 
@@ -399,6 +413,8 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity_key,
             session_affinity_observation: None,
             guardian: false,
+            pinned_account_override: None,
+            require_oauth_only: false,
         };
         self.select_inner(
             &input,
@@ -458,6 +474,8 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity_key,
             session_affinity_observation: constraints.session_affinity,
             guardian: constraints.guardian,
+            pinned_account_override: constraints.pinned_account_override,
+            require_oauth_only: constraints.require_oauth_only,
         };
         self.select_inner(
             &input,
@@ -534,6 +552,8 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity.map(CodexSessionAffinity::key),
             session_affinity_observation: request.session_affinity,
             guardian: false,
+            pinned_account_override: None,
+            require_oauth_only: false,
         };
         self.select_inner(&input, None, request.model).await
     }
@@ -576,6 +596,7 @@ impl CodexCredentialSelector {
                 Err(CredentialSelectionError::QueueRejected(reason))
                     if !follow_only
                         && request.attempt.required_account().is_none()
+                        && request.pinned_account_override.is_none()
                         && matches!(
                             request.attempt.continuation_attempt(),
                             ContinuationAttempt::None
@@ -847,7 +868,12 @@ impl CodexCredentialSelector {
         } else {
             ProviderConcurrencyPool::Shared
         };
-        let constraints = AccountConstraints::resolve(request.attempt, &self.provider_kind, model)?;
+        let constraints = AccountConstraints::resolve(
+            request.attempt,
+            &self.provider_kind,
+            model,
+            request.pinned_account_override,
+        )?;
         let pinned_account = constraints.pinned_account();
         let requirements = CandidateRequirements {
             scope: request.attempt.account_scope().map(Arc::as_ref),
@@ -877,6 +903,7 @@ impl CodexCredentialSelector {
             (CodexSelectionModel::Requested(model), Some(scope))
                 if !diagnostic
                     && pinned_account.is_none()
+                    && !request.require_oauth_only
                     && binding_key.is_some()
                     && affinity_mode != AccountAffinity::Relaxed
                     && request.attempt.request_policy_context().is_none()
@@ -973,6 +1000,16 @@ impl CodexCredentialSelector {
                 .filter(|id| accounts.iter().any(|account| account.id() == *id));
             let (accounts, model_access_rejected) =
                 requirements.authorized_accounts(&self.provider_kind, accounts);
+            let accounts: Vec<_> = if request.require_oauth_only {
+                accounts
+                    .into_iter()
+                    .filter(|account| {
+                        account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH
+                    })
+                    .collect()
+            } else {
+                accounts
+            };
             let mut eligible = Vec::with_capacity(accounts.len());
             let catalog_snapshot = self
                 .catalog

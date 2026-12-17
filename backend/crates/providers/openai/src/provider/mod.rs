@@ -110,9 +110,11 @@ mod observation;
 mod resources;
 mod upstream_adapter;
 mod video;
+pub(crate) mod video_read;
 pub(crate) mod workers;
 pub(crate) use live::CodexLiveGateway;
 use resources::ResourceBindings;
+pub(crate) use video_read::{CodexFilesGateway, OpenAiFilesRegistry};
 
 use execution::{OpenAiContinuationScope, OpenAiSessionState, decode_openai_session_state};
 #[doc(hidden)]
@@ -157,6 +159,8 @@ pub struct CodexProvider {
     stream_max_retries: u32,
     resources: ResourceBindings,
     live_gateway: Option<Arc<CodexLiveGateway>>,
+    files_registry: Arc<OpenAiFilesRegistry>,
+    files_gateway: Option<Arc<CodexFilesGateway>>,
 }
 
 struct PreparedGenerateRequest {
@@ -371,6 +375,8 @@ impl CodexProvider {
             guardian_routing: guardian::GuardianRouting::default(),
             stream_max_retries,
             live_gateway: None,
+            files_registry: Arc::new(OpenAiFilesRegistry::default()),
+            files_gateway: None,
         })
     }
 
@@ -397,6 +403,17 @@ impl CodexProvider {
             self.client.clone(),
         ));
         self.live_gateway = Some(gateway);
+        self
+    }
+
+    /// 绑定 Files API 与服务端视频暂存支持：共享文件注册表 + 账号级 Files 网关
+    pub(crate) fn with_files_support(mut self, repository: CodexCredentialRepository) -> Self {
+        let gateway = Arc::new(CodexFilesGateway::new(
+            Arc::clone(&self.files_registry),
+            repository,
+            self.client.clone(),
+        ));
+        self.files_gateway = Some(gateway);
         self
     }
 }
@@ -582,6 +599,12 @@ impl Provider for CodexProvider {
         self.live_gateway
             .clone()
             .map(|gateway| gateway as Arc<dyn gateway_core::live::LiveGateway>)
+    }
+
+    fn files_gateway(&self) -> Option<Arc<dyn gateway_core::files::FilesGateway>> {
+        self.files_gateway
+            .clone()
+            .map(|gateway| gateway as Arc<dyn gateway_core::files::FilesGateway>)
     }
 
     fn catalog_generation(&self) -> ProviderCatalogGeneration {
@@ -833,16 +856,25 @@ impl Provider for CodexProvider {
             .and_then(|prepared| {
                 derive_cache_preference(&prepared.upstream, context.client_api_key_ref())
             });
+        let (pinned_file_account, require_oauth_for_video) =
+            if generate.protocol_payload().protocol() == OPENAI_PROTOCOL && !adapted {
+                let plan =
+                    video_read::inspect_responses_video_read(generate.protocol_payload().body())
+                        .map_err(video_read_invalid_request_error)?;
+                self.resolve_video_read_selection_constraints(&plan, context.client_api_key_ref())?
+            } else {
+                (None, false)
+            };
         let (selection_session_affinity, selection_cyber_policy_key, requires_websocket) =
             preselection.map_or(adapter_affinity.unwrap_or((None, None, false)), |prepared| {
-                let requires_websocket =
-                    transport_requirement(&prepared.upstream).requires_websocket()
+                let requires_websocket = !require_oauth_for_video
+                    && (transport_requirement(&prepared.upstream).requires_websocket()
                         || (context.continuation_attempt() == ContinuationAttempt::Native
                             && (prepared.previous_session.as_ref().is_some_and(|state| {
                                 state.continuation_scope
                                     == OpenAiContinuationScope::ConnectionLocal
                             }) || matches!(context.continuation(), Some(ContinuationBinding::Pinned(binding))
-                                    if binding.scope() == NativeContinuationScope::ConnectionLocal)));
+                                    if binding.scope() == NativeContinuationScope::ConnectionLocal))));
                 (
                     prepared.session_affinity,
                     prepared.cyber_policy_session_key,
@@ -900,6 +932,8 @@ impl Provider for CodexProvider {
                         requires_websocket,
                         guardian,
                         daybreak: generate.daybreak(),
+                        pinned_account_override: pinned_file_account.as_ref(),
+                        require_oauth_only: require_oauth_for_video,
                     },
                 )
                 .await
@@ -1091,4 +1125,73 @@ impl CodexProvider {
             )),
         }
     }
+
+    pub(super) fn resolve_video_read_selection_constraints(
+        &self,
+        plan: &video_read::ResponsesVideoReadPlan,
+        client_api_key_id: &gateway_core::policy::ClientApiKeyId,
+    ) -> Result<(Option<gateway_core::account::ProviderAccountId>, bool), ProviderError> {
+        match plan {
+            video_read::ResponsesVideoReadPlan::None => Ok((None, false)),
+            video_read::ResponsesVideoReadPlan::NativeFiles { file_ids } => {
+                let mut pinned: Option<gateway_core::account::ProviderAccountId> = None;
+                for file_id in file_ids {
+                    if let Some(account_id) = self
+                        .files_registry
+                        .lookup_upstream_file(file_id, client_api_key_id)
+                        .map_err(map_files_lookup_error)?
+                    {
+                        if let Some(existing) = &pinned
+                            && existing != &account_id
+                        {
+                            return Err(video_read_invalid_request_error(
+                                "Referenced files belong to different OpenAI accounts.",
+                            ));
+                        }
+                        pinned = Some(account_id);
+                    }
+                }
+                Ok((pinned, false))
+            }
+            video_read::ResponsesVideoReadPlan::StagedCodexBridge { file_id } => {
+                self.files_registry
+                    .get_staged_meta(file_id, client_api_key_id)
+                    .map_err(map_files_lookup_error)?;
+                Ok((None, true))
+            }
+        }
+    }
+}
+
+pub(super) fn video_read_invalid_request_error(message: &'static str) -> ProviderError {
+    provider_error(
+        ProviderErrorKind::InvalidRequest,
+        UpstreamSendState::NotSent,
+    )
+    .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+        message,
+        Some("invalid_video_read_request".to_owned()),
+        Some("invalid_request_error".to_owned()),
+    ))
+    .with_retry_prohibited()
+}
+
+pub(super) fn map_files_lookup_error(
+    error: gateway_core::files::FilesGatewayError,
+) -> ProviderError {
+    let kind = match error.kind() {
+        gateway_core::files::FilesGatewayErrorKind::Forbidden => {
+            ProviderErrorKind::PermissionDenied
+        }
+        gateway_core::files::FilesGatewayErrorKind::QuotaExceeded => ProviderErrorKind::RateLimited,
+        gateway_core::files::FilesGatewayErrorKind::Unsupported => ProviderErrorKind::Unsupported,
+        _ => ProviderErrorKind::InvalidRequest,
+    };
+    provider_error(kind, UpstreamSendState::NotSent)
+        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+            error.message(),
+            Some(error.kind().code().to_owned()),
+            Some(error.kind().error_type().to_owned()),
+        ))
+        .with_retry_prohibited()
 }

@@ -1026,6 +1026,14 @@ where
                     if let Some(observation) = event.take_observation() {
                         self.observe_response(observation);
                     }
+                    if let Some(metering) = event.take_metering() {
+                        self.observe_event(&GatewayEvent::Usage(metering.usage().clone()))
+                            .await;
+                        if let Some(cost) = metering.calculated_cost() {
+                            self.observe_event(&GatewayEvent::CalculatedCost(cost.clone()))
+                                .await;
+                        }
+                    }
                     for fact in event.canonical_facts() {
                         self.observation.observe_identity(fact);
                     }

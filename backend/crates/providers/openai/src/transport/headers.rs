@@ -17,7 +17,7 @@ use crate::profile::CodexWireProfile;
 
 /// 不透传下游携带的认证、账号及相关身份字段，避免影响网关选定的上游身份
 /// 上游需要的官方身份头由网关构造；这里也包含通用认证和 Cookie 字段
-pub(super) fn is_managed_identity_header(name: &str) -> bool {
+pub(in crate::transport) fn is_managed_identity_header(name: &str) -> bool {
     matches!(
         name,
         "authorization"

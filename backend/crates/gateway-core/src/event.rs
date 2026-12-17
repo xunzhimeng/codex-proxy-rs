@@ -805,6 +805,33 @@ pub enum GatewayEvent {
     Completed(ResponseMeta),
 }
 
+/// 仅供 Core 计费观测消费的内部用量与费用快照，不向客户端输出任何协议帧
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderMeteringObservation {
+    usage: Usage,
+    calculated_cost: Option<CalculatedCost>,
+}
+
+impl ProviderMeteringObservation {
+    #[must_use]
+    pub const fn new(usage: Usage, calculated_cost: Option<CalculatedCost>) -> Self {
+        Self {
+            usage,
+            calculated_cost,
+        }
+    }
+
+    #[must_use]
+    pub const fn usage(&self) -> &Usage {
+        &self.usage
+    }
+
+    #[must_use]
+    pub const fn calculated_cost(&self) -> Option<&CalculatedCost> {
+        self.calculated_cost.as_ref()
+    }
+}
+
 /// Provider 单个上游事件产生的事实与可选协议原生表达
 ///
 /// 一个值至少包含一个 canonical fact 或一条 wire event
@@ -815,6 +842,7 @@ pub struct ProviderEvent {
     canonical: Vec<GatewayEvent>,
     wire: Option<Box<ProtocolWireEvent>>,
     observation: Option<Box<ProviderResponseObservation>>,
+    metering: Option<Box<ProviderMeteringObservation>>,
     session_update: Option<Box<ProviderSessionState>>,
     reconnect_websocket: bool,
     middleware_transformed: bool,
@@ -830,6 +858,7 @@ impl ProviderEvent {
             canonical: vec![event],
             wire: None,
             observation: None,
+            metering: None,
             session_update: None,
             reconnect_websocket: false,
             middleware_transformed: false,
@@ -852,6 +881,7 @@ impl ProviderEvent {
             canonical: Vec::new(),
             wire: Some(Box::new(wire)),
             observation: None,
+            metering: None,
             session_update: None,
             reconnect_websocket: false,
             middleware_transformed: false,
@@ -867,6 +897,7 @@ impl ProviderEvent {
             canonical,
             wire: Some(Box::new(wire)),
             observation: None,
+            metering: None,
             session_update: None,
             reconnect_websocket: false,
             middleware_transformed: false,
@@ -882,6 +913,26 @@ impl ProviderEvent {
             canonical: Vec::new(),
             wire: None,
             observation: Some(Box::new(observation)),
+            metering: None,
+            session_update: None,
+            reconnect_websocket: false,
+            middleware_transformed: false,
+            replayable_prelude: false,
+            middleware_origin_wire: None,
+        }
+    }
+
+    /// 创建仅供 Core 计费与预算扣减消费的内部用量事件；不会向客户端交付任何帧
+    #[must_use]
+    pub fn metering(usage: Usage, calculated_cost: Option<CalculatedCost>) -> Self {
+        Self {
+            canonical: Vec::new(),
+            wire: None,
+            observation: None,
+            metering: Some(Box::new(ProviderMeteringObservation::new(
+                usage,
+                calculated_cost,
+            ))),
             session_update: None,
             reconnect_websocket: false,
             middleware_transformed: false,
@@ -993,6 +1044,12 @@ impl ProviderEvent {
     #[must_use]
     pub fn take_observation(&mut self) -> Option<ProviderResponseObservation> {
         self.observation.take().map(|observation| *observation)
+    }
+
+    /// 取出仅供 Core 计费消费的内部用量快照
+    #[must_use]
+    pub fn take_metering(&mut self) -> Option<ProviderMeteringObservation> {
+        self.metering.take().map(|metering| *metering)
     }
 
     /// 返回仅供 Core 持久化的响应观察

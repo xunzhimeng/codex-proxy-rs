@@ -485,6 +485,11 @@ pub trait ExecutionService: Send + Sync {
     fn live_gateway(&self) -> Option<Arc<dyn crate::live::LiveGateway>> {
         None
     }
+
+    /// 返回 Provider 注册表中首个声明 Files 能力的网关
+    fn files_gateway(&self) -> Option<Arc<dyn crate::files::FilesGateway>> {
+        None
+    }
 }
 
 /// 只验证 Client API Key 并返回稳定 Key ID，不产生请求使用事实
