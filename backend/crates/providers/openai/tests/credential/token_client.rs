@@ -557,19 +557,39 @@ async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
 }
 
 #[tokio::test]
-async fn unauthorized_should_back_off_even_with_a_recognized_refresh_code() {
-    let failure = refresh_failure(
+async fn unauthorized_with_recognized_refresh_code_or_deactivation_is_terminal() {
+    for (code, expected_message) in [
+        ("refresh_token_expired", "Refresh token expired."),
+        ("refresh_token_reused", "Refresh token already used."),
+        ("refresh_token_invalidated", "Refresh token invalidated."),
+    ] {
+        let body = format!(r#"{{"error":{{"code":"{code}","message":"{expected_message}"}}}}"#);
+        let failure = refresh_failure(401, &body).await;
+        let RefreshFailure::InvalidGrant { message, upstream } = failure else {
+            panic!("HTTP 401 with {code} must classify as terminal InvalidGrant");
+        };
+        assert_eq!(message.as_deref(), Some(expected_message));
+        let upstream = upstream.expect("complete upstream failure");
+        assert_eq!(upstream.status(), 401);
+        assert_eq!(upstream.code(), Some(code));
+    }
+
+    let banned = refresh_failure(
         401,
-        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
+        r#"{"error":{"code":"account_deactivated","message":"Your account has been deactivated."}}"#,
     )
     .await;
-
-    assert_transport_failure(
-        &failure,
-        401,
-        Some("Refresh token expired."),
-        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
+    let RefreshFailure::Banned { message, upstream } = banned else {
+        panic!("HTTP 401 with account deactivation message must classify as Banned");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("Your account has been deactivated.")
     );
+    assert_eq!(upstream.expect("complete upstream failure").status(), 401);
+
+    let generic_401 = refresh_failure(401, "").await;
+    assert_transport_failure(&generic_401, 401, None, "");
 }
 
 #[tokio::test]

@@ -809,17 +809,8 @@ fn classify_refresh_failure(status: StatusCode, body: &[u8]) -> RefreshFailure {
         .as_ref()
         .and_then(RefreshErrorResponse::code)
         .map(str::to_ascii_lowercase);
-    // 生产策略故意与官方 Codex 的“任意 401 立即终态”不同：
-    // 显式 401 先进入有界恢复退避，避免瞬时授权故障直接失效账号
-    if status == StatusCode::UNAUTHORIZED {
-        return RefreshFailure::Transport {
-            redacted: false,
-            source: None,
-            message,
-            upstream: upstream(),
-        };
-    }
-    // 非 401 响应仍与官方一致：三个明确的 RT 原因是永久失败
+    // 三个明确的 RT 失效码与账号停用提示（含 HTTP 401 响应）均为永久失败，
+    // 避免继续用已吊销/已复用的 RT 退避重试并反复请求上游鉴权端点
     if matches!(
         normalized_code.as_deref(),
         Some("refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated")
@@ -839,6 +830,7 @@ fn classify_refresh_failure(status: StatusCode, body: &[u8]) -> RefreshFailure {
             upstream: upstream(),
         };
     }
+    // 其余未给出明确终态原因的 401 与非 2xx 响应保留有界恢复退避
     RefreshFailure::Transport {
         redacted: false,
         source: None,

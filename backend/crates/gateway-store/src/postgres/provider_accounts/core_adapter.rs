@@ -125,6 +125,23 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .transpose()
     }
 
+    async fn find_account_by_upstream_identity(
+        &self,
+        provider: &ProviderKind,
+        upstream_user_id: &str,
+        upstream_account_id: Option<&str>,
+    ) -> Result<Option<CoreProviderAccount>, CoreStoreError> {
+        self.load_provider_account_summary_by_upstream_identity(
+            provider.as_str(),
+            upstream_user_id,
+            upstream_account_id,
+        )
+        .await
+        .map_err(core_store_error)?
+        .map(core_account_from_summary)
+        .transpose()
+    }
+
     async fn list_accounts(&self) -> Result<Vec<CoreProviderAccount>, CoreStoreError> {
         self.list_provider_accounts(None, true)
             .await

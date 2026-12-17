@@ -22,6 +22,7 @@ use crate::credential::{
     CodexCredentialCodec, CodexCredentialProfileService, CodexCredentialQuotaService,
     CodexOAuthAdmin, CompleteCodexOAuthAuthorization, CompletedCodexOAuthCredential,
     StartCodexOAuthAuthorization, oauth_owner_ref, parse_access_token_expiration,
+    parse_access_token_issued_at,
 };
 use crate::profile::{CodexDesktopReleaseStatus, CodexWireProfileState};
 use crate::transport::CodexWebSocketPool;
@@ -48,7 +49,7 @@ use gateway_admin::model::provider_credentials::{
 use gateway_admin::model::quota_forecast::QuotaForecastObservation;
 use gateway_admin::ports::provider::{ProviderAdmin, ProviderAdminError, ProviderAdminErrorKind};
 use gateway_core::account::{
-    CredentialRevision, LoadedCredential, NewProviderAccount, OpaqueProviderData,
+    CredentialRevision, CredentialState, LoadedCredential, NewProviderAccount, OpaqueProviderData,
     PlaintextCredential, ProviderAccount, ProviderAccountId, ProviderAccountStore,
 };
 use gateway_core::metering::Money;
@@ -59,6 +60,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 
 /// OpenAI 对终态 Admin port 的唯一实现
 pub(crate) struct OpenAiAdminProvider {
@@ -118,21 +120,36 @@ impl OpenAiAdminProvider {
             .ok_or_else(|| provider_admin_error(ProviderAdminErrorKind::NotFound))
     }
 
-    async fn preserve_existing_installation_id(
+    async fn reconcile_existing_account(
         &self,
         mut incoming: NewProviderAccount,
+        guard_stale_tokens: bool,
     ) -> Result<NewProviderAccount, ProviderAdminError> {
+        let Some(upstream_user_id) = incoming
+            .account
+            .upstream_user_id()
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return Ok(incoming);
+        };
         let Some(existing) = self
             .accounts
-            .get_account(incoming.account.id())
+            .find_account_by_upstream_identity(
+                incoming.account.provider(),
+                upstream_user_id,
+                incoming.account.upstream_account_id(),
+            )
             .await
             .map_err(map_store_error)?
         else {
             return Ok(incoming);
         };
+        // 认证类型不一致时跳过保留，避免因跨类型记录阻断正常导入
         if existing.provider() != incoming.account.provider()
-            || existing.upstream_user_id() != incoming.account.upstream_user_id()
-            || existing.upstream_account_id() != incoming.account.upstream_account_id()
+            || existing.authentication_kind() != incoming.account.authentication_kind()
+            || existing.upstream_user_id() != Some(upstream_user_id)
+            || existing.upstream_account_id().unwrap_or_default()
+                != incoming.account.upstream_account_id().unwrap_or_default()
         {
             return Ok(incoming);
         }
@@ -141,6 +158,26 @@ impl OpenAiAdminProvider {
             .load_current_credential(existing.id())
             .await
             .map_err(map_store_error)?;
+        if guard_stale_tokens
+            && matches!(
+                evaluate_stale_oauth_import(&current, &incoming)?,
+                StaleImportAction::KeepStoredSecret
+            )
+        {
+            incoming.credential = CodexCredentialCodec::preserve_existing_oauth_secret(
+                &incoming.credential,
+                &current.credential,
+            )
+            .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
+            incoming.account = incoming
+                .account
+                .with_access_token_expires_at(current.account.access_token_expires_at())
+                .with_refresh_schedule(
+                    current.account.has_refresh_token(),
+                    current.account.next_refresh_at(),
+                );
+            return Ok(incoming);
+        }
         incoming.credential = CodexCredentialCodec::preserve_installation_id(
             &incoming.credential,
             &current.credential,
@@ -148,6 +185,82 @@ impl OpenAiAdminProvider {
         .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
         Ok(incoming)
     }
+}
+
+enum StaleImportAction {
+    AllowReplace,
+    KeepStoredSecret,
+}
+
+fn constant_time_str_eq(left: &str, right: &str) -> bool {
+    left.len() == right.len() && bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+}
+
+fn evaluate_stale_oauth_import(
+    current: &LoadedCredential,
+    incoming: &NewProviderAccount,
+) -> Result<StaleImportAction, ProviderAdminError> {
+    if current.account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+        || incoming.account.authentication_kind()
+            != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+    {
+        return Ok(StaleImportAction::AllowReplace);
+    }
+    // 非健康、已停用或无 RT 的存量账号允许覆盖恢复
+    if current.account.credential_state() != CredentialState::Ready
+        || !current.account.enabled()
+        || !current.account.has_refresh_token()
+    {
+        return Ok(StaleImportAction::AllowReplace);
+    }
+    let stored = CodexCredentialCodec::decode_complete(&current.credential)
+        .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
+    let incoming_data = CodexCredentialCodec::decode_complete(&incoming.credential)
+        .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
+    let (
+        crate::credential::CodexCredentialData::OAuth(stored_oauth),
+        crate::credential::CodexCredentialData::OAuth(incoming_oauth),
+    ) = (stored, incoming_data)
+    else {
+        return Ok(StaleImportAction::AllowReplace);
+    };
+    // at- PAT 与无 RT 的存量记录不适用 OAuth RT 保护
+    if stored_oauth.access_token.trim().starts_with("at-")
+        || incoming_oauth.access_token.trim().starts_with("at-")
+    {
+        return Ok(StaleImportAction::AllowReplace);
+    }
+    let Some(stored_rt) = stored_oauth.refresh_token.as_deref() else {
+        return Ok(StaleImportAction::AllowReplace);
+    };
+    if incoming_oauth
+        .refresh_token
+        .as_deref()
+        .is_some_and(|incoming_rt| constant_time_str_eq(incoming_rt, stored_rt))
+    {
+        return Ok(StaleImportAction::KeepStoredSecret);
+    }
+    // 优先成对比较 iat，缺失时成对回退到 exp，避免跨字段比较
+    let comparable = parse_access_token_issued_at(&incoming_oauth.access_token)
+        .zip(parse_access_token_issued_at(&stored_oauth.access_token))
+        .or_else(|| {
+            parse_access_token_expiration(&incoming_oauth.access_token)
+                .zip(parse_access_token_expiration(&stored_oauth.access_token))
+        });
+    let Some((incoming_ts, stored_ts)) = comparable else {
+        tracing::warn!(
+            account_id = %current.account.id(),
+            "OpenAI OAuth re-import lacks comparable JWT iat/exp timestamps; skipping stale-token guard"
+        );
+        return Ok(StaleImportAction::AllowReplace);
+    };
+    if incoming_ts < stored_ts {
+        return Err(provider_admin_error(ProviderAdminErrorKind::Conflict)
+            .with_public_message(
+                "导入令牌早于 CPR 当前令牌，已拒绝覆盖以保护较新的 RT（如需强制恢复请先停用或重新授权）",
+            ));
+    }
+    Ok(StaleImportAction::AllowReplace)
 }
 
 #[async_trait]
@@ -559,7 +672,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
         let mut credentials = Vec::with_capacity(prepared.accounts().len());
         for account in prepared.into_accounts() {
             let account = self
-                .preserve_existing_installation_id(account)
+                .reconcile_existing_account(account, true)
                 .await
                 .inspect_err(|error| {
                     log_import_failure(
@@ -626,7 +739,10 @@ impl ProviderAdmin for OpenAiAdminProvider {
             (
                 AuthorizationMutationTarget::Create { .. },
                 CompletedCodexOAuthCredential::Create(credential),
-            ) => prepared_create(*credential, Utc::now())
+            ) => self
+                .reconcile_existing_account(*credential, false)
+                .await
+                .and_then(|credential| prepared_create(credential, Utc::now()))
                 .map(|credential| PreparedAuthorizationCredential::Create(Box::new(credential))),
             (
                 AuthorizationMutationTarget::Reauthorize { .. },

@@ -813,19 +813,31 @@ mod errors {
     }
 
     #[tokio::test]
-    async fn manual_refresh_preserves_banned_evidence_without_promoting_401_to_terminal() {
-        for (status, kind, message) in [
-            (400, Kind::Invalid, "上游账号已停用"),
-            (401, Kind::BadGateway, "令牌刷新被拒绝，请检查账号授权"),
+    async fn manual_refresh_classifies_deactivated_account_as_banned_including_401() {
+        for (status, body, kind, message) in [
+            (
+                400,
+                json!({"error": {"message": "account has been deactivated: raw-secret-marker"}}),
+                Kind::Invalid,
+                "上游账号已停用",
+            ),
+            (
+                401,
+                json!({"error": {"message": "account has been deactivated: raw-secret-marker"}}),
+                Kind::Invalid,
+                "上游账号已停用",
+            ),
+            (
+                401,
+                json!({"error": {"message": "transient unauthorized: raw-secret-marker"}}),
+                Kind::BadGateway,
+                "令牌刷新被拒绝，请检查账号授权",
+            ),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
-                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
-                    "error": {
-                        "message": "account has been deactivated: raw-secret-marker"
-                    }
-                })))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -851,19 +863,19 @@ mod errors {
             (
                 401,
                 "refresh_token_reused",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌已被使用，请重新授权",
             ),
             (
                 401,
                 "refresh_token_expired",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌已过期，请重新授权",
             ),
             (
                 401,
                 "refresh_token_invalidated",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌已被撤销，请重新授权",
             ),
             (

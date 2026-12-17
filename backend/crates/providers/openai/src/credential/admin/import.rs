@@ -113,15 +113,16 @@ impl CodexCredentialAdminService {
                 return Err(CodexCredentialAdminError::InvalidCredential);
             }
         }
+        let registration = authentication.registration.unwrap_or_else(|| {
+            OAuthRegistration::new(self.installation_id_for_metadata(&metadata))
+        });
         CodexCredentialAdmin.prepare_unresolved_oauth(UnresolvedCodexOAuthCredential {
             account_id,
             name: name
                 .or_else(|| metadata.email.clone())
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| "Codex OAuth".to_owned()),
-            registration: authentication
-                .registration
-                .unwrap_or_else(|| OAuthRegistration::new(Uuid::new_v4().to_string())),
+            registration,
             secret,
             metadata,
             access_token_expires_at,

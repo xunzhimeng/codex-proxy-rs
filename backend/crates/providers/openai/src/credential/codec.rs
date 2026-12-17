@@ -223,6 +223,24 @@ impl CodexCredentialCodec {
         }
         Self::encode_complete(incoming)
     }
+
+    /// 当重导入携带与库内相同的 refresh token 时，保留库内全量 OAuth 凭据材料
+    ///
+    /// 防止旧缓存 access token 覆盖库内较新轮换出的令牌或清除路由 Cookie
+    pub(crate) fn preserve_existing_oauth_secret(
+        incoming: &PlaintextCredential,
+        existing: &PlaintextCredential,
+    ) -> Result<PlaintextCredential, CodexCredentialDataError> {
+        let mut incoming = Self::decode_complete(incoming)?;
+        let existing = Self::decode_complete(existing)?;
+        match (&mut incoming, existing) {
+            (CodexCredentialData::OAuth(incoming), CodexCredentialData::OAuth(existing)) => {
+                *incoming = existing;
+            }
+            _ => return Err(CodexCredentialDataError::Invalid),
+        }
+        Self::encode_complete(incoming)
+    }
 }
 
 impl CodexCredentialData {

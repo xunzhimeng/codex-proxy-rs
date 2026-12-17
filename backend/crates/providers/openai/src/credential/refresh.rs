@@ -20,6 +20,7 @@ use gateway_core::provider_ports::{
 };
 use gateway_core::routing::ProviderKind;
 use secrecy::{ExposeSecret, SecretString};
+use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 
 use super::codec::{CodexRuntimeAuthentication, CodexRuntimeCredential};
@@ -38,6 +39,37 @@ const REFRESH_BACKOFF_MAX_ATTEMPTS: u32 = 5;
 const REFRESH_RECOVERY_DELAY: Duration = Duration::from_secs(10 * 60);
 /// 过期 AT 仍允许 RT 恢复的最长窗口
 const REFRESH_RECOVERY_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
+/// 刷新成功后遇到并发版本冲突（如 Set-Cookie / 传输更新）时的最大补写重试次数
+const MAX_ROTATION_CAS_RETRIES: usize = 2;
+
+fn constant_time_str_eq(left: &str, right: &str) -> bool {
+    left.len() == right.len() && bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+}
+
+fn build_rotated_secret(current: CodexOAuthSecret, tokens: &TokenPair) -> CodexOAuthSecret {
+    let CodexOAuthSecret {
+        access_token: current_access_token,
+        refresh_token: current_refresh_token,
+        id_token: current_id_token,
+    } = current;
+    CodexOAuthSecret {
+        access_token: tokens
+            .access_token
+            .clone()
+            .map(SecretString::from)
+            .unwrap_or(current_access_token),
+        refresh_token: tokens
+            .refresh_token
+            .clone()
+            .map(SecretString::from)
+            .or(current_refresh_token),
+        id_token: tokens
+            .id_token
+            .clone()
+            .map(SecretString::from)
+            .or(current_id_token),
+    }
+}
 
 pub(crate) fn refresh_recovery_deadline(
     access_token_expires_at: Option<SystemTime>,
@@ -507,37 +539,17 @@ impl CodexCredentialRefreshService {
         due: DueCodexCredential,
         tokens: TokenPair,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
-        let TokenPair {
-            access_token,
-            refresh_token: rotated_refresh_token,
-            id_token: rotated_id_token,
-        } = tokens;
-        let access_token_expires_at = match access_token.as_deref() {
-            Some(access_token) => parse_access_token_expiration(access_token).map(SystemTime::from),
-            None => due.account.access_token_expires_at(),
-        };
-        let CodexOAuthSecret {
-            access_token: current_access_token,
-            refresh_token: current_refresh_token,
-            id_token: current_id_token,
-        } = due.secret;
-        let refresh_token = rotated_refresh_token
-            .map(SecretString::from)
-            .or(current_refresh_token);
-        let secret = CodexOAuthSecret {
-            access_token: access_token
-                .map(SecretString::from)
-                .unwrap_or(current_access_token),
-            refresh_token,
-            id_token: rotated_id_token
-                .map(SecretString::from)
-                .or(current_id_token),
-        };
+        let consumed_refresh_token = due.secret.refresh_token.clone();
+        let rotated_access_expires_at = tokens
+            .access_token
+            .as_deref()
+            .map(|access_token| parse_access_token_expiration(access_token).map(SystemTime::from));
+        let initial_secret = build_rotated_secret(due.secret, &tokens);
         record_oauth_recovery(
             CodexOAuthRecoveryOperation::ScheduledRefresh,
             Some(due.account.id().as_str()),
-            secret.access_token.expose_secret(),
-            secret
+            initial_secret.access_token.expose_secret(),
+            initial_secret
                 .refresh_token
                 .as_ref()
                 .map(ExposeSecret::expose_secret),
@@ -545,41 +557,134 @@ impl CodexCredentialRefreshService {
         // 成功轮换清掉仅用于失败退避的 retry-not-before；正常预刷新窗口由
         // worker 结合当前 runtime policy 动态判断，不写入账号时间字段
         let next_refresh_at = None;
-        let result = self
-            .repository
-            .rotate_refreshed_oauth_secret(
-                &due.account,
-                secret,
-                access_token_expires_at,
-                next_refresh_at,
-            )
-            .await;
-        match result {
-            Ok(revision) => {
-                // 凭据完整成功轮换后清零连续失败计数，退避窗口重新从 base 起步
-                let _ = self
-                    .credential_state
-                    .clear_refresh_backoff(due.account.id())
-                    .await;
-                tracing::info!(
-                    account_id = %due.account.id(),
-                    credential_revision = revision.get(),
-                    access_token_expires_at = ?access_token_expires_at.map(DateTime::<Utc>::from),
-                    refresh_retry_not_before = ?next_refresh_at.map(DateTime::<Utc>::from),
-                    "OpenAI OAuth refresh succeeded"
-                );
-                Ok(CodexCredentialRefreshOutcome::Refreshed {
-                    account_id: due.account.id().to_string(),
-                    credential_revision: revision.get(),
-                })
+        let mut target_account = due.account;
+        let mut secret = initial_secret;
+
+        for attempt in 0..=MAX_ROTATION_CAS_RETRIES {
+            let access_token_expires_at = match rotated_access_expires_at {
+                Some(expires_at) => expires_at,
+                None => target_account.access_token_expires_at(),
+            };
+            match self
+                .repository
+                .rotate_refreshed_oauth_secret(
+                    &target_account,
+                    secret,
+                    access_token_expires_at,
+                    next_refresh_at,
+                )
+                .await
+            {
+                Ok(revision) => {
+                    // 凭据完整成功轮换后清零连续失败计数，退避窗口重新从 base 起步
+                    let _ = self
+                        .credential_state
+                        .clear_refresh_backoff(target_account.id())
+                        .await;
+                    tracing::info!(
+                        account_id = %target_account.id(),
+                        credential_revision = revision.get(),
+                        access_token_expires_at = ?access_token_expires_at.map(DateTime::<Utc>::from),
+                        refresh_retry_not_before = ?next_refresh_at.map(DateTime::<Utc>::from),
+                        "OpenAI OAuth refresh succeeded"
+                    );
+                    return Ok(CodexCredentialRefreshOutcome::Refreshed {
+                        account_id: target_account.id().to_string(),
+                        credential_revision: revision.get(),
+                    });
+                }
+                Err(CredentialRepositoryError::RevisionConflict(_)) => {
+                    if attempt == MAX_ROTATION_CAS_RETRIES {
+                        tracing::error!(
+                            account_id = %target_account.id(),
+                            attempts = attempt + 1,
+                            "OpenAI OAuth rotated tokens could not be persisted after CAS rescue retries"
+                        );
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: target_account.id().to_string(),
+                        });
+                    }
+                    // 并发写入（如 Set-Cookie、传输切换、同 RT 重导）可能推进 revision，
+                    // 若库内仍持有刚被上游消耗的旧 RT，须在最新行上补写轮换后的新令牌，
+                    // 避免丢弃新 RT 后下一轮重放旧 RT 触发 refresh_token_reused
+                    let Some(consumed_rt) = consumed_refresh_token.as_ref() else {
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: target_account.id().to_string(),
+                        });
+                    };
+                    let reloaded = match self
+                        .repository
+                        .store()
+                        .load_current_credential(target_account.id())
+                        .await
+                    {
+                        Ok(loaded) => loaded,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                gateway_core::error::StoreErrorKind::InvalidData
+                                    | gateway_core::error::StoreErrorKind::InvalidState
+                            ) =>
+                        {
+                            return Ok(CodexCredentialRefreshOutcome::Stale {
+                                account_id: target_account.id().to_string(),
+                            });
+                        }
+                        Err(error) => {
+                            return Err(CredentialRepositoryError::from(error).into());
+                        }
+                    };
+                    if reloaded.account.provider() != target_account.provider()
+                        || reloaded.account.authentication_kind()
+                            != target_account.authentication_kind()
+                        || reloaded.account.upstream_user_id() != target_account.upstream_user_id()
+                        || reloaded.account.upstream_account_id().unwrap_or_default()
+                            != target_account.upstream_account_id().unwrap_or_default()
+                        || reloaded.account.credential_state() == CredentialState::Banned
+                    {
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: target_account.id().to_string(),
+                        });
+                    }
+                    let Ok(runtime) = self.repository.decode_runtime_credential(&reloaded) else {
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: target_account.id().to_string(),
+                        });
+                    };
+                    let Some(reloaded_oauth) = runtime.authentication.oauth() else {
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: target_account.id().to_string(),
+                        });
+                    };
+                    let same_consumed_rt =
+                        reloaded_oauth
+                            .refresh_token
+                            .as_ref()
+                            .is_some_and(|stored_rt| {
+                                constant_time_str_eq(
+                                    stored_rt.expose_secret(),
+                                    consumed_rt.expose_secret(),
+                                )
+                            });
+                    if !same_consumed_rt {
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: target_account.id().to_string(),
+                        });
+                    }
+                    tracing::warn!(
+                        account_id = %reloaded.account.id(),
+                        previous_revision = target_account.revision().get(),
+                        reloaded_revision = reloaded.account.revision().get(),
+                        retry = attempt + 1,
+                        "OpenAI OAuth refresh hit revision conflict with unchanged refresh token; rebasing rotated tokens onto latest revision"
+                    );
+                    secret = build_rotated_secret(reloaded_oauth.clone(), &tokens);
+                    target_account = reloaded.account;
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(CredentialRepositoryError::RevisionConflict(_)) => {
-                Ok(CodexCredentialRefreshOutcome::Stale {
-                    account_id: due.account.id().to_string(),
-                })
-            }
-            Err(error) => Err(error.into()),
         }
+        unreachable!("CAS retry loop always returns")
     }
 
     async fn persist_terminal(

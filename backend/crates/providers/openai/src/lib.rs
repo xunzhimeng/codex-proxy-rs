@@ -185,7 +185,7 @@ pub async fn initialize(
             config.stream_max_retries(),
         )
         .map_err(OpenAiInitializeError::Provider)?
-        .with_session_identity(session_identity)
+        .with_session_identity(session_identity.clone())
         .with_timezone(config.timezone)
         .with_live_support(repository.clone()),
     );
@@ -206,7 +206,8 @@ pub async fn initialize(
             Arc::clone(&runtime_policy),
             ports.diagnostics(),
         )
-        .with_personal_access_token_client(token_client),
+        .with_personal_access_token_client(token_client)
+        .with_installation_identity(session_identity),
     );
     let refresh = Arc::new(CodexCredentialRefreshService::new(
         repository,

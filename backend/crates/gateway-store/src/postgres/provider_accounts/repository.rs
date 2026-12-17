@@ -115,6 +115,27 @@ impl PgProviderAccountRepository {
         rows.into_iter().map(account_record_from_row).collect()
     }
 
+    pub(super) async fn load_provider_account_summary_by_upstream_identity(
+        &self,
+        provider_kind: &str,
+        upstream_user_id: &str,
+        upstream_account_id: Option<&str>,
+    ) -> StoreResult<Option<ProviderAccountSummary>> {
+        if provider_kind.is_empty() || upstream_user_id.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(ACCOUNT_SUMMARY_SELECT_BY_UPSTREAM_IDENTITY)
+            .bind(provider_kind)
+            .bind(upstream_user_id)
+            .bind(upstream_account_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|source| {
+                postgres_unavailable("load provider account by upstream identity", source)
+            })?;
+        row.map(account_summary_from_row).transpose()
+    }
+
     pub(super) async fn list_provider_account_summaries(
         &self,
         provider_kind: Option<&str>,

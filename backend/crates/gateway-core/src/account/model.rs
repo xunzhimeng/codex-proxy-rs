@@ -1057,6 +1057,15 @@ impl ProviderAccount {
         self
     }
 
+    #[must_use]
+    pub const fn with_access_token_expires_at(
+        mut self,
+        access_token_expires_at: Option<SystemTime>,
+    ) -> Self {
+        self.access_token_expires_at = access_token_expires_at;
+        self
+    }
+
     /// 设置 RT 存在性与失败后的最早重试时刻
     ///
     /// 正常 OAuth 预刷新由 worker 使用 AT 原始过期时间与当前运行时策略动态判断，

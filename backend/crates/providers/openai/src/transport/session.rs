@@ -75,6 +75,42 @@ impl CodexSessionIdentity {
             ))
         ));
     }
+
+    /// 按部署密钥与上游账号唯一身份派生 UUIDv4 形状的安装标识
+    ///
+    /// 使用部署级 HMAC 密钥避免仅凭公开代码和上游用户标识反推固定指纹，
+    /// 缺失或空字符串的 `upstream_account_id` 归一为空串以对齐持久化唯一键
+    pub(crate) fn derive_account_installation_id(
+        &self,
+        provider_kind: &str,
+        upstream_user_id: &str,
+        upstream_account_id: Option<&str>,
+    ) -> String {
+        const ACCOUNT_INSTALLATION_ID_DOMAIN: &[u8] = b"openai/codex-account-installation-id/v1\0";
+
+        let upstream_account_id = upstream_account_id.unwrap_or_default();
+        let provider_len = (provider_kind.len() as u64).to_be_bytes();
+        let user_len = (upstream_user_id.len() as u64).to_be_bytes();
+        let account_len = (upstream_account_id.len() as u64).to_be_bytes();
+        let digest = hmac_sha256(
+            &self.secret,
+            &[
+                ACCOUNT_INSTALLATION_ID_DOMAIN,
+                &provider_len,
+                provider_kind.as_bytes(),
+                &user_len,
+                upstream_user_id.as_bytes(),
+                &account_len,
+                upstream_account_id.as_bytes(),
+            ],
+        );
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        // 置 RFC 4122 UUIDv4 版本与变体位，满足安装标识格式校验
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
