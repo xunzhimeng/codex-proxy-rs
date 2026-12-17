@@ -68,7 +68,7 @@ services:
     extends:
       file: config.yaml
       service: app-runtime
-    image: ${CPR_IMAGE:-ghcr.io/zyycn/codex-proxy-rs:latest}
+    image: ${CPR_IMAGE:-ghcr.io/xunzhimeng/codex-proxy-rs:latest}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -126,7 +126,7 @@ services:
       CPR_DATABASE_URL: postgres://codex_proxy@postgres:5432/codex_proxy
       CPR_REDIS_URL: redis://redis:6379/
       CPR_DEPLOYMENT_MODE: docker
-      CPR_UPDATE_REPOSITORY: zyycn/codex-proxy-rs
+      CPR_UPDATE_REPOSITORY: xunzhimeng/codex-proxy-rs
       CPR_GITHUB_API_BASE: https://api.github.com/repos
       CPR_UPDATE_EXE_PATH: /app/bin/codex-proxy-rs
       CPR_WEB_DIST_DIR: /app/web/dist
