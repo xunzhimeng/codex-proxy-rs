@@ -72,18 +72,17 @@ module ReleaseMetadata
       %w[os arch runner target binary archive].each do |key|
         raise "Invalid platform #{key}" unless entry[key].is_a?(String) && !entry[key].strip.empty?
       end
+      raise "Unsupported release OS (linux only): #{entry['os']}" unless entry['os'] == 'linux'
       key = "#{entry['os']}-#{entry['arch']}"
       raise "Duplicate release platform: #{key}" if seen[key]
       seen[key] = true
       raise "Unsupported archive: #{entry['archive']}" unless entry['archive'] == 'tar.gz'
-      if entry['docker'] == true
-        platform = entry['dockerPlatform']
-        raise "Missing Docker platform: #{key}" unless platform.is_a?(String) && !platform.strip.empty?
-        entry['dockerPlatform'] = platform.strip
-      end
+      raise "Linux release platform must enable docker: #{key}" unless entry['docker'] == true
+      platform = entry['dockerPlatform']
+      raise "Missing Docker platform: #{key}" unless platform.is_a?(String) && !platform.strip.empty?
+      entry['dockerPlatform'] = platform.strip
       entry['artifact'] = "#{APP_NAME}-#{key}"
     end
-    raise 'At least one Docker platform is required' unless entries.any? { |entry| entry['docker'] == true }
     entries
   end
 
@@ -120,17 +119,14 @@ module ReleaseMetadata
     raise "Release tag #{tag} does not match v#{value}" unless tag == "v#{value}"
     validate_notes(value)
     entries = platforms
-    docker, native = entries.partition { |entry| entry['docker'] == true }
     {
       'tag' => tag,
       'version' => value,
       'build_time' => Time.now.utc.iso8601,
       'git_sha' => git('rev-parse', 'HEAD'),
       'platform_matrix' => JSON.generate('include' => entries),
-      'docker_matrix' => JSON.generate('include' => docker),
-      'non_docker_matrix' => JSON.generate('include' => native),
-      'windows_matrix' => JSON.generate('include' => entries.select { |entry| entry['os'] == 'windows' }),
-      'docker_platforms' => docker.map { |entry| entry['dockerPlatform'] }.join(','),
+      'docker_matrix' => JSON.generate('include' => entries),
+      'docker_platforms' => entries.map { |entry| entry['dockerPlatform'] }.join(','),
       'previous_tag' => previous_tag(value),
       'prerelease' => prerelease?(value),
       'build_type' => value.split('+', 2).first.include?('-exp.') ? 'experimental' : 'release'
