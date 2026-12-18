@@ -39,7 +39,7 @@ impl fmt::Debug for CodexResponseMetadata {
     }
 }
 
-pub(super) fn diagnostics(
+pub(crate) fn diagnostics(
     status_code: Option<u16>,
     headers: &HeaderMap,
 ) -> CodexUpstreamDiagnostics {
@@ -53,7 +53,7 @@ pub(super) fn turn_state(headers: &HeaderMap) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub(super) fn set_cookie_headers(headers: &HeaderMap) -> Vec<String> {
+pub(crate) fn set_cookie_headers(headers: &HeaderMap) -> Vec<String> {
     headers
         .get_all(SET_COOKIE)
         .iter()
@@ -61,7 +61,7 @@ pub(super) fn set_cookie_headers(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn rate_limit_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn rate_limit_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| is_rate_limit_header_name(name.as_str()))
@@ -82,7 +82,7 @@ pub(super) fn response_metadata(headers: &HeaderMap) -> CodexResponseMetadata {
 ///
 /// 账号身份、凭据、cookie、逐跳头和已经由 adapter 重建的 framing 在进入 Core 前剔除；
 /// 其余名称和值保持 HeaderMap 的多值顺序和原始字节
-pub(super) fn client_headers(headers: &HeaderMap) -> Vec<(String, Bytes)> {
+pub(crate) fn client_headers(headers: &HeaderMap) -> Vec<(String, Bytes)> {
     filter_client_headers(headers.iter().map(|(name, value)| {
         (
             name.as_str().to_owned(),

@@ -1014,10 +1014,7 @@ impl WebSocketPoolLogContext {
     }
 }
 
-pub(in crate::transport) fn retry_after_seconds(
-    headers: &HeaderMap,
-    body: Option<&str>,
-) -> Option<u64> {
+pub(crate) fn retry_after_seconds(headers: &HeaderMap, body: Option<&str>) -> Option<u64> {
     headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
@@ -1029,14 +1026,18 @@ pub(in crate::transport) fn truncate_for_error(body: &str) -> String {
     body.chars().take(200).collect()
 }
 
-pub(in crate::transport) struct CappedResponseBody {
+pub(crate) struct CappedResponseBody {
     bytes: Vec<u8>,
     limit_exceeded: bool,
 }
 
 impl CappedResponseBody {
-    pub(in crate::transport) const fn limit_exceeded(&self) -> bool {
+    pub(crate) const fn limit_exceeded(&self) -> bool {
         self.limit_exceeded
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        Bytes::from(self.bytes)
     }
 
     pub(in crate::transport) fn into_string(self) -> String {
@@ -1044,7 +1045,7 @@ impl CappedResponseBody {
     }
 }
 
-pub(in crate::transport) async fn read_capped_response_body(
+pub(crate) async fn read_capped_response_body(
     response: ReqwestResponse,
     max_bytes: usize,
 ) -> Result<CappedResponseBody, reqwest::Error> {

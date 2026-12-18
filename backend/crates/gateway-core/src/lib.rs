@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod event;
+pub mod files;
 pub mod health;
 pub mod identity;
 pub mod lifecycle;

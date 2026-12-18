@@ -2,6 +2,7 @@
 
 mod backend;
 mod catalog;
+mod files;
 mod json;
 mod live;
 mod messages;
@@ -16,10 +17,12 @@ pub use backend::{
     CodexResponseMetadataUpdates, CodexTransportDecision, CodexTransportMetrics,
     build_account_http_client, build_reqwest_client,
 };
-pub(crate) use backend::{EndpointBody, EndpointResponse};
-pub(super) use backend::{
-    OpenAiUpstreamProtocol, openai_subagent_from_metadata, read_capped_response_body,
-    retry_after_seconds, truncate_for_error,
+pub(crate) use backend::{
+    EndpointBody, EndpointResponse, read_capped_response_body, retry_after_seconds,
 };
+pub(super) use backend::{
+    OpenAiUpstreamProtocol, openai_subagent_from_metadata, truncate_for_error,
+};
+pub(crate) use files::CodexFilesApiResponse;
 pub(crate) use json::{JsonEndpoint, VideoMcp};
 pub use live::CodexLiveCallResponse;

@@ -2353,7 +2353,7 @@ fn cookie_lease_does_not_swallow_a_rejected_access_token() {
         .unwrap();
         assert!(cookie.credential_revision.is_some());
         if cookie_commits_first {
-            block_on(reject(selector.clone(), sent));
+            block_on(reject(selector, sent));
         }
         let current = store.account("acct_primary").unwrap();
         assert!(current.access_token_expires_at().unwrap() <= SystemTime::now());

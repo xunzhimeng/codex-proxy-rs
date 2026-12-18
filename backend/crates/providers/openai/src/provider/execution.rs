@@ -275,6 +275,117 @@ impl CodexProvider {
             );
         }
         align_structured_location_fields(upstream_request.body_mut(), location);
+        let video_read_plan =
+            video_read::inspect_responses_video_read(generate.protocol_payload().body())
+                .map_err(video_read_invalid_request_error)?;
+        if let video_read::ResponsesVideoReadPlan::NativeFiles { ref file_ids } = video_read_plan {
+            let (pinned, _) = self.resolve_video_read_selection_constraints(
+                &video_read::ResponsesVideoReadPlan::NativeFiles {
+                    file_ids: file_ids.clone(),
+                },
+                context.client_api_key_ref(),
+            )?;
+            if pinned
+                .as_ref()
+                .is_some_and(|account_id| account_id != lease.account_id())
+            {
+                return Err(provider_error(
+                    ProviderErrorKind::PermissionDenied,
+                    UpstreamSendState::NotSent,
+                )
+                .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                    "The selected account does not own the referenced file.",
+                    Some("file_account_mismatch".to_owned()),
+                    Some("permission_error".to_owned()),
+                ))
+                .with_retry_prohibited());
+            }
+        }
+        if let video_read::ResponsesVideoReadPlan::StagedCodexBridge { file_id } = video_read_plan {
+            if lease.authentication().oauth().is_none() {
+                return Err(provider_error(
+                    ProviderErrorKind::Unsupported,
+                    UpstreamSendState::NotSent,
+                )
+                .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                    "Staged Codex video_read requires an OpenAI OAuth account.",
+                    Some("video_read_oauth_required".to_owned()),
+                    Some("invalid_request_error".to_owned()),
+                ))
+                .with_retry_prohibited());
+            }
+            let bridge_permit = self
+                .files_registry
+                .try_acquire_bridge_slot()
+                .map_err(map_files_lookup_error)?;
+            let staged_lease = self
+                .files_registry
+                .acquire_staged_lease(&file_id, context.client_api_key_ref())
+                .map_err(map_files_lookup_error)?;
+            let outbound_middleware = context.outbound_middleware(
+                provider_kind.clone(),
+                Some(upstream_model.as_str().to_owned()),
+                lease.account_id().clone(),
+            );
+            let metadata = ProviderCallMetadata::new(
+                provider_kind,
+                upstream_model.clone(),
+                lease.account_id().clone(),
+                UpstreamTransport::new(HTTP_SSE_TRANSPORT).map_err(|_| {
+                    provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent)
+                })?,
+            )
+            .with_credential_revision(lease.account().revision())
+            .with_account_snapshot(Some(
+                gateway_core::account::AccountHistorySnapshot::from_account(lease.account()),
+            ))
+            .with_selection_observation(ProviderSelectionObservation::new(
+                account_selection_wait_ms,
+                lease.capacity_snapshot(),
+            ));
+            let allows_account_state_mutation = lease.allows_account_state_mutation();
+            let events = video_read::bridge::run_codex_video_read_bridge(
+                video_read::bridge::CodexVideoBridgeParams {
+                    client: lease
+                        .authentication()
+                        .model_client_for_account(&client, lease.account())
+                        .map_err(|error| {
+                            map_client_error(error, UpstreamSendState::NotSent, None).error
+                        })?
+                        .with_connection_budget(context.connection_budget().clone())
+                        .with_middleware_headers(middleware_headers)
+                        .with_outbound_middleware(outbound_middleware)
+                        .with_account_privacy(
+                            context.privacy(),
+                            context.cancellation().clone(),
+                            lease.account(),
+                            processed
+                                .session_affinity
+                                .as_ref()
+                                .map(|affinity| affinity.persistence_hash()),
+                        ),
+                    installation_id,
+                    response_origin: self.responses_url.clone(),
+                    request: upstream_request,
+                    upstream_model,
+                    staged_lease,
+                    _bridge_permit: bridge_permit,
+                    context,
+                    selector: Arc::clone(&self.selector),
+                    quota: Arc::clone(&self.quota),
+                    lease: Arc::clone(&lease),
+                },
+            );
+            let stream = ProviderStream::new(metadata, events, lease);
+            return Ok(if allows_account_state_mutation {
+                stream.with_filtered_account_feedback(
+                    Arc::clone(&self.account_feedback),
+                    openai_failure_affects_account_score,
+                )
+            } else {
+                stream
+            });
+        }
         let requirement = transport_requirement(&upstream_request);
         let http_only = lease.transport() == crate::credential::ResponsesTransport::Http;
         if http_only && requirement.requires_websocket() {
@@ -1092,7 +1203,7 @@ const fn accepts_backend_transport(
     }
 }
 
-fn codex_request_context<'a>(
+pub(super) fn codex_request_context<'a>(
     context: &'a AttemptContext,
     account: &'a ProviderAccount,
     installation_id: &'a str,
@@ -1113,7 +1224,7 @@ fn codex_request_context<'a>(
     }
 }
 
-fn build_cookie_header(
+pub(super) fn build_cookie_header(
     cookies: &[RuntimeCodexCookie],
 ) -> Result<Option<SecretString>, ProviderError> {
     if cookies.is_empty() {

@@ -1377,6 +1377,11 @@ pub trait Provider: Send + Sync {
     fn live_gateway(&self) -> Option<Arc<dyn crate::live::LiveGateway>> {
         None
     }
+
+    /// 返回 Provider 的 OpenAI Files 与服务端视频暂存能力；不支持的 Provider 返回 `None`。
+    fn files_gateway(&self) -> Option<Arc<dyn crate::files::FilesGateway>> {
+        None
+    }
 }
 
 /// Provider Registry 构建错误

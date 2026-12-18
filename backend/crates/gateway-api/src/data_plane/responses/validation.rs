@@ -499,6 +499,7 @@ impl DeliveryState {
                 !identity.id.is_empty() && existing.identity.id == identity.id
                     || existing.identity.call_id.is_some()
                         && existing.identity.call_id == identity.call_id
+                        && existing.identity.is_output_item() == identity.is_output_item()
             })
         {
             return Err(ResponseValidationError);
@@ -645,6 +646,11 @@ struct OutputItemIdentity {
 }
 
 impl OutputItemIdentity {
+    /// 服务端 video_read 与时钟调用会与对应的 *_output 共享同一 call_id
+    fn is_output_item(&self) -> bool {
+        self.kind.ends_with("_output")
+    }
+
     fn parse(item: &Map<String, Value>) -> Result<Self, ResponseValidationError> {
         let kind = required_identifier(item.get("type"))?;
         let known_item = matches!(
@@ -717,10 +723,11 @@ fn validate_terminal_response(
     let mut call_ids = BTreeSet::new();
     for item in output {
         let identity = OutputItemIdentity::parse(required_object(Some(item))?)?;
+        let is_output = identity.is_output_item();
         if (!identity.id.is_empty() && !ids.insert(identity.id))
             || identity
                 .call_id
-                .is_some_and(|call_id| !call_ids.insert(call_id))
+                .is_some_and(|call_id| !call_ids.insert((call_id, is_output)))
         {
             return Err(ResponseValidationError);
         }

@@ -523,7 +523,13 @@ fn is_tool_execution_event(event_type: &str) -> bool {
     call_type.ends_with("_call")
         && matches!(
             phase,
-            "in_progress" | "searching" | "interpreting" | "completed" | "failed"
+            "in_progress"
+                | "searching"
+                | "interpreting"
+                | "reading"
+                | "generating"
+                | "completed"
+                | "failed"
         )
 }
 

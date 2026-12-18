@@ -131,6 +131,12 @@ impl DataPlaneService {
         self.execution.live_gateway()
     }
 
+    /// Files 上传与服务端视频暂存能力；组合未提供时回退到 501
+    #[must_use]
+    pub(crate) fn files_gateway(&self) -> Option<Arc<dyn gateway_core::files::FilesGateway>> {
+        self.execution.files_gateway()
+    }
+
     pub(crate) fn try_register_connection(
         &self,
     ) -> Result<Box<dyn ConnectionGuard>, ConnectionDraining> {

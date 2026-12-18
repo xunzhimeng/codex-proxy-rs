@@ -39,6 +39,15 @@ pub use config::{OpenAiConfig, OpenAiConfigError};
 pub use jitter::{
     catalog_refresh_jitter, quota_failure_refresh_delay, server_error_retry_jitter, uniform_delay,
 };
+#[doc(hidden)]
+pub use provider::video_read::{
+    CodexFilesGateway, CodexVideoRemote, MAX_ACTIVE_VIDEO_BRIDGES, MAX_TURN_AUDIO_BYTES,
+    MAX_TURN_FRAME_BYTES, McpVideoSession, OpenAiFilesRegistry, ParsedMultipartFile,
+    ResponsesVideoReadPlan, StagedVideoLease, StagedVideoMeta, VideoRemoteError,
+    VideoRemoteHttpFailure, VideoViewResult, inspect_responses_video_read, is_mp4_header,
+    parse_multipart_file_upload, synthesize_responses_sse, validate_pcm16_wav_base64,
+    validate_upload_url,
+};
 pub use provider::{
     CodexProvider, CodexProviderConfigError, CodexProviderTransport,
     openai_failure_affects_account_score,
@@ -187,7 +196,8 @@ pub async fn initialize(
         .map_err(OpenAiInitializeError::Provider)?
         .with_session_identity(session_identity.clone())
         .with_timezone(config.timezone)
-        .with_live_support(repository.clone()),
+        .with_live_support(repository.clone())
+        .with_files_support(repository.clone()),
     );
     let token_client = Arc::new(
         credential::token_client::openai_token_client(

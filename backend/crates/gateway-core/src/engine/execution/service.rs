@@ -1891,6 +1891,12 @@ impl ExecutionService for DefaultExecutionService {
             .iter()
             .find_map(|provider| provider.live_gateway())
     }
+
+    fn files_gateway(&self) -> Option<Arc<dyn crate::files::FilesGateway>> {
+        self.providers
+            .iter()
+            .find_map(|provider| provider.files_gateway())
+    }
 }
 
 impl ClientIdentityPort for DefaultExecutionService {

@@ -15,7 +15,7 @@ pub mod profile_statistics;
 pub mod protocol;
 pub mod request;
 pub mod reset_credits;
-mod response_meta;
+pub(crate) mod response_meta;
 pub(crate) mod routing_affinity;
 pub(crate) mod session;
 pub mod subscription;
@@ -23,6 +23,8 @@ pub(crate) use endpoints::parse_upstream_base_url;
 pub mod tls;
 pub mod usage;
 pub mod websocket;
+
+pub(crate) use self::client::CodexFilesApiResponse;
 
 pub use self::{
     canonical::{CodexCanonicalDecoder, CodexCanonicalError},
