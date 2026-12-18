@@ -761,7 +761,12 @@
       "expectedToRecover": "预计恢复",
       "errorProtection": "错误保护",
       "protectionFailuresHelp": "匹配规则的失败累计达到阈值，系统已暂停该账号的调度",
-      "matchedProtectionRules": "触发时命中的规则"
+      "matchedProtectionRules": "触发时命中的规则",
+      "autoSleep": "自动休眠",
+      "weeklyQuotaAutoSleep": "周额度耗尽自动休眠",
+      "weeklyQuotaAutoSleepHelp": "7 天周额度已耗尽，系统已自动停用该账号以暂停额度轮询与探测",
+      "weeklyQuotaAutoSleepRecovery": "到达预计自动恢复时间后系统会自动重新启用；手动启用或停用将退出自动休眠",
+      "expectedAutoResume": "预计自动恢复"
     },
     "fields": {
       "platformType": "平台",

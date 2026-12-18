@@ -594,6 +594,8 @@ mod provider {
                 access_token_expires_at: None,
                 next_refresh_at: None,
                 enabled: facts.enabled,
+                auto_disabled_reason: None,
+                auto_resume_at: None,
                 concurrency_limit: None,
                 weight: AccountWeight::default(),
                 outbound_proxy: None,

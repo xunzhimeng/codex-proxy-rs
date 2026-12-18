@@ -1,6 +1,7 @@
 //! 统一账号目录与原生 Provider 分派
 
 mod reset_credit_automation;
+mod weekly_quota_auto_sleep;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -159,6 +160,13 @@ pub trait AccountsService: Send + Sync {
         _account_id: ProviderAccountId,
     ) -> Result<(), AdminError> {
         Err(AdminError::invalid("账号不支持自动重置卡"))
+    }
+
+    async fn reconcile_weekly_quota_auto_sleep(
+        &self,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<(), AdminError> {
+        Ok(())
     }
 
     async fn reset_credits(
@@ -1273,6 +1281,13 @@ impl AccountsService for DefaultAccountsService {
         account_id: ProviderAccountId,
     ) -> Result<(), AdminError> {
         self.reconcile_automation(&account_id).await
+    }
+
+    async fn reconcile_weekly_quota_auto_sleep(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), AdminError> {
+        self.reconcile_weekly_quota_auto_sleep_at(now).await
     }
 
     async fn reset_credits(

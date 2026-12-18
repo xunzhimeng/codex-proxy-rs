@@ -73,6 +73,8 @@ pub struct RuntimeSettingsFields {
     pub reset_credit_on_low_weekly_quota: bool,
     pub reset_credit_lead_minutes: u32,
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
+    #[serde(default)]
+    pub weekly_quota_auto_sleep: gateway_admin::model::settings::WeeklyQuotaAutoSleepSettings,
 }
 
 /// 运行配置投影与设置页字段的聚合响应
@@ -762,6 +764,7 @@ impl RuntimeSettingsFields {
             reset_credit_lead_minutes: self.reset_credit_lead_minutes,
             reset_credit_max_weekly_remaining_percent: self
                 .reset_credit_max_weekly_remaining_percent,
+            weekly_quota_auto_sleep: self.weekly_quota_auto_sleep,
         };
         values.validate().map_err(settings_validation_error)?;
         Ok(values)
@@ -808,6 +811,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             reset_credit_lead_minutes: settings.reset_credit_lead_minutes,
             reset_credit_max_weekly_remaining_percent: settings
                 .reset_credit_max_weekly_remaining_percent,
+            weekly_quota_auto_sleep: settings.weekly_quota_auto_sleep,
         }
     }
 }
@@ -820,6 +824,8 @@ fn settings_validation_error(field: &'static str) -> WireValidationError {
         "account_warmup_model" => "accountWarmupModel",
         "reset_credit_lead_minutes" => "resetCreditLeadMinutes",
         "reset_credit_max_weekly_remaining_percent" => "resetCreditMaxWeeklyRemainingPercent",
+        "weekly_quota_auto_sleep.lead_minutes" => "weeklyQuotaAutoSleep.leadMinutes",
+        "weekly_quota_auto_sleep.group_ids" => "weeklyQuotaAutoSleep.groupIds",
         "account_warmup_cron" => "accountWarmupCron",
         "audit_retention_days" => "auditRetentionDays",
         "key_queue_timeout_seconds" => "keyQueueTimeoutSeconds",

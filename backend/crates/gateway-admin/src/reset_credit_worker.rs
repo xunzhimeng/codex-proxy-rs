@@ -14,15 +14,34 @@ use gateway_core::{
         WorkerLeaseRequest, WorkerRegistration, WorkerRunnable, WorkerSchedule, WorkerTaskError,
     },
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const WEEKLY_QUOTA_AUTO_SLEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) struct ResetCreditAutomationTask {
-    pub(crate) accounts: Arc<dyn AccountsService>,
-    pub(crate) store: Arc<dyn AccountStore>,
-    pub(crate) settings: Arc<dyn SettingsStore>,
+    accounts: Arc<dyn AccountsService>,
+    store: Arc<dyn AccountStore>,
+    settings: Arc<dyn SettingsStore>,
+    last_weekly_auto_sleep_at: Mutex<Option<Instant>>,
 }
 
 impl ResetCreditAutomationTask {
+    pub(crate) fn new(
+        accounts: Arc<dyn AccountsService>,
+        store: Arc<dyn AccountStore>,
+        settings: Arc<dyn SettingsStore>,
+    ) -> Self {
+        Self {
+            accounts,
+            store,
+            settings,
+            last_weekly_auto_sleep_at: Mutex::new(None),
+        }
+    }
+
     pub(crate) fn into_worker(self) -> Result<WorkerContribution, AdminError> {
         let id = WorkerId::try_new(WorkerKind::ResetCreditAutomation, "admin")
             .map_err(|_| AdminError::internal("重置卡 Worker ID 不合法"))?;
@@ -65,7 +84,29 @@ impl ScheduledTask for ResetCreditAutomationTask {
 }
 
 impl ResetCreditAutomationTask {
+    fn should_run_weekly_auto_sleep(&self, now: Instant) -> bool {
+        let mut last = self
+            .last_weekly_auto_sleep_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|prev| {
+            now.saturating_duration_since(prev) < WEEKLY_QUOTA_AUTO_SLEEP_INTERVAL
+        }) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
     async fn run_due(&self) -> Result<(), WorkerTaskError> {
+        if self.should_run_weekly_auto_sleep(Instant::now())
+            && let Err(error) = self
+                .accounts
+                .reconcile_weekly_quota_auto_sleep(Utc::now())
+                .await
+        {
+            tracing::warn!(error_kind = error.kind().as_str(), "周额度自动休眠巡检失败");
+        }
         let settings = self
             .settings
             .load_runtime_settings()

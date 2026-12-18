@@ -37,6 +37,8 @@ pub(crate) fn admin_account_record(
         access_token_expires_at: summary.access_token_expires_at,
         next_refresh_at: summary.next_refresh_at,
         enabled: summary.enabled,
+        auto_disabled_reason: summary.auto_disabled_reason,
+        auto_resume_at: summary.auto_resume_at,
         concurrency_limit: summary.concurrency_limit,
         weight: summary.weight,
         model_access: summary.model_access,

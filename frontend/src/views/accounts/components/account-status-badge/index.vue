@@ -12,6 +12,8 @@ const props = withDefaults(
   defineProps<{
     quota?: AccountQuota
     status: AccountStatus
+    autoDisabledReason?: string | null
+    autoResumeAtDisplay?: string | null
     errorReason?: AccountErrorReason | null
     errorMessage?: string | null
     rateLimitRecoveryDisplay?: string | null
@@ -23,6 +25,8 @@ const props = withDefaults(
     variant?: 'inline' | 'pill'
   }>(),
   {
+    autoDisabledReason: null,
+    autoResumeAtDisplay: null,
     errorReason: null,
     errorMessage: null,
     rateLimitRecoveryDisplay: null,
@@ -42,6 +46,8 @@ const presentation = computed(() =>
   resolveAccountStatusPresentation({
     quota: props.quota,
     status: props.status,
+    autoDisabledReason: props.autoDisabledReason,
+    autoResumeAtDisplay: props.autoResumeAtDisplay,
     errorReason: props.errorReason,
     errorMessage: props.errorMessage,
     rateLimitRecoveryDisplay: props.rateLimitRecoveryDisplay,

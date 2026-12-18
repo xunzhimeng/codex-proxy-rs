@@ -54,6 +54,7 @@ export function useSettingsFormRules(form: () => SettingsForm) {
       ...integer(settingsLimits.resetCreditMaxWeeklyRemainingPercent, t('settings.form.invalidQuotaThreshold')),
       required: false,
     },
+    'weeklyQuotaAutoSleep.leadMinutes': integer(settingsLimits.weeklyQuotaAutoSleepLeadMinutes, t('settings.form.invalidWeeklyAutoSleepLeadMinutes')),
     'usageRetentionDays': integer(settingsLimits.usageRetentionDays, t('settings.form.invalidRetention')),
     'minCodexDesktopVersion': version(),
     'minCodexCliVersion': version(),

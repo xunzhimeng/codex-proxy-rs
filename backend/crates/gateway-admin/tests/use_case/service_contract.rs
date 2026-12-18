@@ -108,6 +108,8 @@ fn contract_type(mut item: Item, name: &str) -> Item {
         0,
         if matches!(name, "ResetWindowWeights" | "QuotaResetConfig") {
             parse_quote!(#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)])
+        } else if name == "WeeklyQuotaAutoSleepSettings" {
+            parse_quote!(#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)])
         } else if name == "SmartSchedulingConfig" {
             parse_quote!(#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)])
         } else if comparable {
@@ -274,6 +276,7 @@ fn sdk_settings_contract_matches_host_declarations() {
         (
             "src/model/settings.rs",
             &[
+                "WeeklyQuotaAutoSleepSettings",
                 "RuntimeSettings",
                 "ReplaceRuntimeSettings",
                 "AdminApiKeyMutation",

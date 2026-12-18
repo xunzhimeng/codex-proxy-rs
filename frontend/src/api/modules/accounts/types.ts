@@ -188,6 +188,9 @@ export interface Account {
   errorReason: AccountErrorReason | null
   errorMessage: string | null
   enabled: boolean
+  autoDisabledReason: string | null
+  autoResumeAt: string | null
+  autoResumeAtDisplay: string | null
   concurrencyLimit: number | null
   capacity: {
     usedSlots: number | null

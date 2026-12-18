@@ -426,6 +426,8 @@ pub(crate) fn account_record() -> gateway_admin::model::accounts::AccountRecord 
         access_token_expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
         next_refresh_at: None,
         enabled: true,
+        auto_disabled_reason: None,
+        auto_resume_at: None,
         concurrency_limit: None,
         weight: Default::default(),
         model_access: Default::default(),

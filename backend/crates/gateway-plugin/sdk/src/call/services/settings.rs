@@ -187,6 +187,13 @@ pub struct PrivacyPreviewResult {
     pub turn_metadata: Option<String>,
     pub outcomes: Vec<PrivacyRuleOutcome>,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WeeklyQuotaAutoSleepSettings {
+    pub enabled: bool,
+    pub lead_minutes: u32,
+    pub group_ids: Vec<String>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettings {
@@ -228,6 +235,8 @@ pub struct RuntimeSettings {
     pub reset_credit_on_low_weekly_quota: bool,
     pub reset_credit_lead_minutes: u32,
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
+    #[serde(default)]
+    pub weekly_quota_auto_sleep: WeeklyQuotaAutoSleepSettings,
     pub request_profiles: ProviderRequestProfiles,
     pub config_revision: Revision,
     pub model_mappings: ModelMappings,
@@ -275,6 +284,8 @@ pub struct ReplaceRuntimeSettings {
     pub reset_credit_on_low_weekly_quota: bool,
     pub reset_credit_lead_minutes: u32,
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
+    #[serde(default)]
+    pub weekly_quota_auto_sleep: WeeklyQuotaAutoSleepSettings,
     /// 读取设置时的版本；与写入在同一事务内比较，防止覆盖并发更新
     pub expected_revision: Revision,
     /// 只覆盖提交的 Provider；未提交项保留当前持久值
@@ -507,6 +518,7 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
             reset_credit_lead_minutes: settings.reset_credit_lead_minutes,
             reset_credit_max_weekly_remaining_percent: settings
                 .reset_credit_max_weekly_remaining_percent,
+            weekly_quota_auto_sleep: settings.weekly_quota_auto_sleep,
             expected_revision: settings.config_revision,
             request_profile_updates: settings
                 .request_profiles

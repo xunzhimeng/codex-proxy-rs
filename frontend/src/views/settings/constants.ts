@@ -51,6 +51,7 @@ export const settingsLimits = {
   quotaResetToleranceMinutes: { min: 0, max: 1440 },
   resetCreditLeadMinutes: { min: 1, max: 1440 },
   resetCreditMaxWeeklyRemainingPercent: { min: 0, max: 100 },
+  weeklyQuotaAutoSleepLeadMinutes: { min: 0, max: 1440 },
   responsesMaxDecompressedBodyMiB: {
     min: 1,
     max: Math.floor(Number.MAX_SAFE_INTEGER / 1024 / 1024),

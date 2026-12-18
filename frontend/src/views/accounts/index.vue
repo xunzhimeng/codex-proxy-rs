@@ -291,6 +291,8 @@ const {
               <AccountStatusBadge
                 :quota="row.quota"
                 :status="row.status"
+                :auto-disabled-reason="row.autoDisabledReason"
+                :auto-resume-at-display="row.autoResumeAtDisplay"
                 :error-reason="row.errorReason"
                 :error-message="row.errorMessage"
                 :rate-limit-recovery-display="row.quota.rateLimitRecoveryDisplay"

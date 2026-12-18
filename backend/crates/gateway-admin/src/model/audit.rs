@@ -56,6 +56,8 @@ pub enum MutationAuditOperation {
     ProviderAccountRefreshCredential,
     ProviderAccountAuthorize,
     ProviderAccountReauthorize,
+    ProviderAccountWeeklyQuotaAutoSleep,
+    ProviderAccountWeeklyQuotaAutoResume,
 }
 
 impl MutationAuditOperation {
@@ -122,6 +124,12 @@ impl MutationAuditOperation {
             Self::ProviderAccountRefreshCredential => ("refresh_credential", "provider_account"),
             Self::ProviderAccountAuthorize => ("authorize", "provider_account"),
             Self::ProviderAccountReauthorize => ("reauthorize", "provider_account"),
+            Self::ProviderAccountWeeklyQuotaAutoSleep => {
+                ("weekly_quota_auto_sleep", "provider_account")
+            }
+            Self::ProviderAccountWeeklyQuotaAutoResume => {
+                ("weekly_quota_auto_resume", "provider_account")
+            }
         }
     }
 }

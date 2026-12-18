@@ -281,6 +281,9 @@ pub struct AccountView {
     /// 最近一次失败的上游错误描述；仅错误状态存在
     pub error_message: Option<String>,
     pub enabled: bool,
+    pub auto_disabled_reason: Option<String>,
+    pub auto_resume_at: Option<String>,
+    pub auto_resume_at_display: Option<String>,
     pub concurrency_limit: Option<u32>,
     pub capacity: AccountCapacityView,
     pub weight: u16,

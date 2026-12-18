@@ -932,6 +932,33 @@ impl AccountStore for PgAdminAccountStore {
             .await
             .map_err(|error| admin_store_error(ENTITY, error))
     }
+
+    async fn list_weekly_quota_sleep_candidates(
+        &self,
+        group_ids: &[AccountGroupId],
+    ) -> AdminStoreResult<Vec<CoreProviderAccountId>> {
+        self.list_weekly_quota_sleep_candidates_pg(group_ids).await
+    }
+
+    async fn auto_disable_weekly_quota_accounts(
+        &self,
+        targets: &[(CoreProviderAccountId, DateTime<Utc>)],
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<AdminRevision>> {
+        self.auto_disable_weekly_quota_accounts_pg(targets, reason, context)
+            .await
+    }
+
+    async fn auto_resume_weekly_quota_accounts(
+        &self,
+        now: DateTime<Utc>,
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<AdminRevision>> {
+        self.auto_resume_weekly_quota_accounts_pg(now, reason, context)
+            .await
+    }
 }
 
 pub(super) fn prepare_import(

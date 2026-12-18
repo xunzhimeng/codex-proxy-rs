@@ -326,7 +326,8 @@ fn settings_changed_fields(
                 | "openai_websocket_pool"
                 | "smart_scheduling"
                 | "quota_reset_window_weights"
-                | "prompt_rewrite_rules" => format!("{field}_json"),
+                | "prompt_rewrite_rules"
+                | "weekly_quota_auto_sleep" => format!("{field}_json"),
                 _ => field,
             };
             fields.push(name);

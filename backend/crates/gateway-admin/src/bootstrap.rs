@@ -242,11 +242,11 @@ async fn initialize_inner(
         backup_task.into_worker()?,
         import_task.into_worker()?,
         freeze_recovery.into_worker()?,
-        reset_credit_worker::ResetCreditAutomationTask {
+        reset_credit_worker::ResetCreditAutomationTask::new(
             accounts,
-            store: store.accounts(),
-            settings: store.settings(),
-        }
+            store.accounts(),
+            store.settings(),
+        )
         .into_worker()?,
     ];
     Ok(AdminBundle {

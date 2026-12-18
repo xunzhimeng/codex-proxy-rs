@@ -1890,6 +1890,59 @@ fn reset_credit_weekly_threshold_accepts_unset_and_zero_to_one_hundred() {
 }
 
 #[test]
+fn weekly_quota_auto_sleep_defaults_and_validation_are_enforced() {
+    let mut omitted = update_body();
+    omitted
+        .as_object_mut()
+        .unwrap()
+        .remove("weeklyQuotaAutoSleep");
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(omitted).unwrap();
+    request.validate().unwrap();
+    assert!(!request.values.weekly_quota_auto_sleep.enabled);
+    assert_eq!(request.values.weekly_quota_auto_sleep.lead_minutes, 30);
+    assert!(request.values.weekly_quota_auto_sleep.group_ids.is_empty());
+
+    let mut valid = update_body();
+    valid["weeklyQuotaAutoSleep"] = json!({
+        "enabled": true,
+        "leadMinutes": 45,
+        "groupIds": ["grp_11111111111111111111111111111111"]
+    });
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(valid).unwrap();
+    request.validate().unwrap();
+    assert!(request.values.weekly_quota_auto_sleep.enabled);
+    assert_eq!(request.values.weekly_quota_auto_sleep.lead_minutes, 45);
+    assert_eq!(
+        request.values.weekly_quota_auto_sleep.group_ids,
+        vec!["grp_11111111111111111111111111111111"]
+    );
+
+    let mut bad_lead = update_body();
+    bad_lead["weeklyQuotaAutoSleep"] = json!({
+        "enabled": true,
+        "leadMinutes": 1441,
+        "groupIds": []
+    });
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(bad_lead).unwrap();
+    assert_eq!(
+        request.validate().unwrap_err().field(),
+        "weeklyQuotaAutoSleep.leadMinutes"
+    );
+
+    let mut bad_groups = update_body();
+    bad_groups["weeklyQuotaAutoSleep"] = json!({
+        "enabled": true,
+        "leadMinutes": 30,
+        "groupIds": ["grp_11111111111111111111111111111111", "grp_11111111111111111111111111111111"]
+    });
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(bad_groups).unwrap();
+    assert_eq!(
+        request.validate().unwrap_err().field(),
+        "weeklyQuotaAutoSleep.groupIds"
+    );
+}
+
+#[test]
 fn openai_request_settings_validate_without_normalizing_values() {
     for value in [
         None,

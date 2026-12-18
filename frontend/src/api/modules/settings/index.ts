@@ -69,6 +69,12 @@ export interface PromptRewritePreviewResult {
   output: string
 }
 
+export interface WeeklyQuotaAutoSleepSettings {
+  enabled: boolean
+  leadMinutes: number
+  groupIds: string[]
+}
+
 export function previewPromptRewrite(rule: PromptRewriteRule, text: string, options: RequestOptions = {}) {
   return request<PromptRewritePreviewResult>({
     url: '/api/admin/settings/prompt-rewrite/preview',
@@ -127,6 +133,7 @@ export interface RuntimeSettings {
   resetCreditOnLowWeeklyQuota: boolean
   resetCreditLeadMinutes: number
   resetCreditMaxWeeklyRemainingPercent: number | null
+  weeklyQuotaAutoSleep: WeeklyQuotaAutoSleepSettings
   updatedAt: string
   updatedAtDisplay: string
 }

@@ -417,6 +417,15 @@
       "thresholdHelp": "高於此值時暫不自動使用，留空表示不限制",
       "weeklyQuotaLimit": "重置卡剩餘周額度上限"
     },
+    "weeklyQuotaAutoSleep": {
+      "title": "週額度耗盡自動休眠",
+      "description": "僅 7 天週額度耗盡時自動停用以停止輪詢與探測，並在重置前自動恢復；手動停用、降智停用或憑據失效賬號不會被自動恢復",
+      "enableLabel": "啓用週額度耗盡自動休眠",
+      "leadMinutesLabel": "重置前提前恢復時間",
+      "leadMinutesHelp": "週額度重置前多少分鐘自動重新啓用（0～1440，默認 30 分鐘；填 0 表示到重置點恢復）",
+      "groupsLabel": "適用賬號分組",
+      "groupsHelp": "僅對勾選分組內的賬號自動休眠，未勾選分組不受影響；關閉總開關後已休眠賬號仍會按時恢復"
+    },
     "advanceUsageTimeMinutes": "提前使用時間",
     "resetCardAdvanceTime": "重置卡提前使用時間",
     "remainingWeeklyQuotaLimit": "剩餘周額度上限",
@@ -729,6 +738,7 @@
       "invalidBodyLimit": "請求體大小上限應為正整數（MiB）",
       "invalidQuotaThreshold": "剩餘周額度上限應爲 0～100 的整數，留空表示不限制",
       "invalidResetLeadTime": "重置卡提前使用時間應爲 1～1440 分鐘的整數",
+      "invalidWeeklyAutoSleepLeadMinutes": "提前恢復時間應爲 0～1440 分鐘的整數",
       "invalidRetention": "歷史保留天數應爲正整數",
       "invalidQueueSettings": "隊列容量應爲 0～1000 的整數，排隊超時應爲 1～120 秒的整數",
       "invalidProbeModel": "探測模型最多 128 個字符，不能包含控制字符",

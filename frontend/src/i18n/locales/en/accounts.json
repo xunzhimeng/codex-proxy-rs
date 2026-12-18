@@ -761,7 +761,12 @@
       "expectedToRecover": "Expected to recover",
       "errorProtection": "Error protection",
       "protectionFailuresHelp": "Failures matching your rules reached the threshold, scheduling is paused for this account",
-      "matchedProtectionRules": "Rules matched when protection started"
+      "matchedProtectionRules": "Rules matched when protection started",
+      "autoSleep": "Auto-sleep",
+      "weeklyQuotaAutoSleep": "Weekly quota auto-sleep",
+      "weeklyQuotaAutoSleepHelp": "7-day weekly quota is exhausted. This account is automatically disabled to pause quota polling and probes",
+      "weeklyQuotaAutoSleepRecovery": "The account will be re-enabled automatically at the scheduled resume time; manually enabling or disabling exits auto-sleep",
+      "expectedAutoResume": "Expected auto-resume"
     },
     "fields": {
       "platformType": "Provider",

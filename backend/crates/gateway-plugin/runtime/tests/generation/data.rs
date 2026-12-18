@@ -59,6 +59,8 @@ fn account() -> AccountRecord {
         access_token_expires_at: None,
         next_refresh_at: None,
         enabled: true,
+        auto_disabled_reason: None,
+        auto_resume_at: None,
         concurrency_limit: None,
         weight: AccountWeight::new(1).unwrap(),
         model_access: Default::default(),

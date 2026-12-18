@@ -303,6 +303,34 @@ pub trait AccountStore:
         account_ids: &[gateway_core::account::ProviderAccountId],
         context: &MutationContext,
     ) -> AdminStoreResult<()>;
+
+    /// 返回命中周额度休眠分组白名单、已启用且带有本地额度快照的候选账号 ID
+    async fn list_weekly_quota_sleep_candidates(
+        &self,
+        _group_ids: &[gateway_core::routing::AccountGroupId],
+    ) -> AdminStoreResult<Vec<gateway_core::account::ProviderAccountId>> {
+        Ok(Vec::new())
+    }
+
+    /// 原子将仍处于启用且凭据非失效状态的周额度耗尽账号置为自动休眠，实际变更时推进配置版本
+    async fn auto_disable_weekly_quota_accounts(
+        &self,
+        _targets: &[(gateway_core::account::ProviderAccountId, DateTime<Utc>)],
+        _reason: &str,
+        _context: &MutationContext,
+    ) -> AdminStoreResult<Option<Revision>> {
+        Ok(None)
+    }
+
+    /// 原子恢复到达 `auto_resume_at` 的自动休眠账号；凭据失效的账号只清理标记不恢复启用
+    async fn auto_resume_weekly_quota_accounts(
+        &self,
+        _now: DateTime<Utc>,
+        _reason: &str,
+        _context: &MutationContext,
+    ) -> AdminStoreResult<Option<Revision>> {
+        Ok(None)
+    }
 }
 
 /// 可丢失账号运行态的管理读端口；跨存储编排由 Admin application service 拥有

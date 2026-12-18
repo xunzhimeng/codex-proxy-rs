@@ -71,6 +71,52 @@ pub fn validate_request_profile_count(count: usize) -> Result<(), &'static str> 
 /// 账号调度策略；由 Core 拥有稳定值与 wire 映射
 pub use gateway_core::account::RotationStrategy;
 
+/// 周额度耗尽自动休眠的默认提前恢复分钟数
+pub const DEFAULT_WEEKLY_QUOTA_AUTO_SLEEP_LEAD_MINUTES: u32 = 30;
+/// 周额度耗尽自动休眠的最大提前恢复分钟数（24 小时）
+pub const MAX_WEEKLY_QUOTA_AUTO_SLEEP_LEAD_MINUTES: u32 = 1440;
+/// 周额度耗尽自动休眠白名单允许配置的最大分组数量
+pub const MAX_WEEKLY_QUOTA_AUTO_SLEEP_GROUPS: usize = 256;
+
+/// 7 天周额度耗尽自动休眠与重置前自动恢复策略
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WeeklyQuotaAutoSleepSettings {
+    pub enabled: bool,
+    pub lead_minutes: u32,
+    pub group_ids: Vec<String>,
+}
+
+impl Default for WeeklyQuotaAutoSleepSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lead_minutes: DEFAULT_WEEKLY_QUOTA_AUTO_SLEEP_LEAD_MINUTES,
+            group_ids: Vec::new(),
+        }
+    }
+}
+
+impl WeeklyQuotaAutoSleepSettings {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.lead_minutes > MAX_WEEKLY_QUOTA_AUTO_SLEEP_LEAD_MINUTES {
+            return Err("weekly_quota_auto_sleep.lead_minutes");
+        }
+        if self.group_ids.len() > MAX_WEEKLY_QUOTA_AUTO_SLEEP_GROUPS {
+            return Err("weekly_quota_auto_sleep.group_ids");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for group_id in &self.group_ids {
+            if gateway_core::routing::AccountGroupId::new(group_id.clone()).is_err()
+                || !seen.insert(group_id.as_str())
+            {
+                return Err("weekly_quota_auto_sleep.group_ids");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 运行设置的共同值；版本、Provider 画像更新和数据库秘密由外层类型拥有
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeSettingsValues {
@@ -112,6 +158,8 @@ pub struct RuntimeSettingsValues {
     pub reset_credit_on_low_weekly_quota: bool,
     pub reset_credit_lead_minutes: u32,
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
+    #[serde(default)]
+    pub weekly_quota_auto_sleep: WeeklyQuotaAutoSleepSettings,
 }
 
 /// 完整运行设置事实
@@ -238,6 +286,7 @@ impl RuntimeSettingsValues {
         {
             return Err("reset_credit_max_weekly_remaining_percent");
         }
+        self.weekly_quota_auto_sleep.validate()?;
         self.openai_websocket_pool.validate()?;
         self.openai_request_settings.validate()?;
         self.request_location

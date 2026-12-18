@@ -94,6 +94,11 @@ export function useSettingsForm() {
     resetCreditOnLowWeeklyQuota: false,
     resetCreditLeadMinutes: 10 as number | null,
     resetCreditMaxWeeklyRemainingPercent: null as number | null,
+    weeklyQuotaAutoSleep: {
+      enabled: false,
+      leadMinutes: 30 as number | null,
+      groupIds: [] as string[],
+    },
   })
 
   function snapshot() {
@@ -142,6 +147,21 @@ export function useSettingsForm() {
   const responsesMaxDecompressedBodyMiBValue = numericModel('responsesMaxDecompressedBodyMiB')
   const resetCreditLeadMinutesValue = numericModel('resetCreditLeadMinutes')
   const resetCreditMaxWeeklyRemainingPercentValue = numericModel('resetCreditMaxWeeklyRemainingPercent')
+  const weeklyQuotaAutoSleepLeadMinutesValue = computed({
+    get: () => (form.weeklyQuotaAutoSleep.leadMinutes === null
+      ? ''
+      : String(form.weeklyQuotaAutoSleep.leadMinutes)),
+    set: (value: string) => {
+      if (!value.trim()) {
+        form.weeklyQuotaAutoSleep.leadMinutes = null
+        return
+      }
+      const parsed = Number(value)
+      form.weeklyQuotaAutoSleep.leadMinutes = Number.isFinite(parsed)
+        ? parsed
+        : null
+    },
+  })
   const usageRetentionDaysValue = numericModel('usageRetentionDays')
   const keyQueueTimeoutSecondsValue = numericModel('keyQueueTimeoutSeconds')
   const accountQueueTimeoutSecondsValue = numericModel('accountQueueTimeoutSeconds')
@@ -199,6 +219,13 @@ export function useSettingsForm() {
     form.resetCreditOnLowWeeklyQuota = data.resetCreditOnLowWeeklyQuota
     form.resetCreditLeadMinutes = data.resetCreditLeadMinutes
     form.resetCreditMaxWeeklyRemainingPercent = data.resetCreditMaxWeeklyRemainingPercent
+    form.weeklyQuotaAutoSleep = {
+      enabled: data.weeklyQuotaAutoSleep?.enabled ?? false,
+      leadMinutes: data.weeklyQuotaAutoSleep?.leadMinutes ?? 30,
+      groupIds: [
+        ...(data.weeklyQuotaAutoSleep?.groupIds ?? []),
+      ],
+    }
     mappings.value = Object.entries(data.modelMappings).map(([requestedModel, upstreamModel]) => ({
       requestedModel,
       upstreamModel,
@@ -359,6 +386,13 @@ export function useSettingsForm() {
         resetCreditOnLowWeeklyQuota: form.resetCreditOnLowWeeklyQuota,
         resetCreditLeadMinutes: (form.resetCreditOnLowWeeklyQuota ? savedSettings.form.resetCreditLeadMinutes : resetCreditLeadMinutes)!,
         resetCreditMaxWeeklyRemainingPercent,
+        weeklyQuotaAutoSleep: {
+          enabled: form.weeklyQuotaAutoSleep.enabled,
+          leadMinutes: form.weeklyQuotaAutoSleep.leadMinutes ?? 30,
+          groupIds: [
+            ...new Set(form.weeklyQuotaAutoSleep.groupIds),
+          ],
+        },
       })
       applySettings(result)
       ZNotification.success({
@@ -406,6 +440,7 @@ export function useSettingsForm() {
     usageRetentionDaysValue,
     resetCreditLeadMinutesValue,
     resetCreditMaxWeeklyRemainingPercentValue,
+    weeklyQuotaAutoSleepLeadMinutesValue,
     saveSettings,
     loadSettings,
   }

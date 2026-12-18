@@ -34,6 +34,7 @@ import RotationStrategyCard from './components/RotationStrategyCard.vue'
 import SettingsAccessSection from './components/settings-access/index.vue'
 import TokenRefreshCard from './components/TokenRefreshCard.vue'
 import WebSocketPoolCard from './components/WebSocketPoolCard.vue'
+import WeeklyQuotaAutoSleepCard from './components/WeeklyQuotaAutoSleepCard.vue'
 import { useSettingsForm } from './composables/useSettingsForm'
 import { useSettingsFormRules } from './composables/useSettingsFormRules'
 import { useSettingsLeaveGuard } from './composables/useSettingsLeaveGuard'
@@ -120,6 +121,7 @@ const {
   usageRetentionDaysValue,
   resetCreditLeadMinutesValue,
   resetCreditMaxWeeklyRemainingPercentValue,
+  weeklyQuotaAutoSleepLeadMinutesValue,
   detectLocation,
   addMapping,
   updateMapping,
@@ -256,6 +258,13 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
             />
             <TokenRefreshCard v-model:refresh-margin-seconds="refreshMarginSecondsValue" v-model:refresh-concurrency="refreshConcurrencyValue" />
             <AccountErrorProtectionCard v-model="form.accountErrorProtection" class="col-span-full" :disabled="disabled" />
+            <WeeklyQuotaAutoSleepCard
+              v-model:enabled="form.weeklyQuotaAutoSleep.enabled"
+              v-model:lead-minutes="weeklyQuotaAutoSleepLeadMinutesValue"
+              v-model:group-ids="form.weeklyQuotaAutoSleep.groupIds"
+              class="col-span-full"
+              :disabled="disabled"
+            />
             <PromptRewriteRulesCard v-model="form.promptRewriteRules" :ready="!loading && !error" :disabled="disabled" class="col-span-full" />
             <ModelAliasesCard
               :mappings="mappings"

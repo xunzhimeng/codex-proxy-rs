@@ -58,6 +58,8 @@ function connectionLogClass(tone: string) {
         <AccountStatusBadge
           :quota="account.quota"
           :status="account.status"
+          :auto-disabled-reason="account.autoDisabledReason"
+          :auto-resume-at-display="account.autoResumeAtDisplay"
           :error-reason="account.errorReason"
           :error-message="account.errorMessage"
           :rate-limit-recovery-display="account.quota.rateLimitRecoveryDisplay"

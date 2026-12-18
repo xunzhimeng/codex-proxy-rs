@@ -1,6 +1,7 @@
 //! 账号管理用例测试及共享 Provider、存储替身
 
 mod reset_credit_automation;
+mod weekly_quota_auto_sleep;
 
 use gateway_core::engine::probe::AccountProbeTarget;
 use std::{
@@ -1224,6 +1225,8 @@ impl AccountStore for FakeAccountStore {
             for account in self.accounts.lock().expect("accounts").iter_mut() {
                 if command.account_ids.contains(&account.id) {
                     account.enabled = enabled;
+                    account.auto_disabled_reason = None;
+                    account.auto_resume_at = None;
                 }
             }
         }
@@ -1257,12 +1260,91 @@ impl AccountStore for FakeAccountStore {
         self.record_context(context);
         self.require_commit()
     }
+
+    async fn list_weekly_quota_sleep_candidates(
+        &self,
+        group_ids: &[gateway_core::routing::AccountGroupId],
+    ) -> AdminStoreResult<Vec<ProviderAccountId>> {
+        self.record("store.list_weekly_quota_sleep_candidates");
+        if group_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let accounts = self.accounts.lock().expect("accounts");
+        Ok(accounts
+            .iter()
+            .filter(|account| {
+                account.enabled
+                    && account.credential_state != CredentialState::Invalid
+                    && account
+                        .groups
+                        .iter()
+                        .any(|group| group_ids.contains(&group.id))
+            })
+            .map(|account| ProviderAccountId::new(account.id.clone()).expect("account ID"))
+            .collect())
+    }
+
+    async fn auto_disable_weekly_quota_accounts(
+        &self,
+        targets: &[(ProviderAccountId, chrono::DateTime<Utc>)],
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<Revision>> {
+        self.record("store.auto_disable_weekly_quota_accounts");
+        self.record_context(context);
+        self.require_commit()?;
+        let mut updated = 0usize;
+        let mut accounts = self.accounts.lock().expect("accounts");
+        for (id, resume_at) in targets {
+            if let Some(account) = accounts.iter_mut().find(|a| a.id == id.as_str())
+                && account.enabled
+                && account.credential_state != CredentialState::Invalid
+            {
+                account.enabled = false;
+                account.auto_disabled_reason = Some(reason.to_owned());
+                account.auto_resume_at = Some(*resume_at);
+                updated += 1;
+            }
+        }
+        Ok((updated > 0).then(|| revision(2)))
+    }
+
+    async fn auto_resume_weekly_quota_accounts(
+        &self,
+        now: chrono::DateTime<Utc>,
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<Revision>> {
+        self.record("store.auto_resume_weekly_quota_accounts");
+        self.record_context(context);
+        self.require_commit()?;
+        let mut resumed = 0usize;
+        let mut accounts = self.accounts.lock().expect("accounts");
+        for account in accounts.iter_mut() {
+            if !account.enabled
+                && account.auto_disabled_reason.is_some()
+                && account.auto_resume_at.is_some_and(|at| at <= now)
+            {
+                if account.credential_state == CredentialState::Invalid {
+                    account.auto_disabled_reason = None;
+                    account.auto_resume_at = None;
+                } else if account.auto_disabled_reason.as_deref() == Some(reason) {
+                    account.enabled = true;
+                    account.auto_disabled_reason = None;
+                    account.auto_resume_at = None;
+                    resumed += 1;
+                }
+            }
+        }
+        Ok((resumed > 0).then(|| revision(3)))
+    }
 }
 
 #[derive(Default)]
 struct StaticSettingsStore {
     reset_credit_on_low_weekly_quota: bool,
     reset_credit_max_weekly_remaining_percent: Option<u32>,
+    weekly_quota_auto_sleep: gateway_admin::model::settings::WeeklyQuotaAutoSleepSettings,
 }
 
 #[async_trait]
@@ -1332,6 +1414,7 @@ impl SettingsStore for StaticSettingsStore {
                 reset_credit_on_low_weekly_quota: self.reset_credit_on_low_weekly_quota,
                 reset_credit_max_weekly_remaining_percent: self
                     .reset_credit_max_weekly_remaining_percent,
+                weekly_quota_auto_sleep: self.weekly_quota_auto_sleep.clone(),
             },
         })
     }
@@ -3812,6 +3895,8 @@ pub(super) fn account_record(kind: &str) -> AccountRecord {
         access_token_expires_at: Some(now + TimeDelta::hours(1)),
         next_refresh_at: Some(now + TimeDelta::minutes(30)),
         enabled: true,
+        auto_disabled_reason: None,
+        auto_resume_at: None,
         concurrency_limit: None,
         weight: gateway_core::account::AccountWeight::DEFAULT,
         credential_state: CredentialState::Ready,

@@ -146,7 +146,7 @@ impl PgProviderAccountRepository {
         let mut query = sqlx::QueryBuilder::<Postgres>::new(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -244,7 +244,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         let rows = sqlx::query(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -409,6 +409,8 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
                  credential_observed_at = $4,
                  last_error_reason = $5,
                  last_error_message = $6,
+                 auto_disabled_reason = case when $3 = 'invalid' then null else auto_disabled_reason end,
+                 auto_resume_at = case when $3 = 'invalid' then null else auto_resume_at end,
                  updated_at = greatest(now(), updated_at, $4)
              where id = $1 and credential_revision = $2
                and (credential_observed_at is null or credential_observed_at <= $4)",
@@ -428,7 +430,12 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
     async fn set_provider_account_enabled(&self, id: &str, enabled: bool) -> StoreResult<bool> {
         require_nonempty(ENTITY, "id", id)?;
         let result = sqlx::query(
-            "update provider_accounts set enabled = $2, updated_at = greatest(now(), updated_at) where id = $1",
+            "update provider_accounts
+             set enabled = $2,
+                 auto_disabled_reason = null,
+                 auto_resume_at = null,
+                 updated_at = greatest(now(), updated_at)
+             where id = $1",
         )
         .bind(id)
         .bind(enabled)
@@ -628,6 +635,8 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
             let recovered = sqlx::query_scalar::<_, String>(
                 "update provider_accounts
                  set enabled = true,
+                     auto_disabled_reason = null,
+                     auto_resume_at = null,
                      credential_state = case when credential_state = 'unknown' then 'unknown' else 'ready' end,
                      credential_observed_at = now(),
                      access_token_expires_at = case
@@ -842,6 +851,8 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            access_token_expires_at = excluded.access_token_expires_at,
            next_refresh_at = excluded.next_refresh_at,
            enabled = excluded.enabled,
+           auto_disabled_reason = null,
+           auto_resume_at = null,
            credential_state = excluded.credential_state,
            (provider_quota_json, quota_observed_at) = (
                select provider_accounts.provider_quota_json, provider_accounts.quota_observed_at
@@ -1061,7 +1072,10 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
     // 只把发生变化的列名交给审计，代理地址在数据库内比较
     let (updated, changed) = sqlx::query_as::<_, (i64, Vec<String>)>(
         "with saved as (update provider_accounts
-         set enabled = coalesce($2, enabled), concurrency_limit = case when $9 then $3 else concurrency_limit end, weight = coalesce($4, weight), updated_at = greatest(now(), updated_at),
+         set enabled = coalesce($2, enabled),
+             auto_disabled_reason = case when $2 is not null then null else auto_disabled_reason end,
+             auto_resume_at = case when $2 is not null then null else auto_resume_at end,
+             concurrency_limit = case when $9 then $3 else concurrency_limit end, weight = coalesce($4, weight), updated_at = greatest(now(), updated_at),
              (provider_quota_json, quota_observed_at) = (
                  select provider_quota_json, quota_observed_at
                  where quota_paused or not $5 or outbound_proxy_url is not distinct from $6
@@ -1377,7 +1391,7 @@ impl PgProviderAccountRepository {
         let rows = sqlx::query(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at

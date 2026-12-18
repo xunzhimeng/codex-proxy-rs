@@ -811,6 +811,7 @@ async fn threshold_services(
         .settings(Arc::new(StaticSettingsStore {
             reset_credit_on_low_weekly_quota: early,
             reset_credit_max_weekly_remaining_percent: max_remaining,
+            ..Default::default()
         }))
         .provider(provider)
         .probe(Arc::new(SuccessfulAccountProbe))

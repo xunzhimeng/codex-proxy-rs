@@ -417,6 +417,15 @@
       "thresholdHelp": "Skip automatic use when the remaining quota exceeds this threshold, leave blank for no limit",
       "weeklyQuotaLimit": "Reset credit remaining weekly quota threshold"
     },
+    "weeklyQuotaAutoSleep": {
+      "title": "Weekly quota auto-sleep",
+      "description": "Automatically disable accounts when their 7-day weekly quota is exhausted to stop polling and probes, then re-enable before reset. Manually disabled, degraded, or invalid-credential accounts are never auto-resumed",
+      "enableLabel": "Enable weekly quota auto-sleep",
+      "leadMinutesLabel": "Resume before reset",
+      "leadMinutesHelp": "Minutes before weekly reset to automatically re-enable the account (0–1,440, default 30; enter 0 to resume at reset)",
+      "groupsLabel": "Target account groups",
+      "groupsHelp": "Only accounts in the selected groups will auto-sleep. Already sleeping accounts still auto-resume on schedule even if this policy is disabled"
+    },
     "advanceUsageTimeMinutes": "Advance usage time",
     "resetCardAdvanceTime": "Reset card advance time",
     "remainingWeeklyQuotaLimit": "Remaining weekly quota limit",
@@ -729,6 +738,7 @@
       "invalidBodyLimit": "Request body limit must be a positive integer in MiB",
       "invalidQuotaThreshold": "Remaining weekly quota threshold must be an integer from 0 to 100, leave blank for no limit",
       "invalidResetLeadTime": "Reset credit lead time must be an integer from 1 to 1,440 minutes",
+      "invalidWeeklyAutoSleepLeadMinutes": "Resume lead time must be an integer from 0 to 1,440 minutes",
       "invalidRetention": "History retention must be a positive integer",
       "invalidQueueSettings": "Queue capacity must be an integer from 0 to 1,000 and timeout from 1 to 120 seconds",
       "invalidProbeModel": "The probe model must be at most 128 characters without control characters",

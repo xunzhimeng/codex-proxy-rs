@@ -22,6 +22,9 @@ pub use gateway_core::account::{
     QuotaState, resolve_account_status,
 };
 
+/// 7 天周额度耗尽触发自动休眠的持久化原因标识
+pub const AUTO_DISABLED_REASON_WEEKLY_QUOTA: &str = "weekly_quota_exhausted";
+
 /// 账号可用的管理操作
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderAccountCapabilities {
@@ -210,6 +213,8 @@ pub struct AccountRecord {
     pub access_token_expires_at: Option<DateTime<Utc>>,
     pub next_refresh_at: Option<DateTime<Utc>>,
     pub enabled: bool,
+    pub auto_disabled_reason: Option<String>,
+    pub auto_resume_at: Option<DateTime<Utc>>,
     pub concurrency_limit: Option<AccountConcurrencyLimit>,
     pub weight: AccountWeight,
     pub model_access: gateway_core::account::AccountModelAccess,

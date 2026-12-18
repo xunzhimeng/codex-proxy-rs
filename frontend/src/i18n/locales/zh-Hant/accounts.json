@@ -761,7 +761,12 @@
       "expectedToRecover": "預計恢復",
       "errorProtection": "錯誤保護",
       "protectionFailuresHelp": "匹配規則的失敗累計達到閾值，系統已暫停該賬號的調度",
-      "matchedProtectionRules": "觸發時命中的規則"
+      "matchedProtectionRules": "觸發時命中的規則",
+      "autoSleep": "自動休眠",
+      "weeklyQuotaAutoSleep": "週額度耗盡自動休眠",
+      "weeklyQuotaAutoSleepHelp": "7 天週額度已耗盡，系統已自動停用該賬號以暫停額度輪詢與探測",
+      "weeklyQuotaAutoSleepRecovery": "到達預計自動恢復時間後系統會自動重新啓用；手動啓用或停用將退出自動休眠",
+      "expectedAutoResume": "預計自動恢復"
     },
     "fields": {
       "platformType": "平臺",

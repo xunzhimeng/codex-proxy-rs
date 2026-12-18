@@ -111,6 +111,15 @@ pub(super) fn account_view(
             }
         })
         .collect();
+    let auto_sleep_active = !account.enabled && account.auto_disabled_reason.is_some();
+    let auto_disabled_reason = auto_sleep_active
+        .then_some(account.auto_disabled_reason)
+        .flatten();
+    let auto_resume_at = auto_sleep_active
+        .then_some(account.auto_resume_at)
+        .flatten();
+    let auto_resume_at_display = auto_resume_at.as_ref().map(|value| time.datetime(value));
+    let auto_resume_at = auto_resume_at.as_ref().map(|value| time.rfc3339(value));
     AccountView {
         daybreak,
         schedule_duty,
@@ -144,6 +153,9 @@ pub(super) fn account_view(
             .map(|reason| reason.as_str().to_owned()),
         error_message: projection.error_message,
         enabled: account.enabled,
+        auto_disabled_reason,
+        auto_resume_at,
+        auto_resume_at_display,
         concurrency_limit: account.concurrency_limit.map(|limit| limit.get()),
         capacity: AccountCapacityView {
             used_slots: capacity.used_slots,

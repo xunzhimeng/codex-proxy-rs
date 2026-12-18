@@ -1,6 +1,6 @@
 import type { Component } from 'vue'
 import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
-import { AlertTriangle, CircleCheck, Gauge, Power, Timer } from '@lucide/vue'
+import { AlertTriangle, CircleCheck, Gauge, Moon, Power, Timer } from '@lucide/vue'
 import { computed } from 'vue'
 import { quotaWindowLabel } from '@/components/account-usage-window/presenter'
 import { t } from '@/i18n'
@@ -41,6 +41,8 @@ interface AccountStatusPresentation {
 interface AccountStatusPresentationInput {
   quota?: AccountQuota
   status: AccountStatus
+  autoDisabledReason?: string | null
+  autoResumeAtDisplay?: string | null
   errorReason: AccountErrorReason | null
   errorMessage: string | null
   rateLimitRecoveryDisplay: string | null
@@ -138,8 +140,11 @@ export function resolveAccountStatusPresentation(
   input: AccountStatusPresentationInput,
 ): AccountStatusPresentation {
   const { status, quota } = input
-  // 标签与筛选共用账号状态，错误保护和刷新退避只补充详情。
-  const label = statusLabels.value[status]
+  const isWeeklyAutoSleep = status === 'disabled' && input.autoDisabledReason === 'weekly_quota_exhausted'
+  // 标签与筛选共用账号状态，错误保护、自动休眠和刷新退避只补充详情。
+  const label = isWeeklyAutoSleep
+    ? t('accounts.status.autoSleep')
+    : statusLabels.value[status]
   const isBackoff = status !== 'disabled'
     && input.nextRefreshAt !== null
     && Date.parse(input.nextRefreshAt) > input.now
@@ -173,7 +178,16 @@ export function resolveAccountStatusPresentation(
     ? details.value.refresh_backoff
     : details.value[status]
   let { title = label, description, recoveryHint } = detail
-  if (isProtected) {
+  let icon = detail.icon
+  let statusStyle = statusStyles[statusTones[status]]
+  if (isWeeklyAutoSleep) {
+    title = t('accounts.status.weeklyQuotaAutoSleep')
+    description = t('accounts.status.weeklyQuotaAutoSleepHelp')
+    recoveryHint = t('accounts.status.weeklyQuotaAutoSleepRecovery')
+    icon = Moon
+    statusStyle = statusStyles.info
+  }
+  else if (isProtected) {
     title = t('accounts.status.errorProtection')
     description = t('accounts.status.protectionFailuresHelp')
     recoveryHint = waitsForProbe
@@ -216,6 +230,13 @@ export function resolveAccountStatusPresentation(
       })
     }
   }
+  if (isWeeklyAutoSleep && input.autoResumeAtDisplay) {
+    times.push({
+      key: 'auto_resume',
+      label: t('accounts.status.expectedAutoResume'),
+      value: input.autoResumeAtDisplay,
+    })
+  }
   if (nextRefreshDisplay) {
     times.push({
       key: 'refresh',
@@ -226,6 +247,7 @@ export function resolveAccountStatusPresentation(
   const hasDetail = status === 'error'
     || status === 'rate_limited'
     || status === 'quota_paused'
+    || isWeeklyAutoSleep
     || isBackoff
     || modelRateLimits.length > 0
   const retry = nextRefreshDisplay
@@ -243,12 +265,12 @@ export function resolveAccountStatusPresentation(
   })
 
   return {
-    statusStyle: statusStyles[statusTones[status]],
+    statusStyle,
     label,
     title,
     description,
     recoveryHint,
-    icon: detail.icon,
+    icon,
     hasDetail,
     errorText: input.errorMessage || null,
     times,
