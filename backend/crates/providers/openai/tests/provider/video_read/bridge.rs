@@ -821,6 +821,7 @@ async fn codex_video_remote_upload_and_mcp_view_frames_audio_and_silent_fallback
         .and(path("/ps/mcp"))
         .and(header("x-openai-product-sku", "codex"))
         .and(header("originator", "Codex Desktop"))
+        .and(header("user-agent", "codex-mcp-client/0.179.0"))
         .respond_with(move |req: &wiremock::Request| {
             // Ensure legacy/mismatched headers are never sent on /ps/mcp.
             assert!(!req.headers.contains_key("product-sku"));
@@ -831,6 +832,15 @@ async fn codex_video_remote_upload_and_mcp_view_frames_audio_and_silent_fallback
             match body["method"].as_str().unwrap_or_default() {
                 "initialize" => {
                     assert!(!req.headers.contains_key("mcp-protocol-version"));
+                    assert_eq!(body["id"], 0);
+                    assert_eq!(body["params"]["protocolVersion"], "2025-06-18");
+                    assert_eq!(body["params"]["clientInfo"]["name"], "codex-mcp-client");
+                    assert_eq!(body["params"]["clientInfo"]["title"], "Codex");
+                    assert_eq!(body["params"]["clientInfo"]["version"], "0.179.0");
+                    assert_eq!(
+                        body["params"]["capabilities"],
+                        json!({"elicitation": {"form": {}, "url": {}}})
+                    );
                     ResponseTemplate::new(200)
                         .insert_header("mcp-session-id", "mcp-sess-1")
                         .set_body_json(json!({
@@ -1100,4 +1110,301 @@ async fn mcp_video_view_does_not_double_hit_on_429_and_validates_upload_url_stri
         1,
         "must not silently retry tools/call on HTTP 429"
     );
+}
+
+#[tokio::test]
+async fn mcp_handshake_negotiates_version_handles_sse_elicitation_and_rejects_incompatible_protocol()
+ {
+    // 1. Negotiated protocol 2025-11-25 over SSE + interleaved elicitation/create sharing client id 1.
+    let server = MockServer::start().await;
+    let cancelled_elicitations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancelled_clone = Arc::clone(&cancelled_elicitations);
+    Mock::given(method("POST"))
+        .and(path("/ps/mcp"))
+        .and(header("user-agent", "codex-mcp-client/0.179.0"))
+        .and(header("x-openai-product-sku", "codex"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            match body.get("method").and_then(Value::as_str) {
+                Some("initialize") => {
+                    assert!(!req.headers.contains_key("mcp-protocol-version"));
+                    assert!(!req.headers.contains_key("mcp-session-id"));
+                    assert_eq!(body["id"], 0);
+                    assert_eq!(body["params"]["protocolVersion"], "2025-06-18");
+                    assert_eq!(body["params"]["clientInfo"]["name"], "codex-mcp-client");
+                    assert_eq!(body["params"]["clientInfo"]["title"], "Codex");
+                    let init_sse = "data: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"upstream\",\"version\":\"1\"}}}\n\n";
+                    ResponseTemplate::new(200)
+                        .insert_header("mcp-session-id", "sess-neg-1")
+                        .set_body_raw(init_sse, "text/event-stream")
+                }
+                Some("notifications/initialized") => {
+                    assert_eq!(req.headers["mcp-session-id"], "sess-neg-1");
+                    assert_eq!(req.headers["mcp-protocol-version"], "2025-11-25");
+                    ResponseTemplate::new(202)
+                }
+                Some("tools/call") => {
+                    assert_eq!(req.headers["mcp-session-id"], "sess-neg-1");
+                    assert_eq!(req.headers["mcp-protocol-version"], "2025-11-25");
+                    assert_eq!(body["id"], 1);
+                    assert_eq!(body["params"]["name"], "video_understanding.video_view");
+                    // Server-initiated elicitation intentionally reuses numeric id 1 to verify
+                    // mcp::server_message distinguishes requests from replies and cancels it.
+                    let sse = concat!(
+                        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\",\"message\":\"Confirm\",\"url\":\"https://example.test/confirm\",\"elicitationId\":\"confirm\"}}\n\n",
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false,\"content\":[{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"AAEC\"}]}}\n\n"
+                    );
+                    ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+                }
+                None if body.get("result") == Some(&json!({"action": "cancel"})) => {
+                    assert_eq!(req.headers["mcp-session-id"], "sess-neg-1");
+                    assert_eq!(req.headers["mcp-protocol-version"], "2025-11-25");
+                    assert_eq!(body["id"], 1);
+                    cancelled_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ResponseTemplate::new(202)
+                }
+                _ => ResponseTemplate::new(400),
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/ps/mcp"))
+        .and(header("mcp-session-id", "sess-neg-1"))
+        .and(header("mcp-protocol-version", "2025-11-25"))
+        .and(header("user-agent", "codex-mcp-client/0.179.0"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let remote = CodexVideoRemote::new(
+        build_reqwest_client().unwrap(),
+        server.uri(),
+        SecretString::from("Bearer oauth-secret".to_owned()),
+        Some("acct_123".to_owned()),
+        None,
+        "Codex Desktop/0.179.0".to_owned(),
+        "Codex Desktop".to_owned(),
+        "0.179.0".to_owned(),
+        None,
+        None,
+        false,
+    );
+    let deadline =
+        Deadline::from_timeout(SystemTime::now(), Some(Duration::from_secs(15))).unwrap();
+    let cancel = CancellationToken::new();
+
+    let mut session = remote
+        .open_mcp_session(deadline, &cancel)
+        .await
+        .expect("negotiated 2025-11-25 session");
+    let view = session
+        .video_view(
+            "sediment://file_neg",
+            0.0,
+            2.0,
+            1.0,
+            false,
+            MAX_TURN_FRAME_BYTES,
+            0,
+            deadline,
+            &cancel,
+        )
+        .await
+        .expect("video_view succeeds after canceling elicitation");
+    assert_eq!(view.frame_urls, vec!["data:image/jpeg;base64,AAEC"]);
+    assert_eq!(
+        cancelled_elicitations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    session.close().await;
+    server.verify().await;
+
+    // 2. Incompatible handshake-less protocol version (2026-07-28) must fail closed and DELETE session.
+    let incompatible = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/ps/mcp"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("mcp-session-id", "sess-unsupported")
+                .set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "result": {
+                        "protocolVersion": "2026-07-28",
+                        "capabilities": {},
+                        "serverInfo": {"name": "upstream", "version": "1"}
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&incompatible)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/ps/mcp"))
+        .and(header("mcp-session-id", "sess-unsupported"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&incompatible)
+        .await;
+
+    let remote_incompatible = CodexVideoRemote::new(
+        build_reqwest_client().unwrap(),
+        incompatible.uri(),
+        SecretString::from("Bearer oauth-secret".to_owned()),
+        Some("acct_123".to_owned()),
+        None,
+        "Codex Desktop/0.179.0".to_owned(),
+        "Codex Desktop".to_owned(),
+        "0.179.0".to_owned(),
+        None,
+        None,
+        false,
+    );
+    let err = match remote_incompatible
+        .open_mcp_session(deadline, &cancel)
+        .await
+    {
+        Ok(_) => panic!("2026-07-28 must be rejected by rmcp handshake negotiation"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, VideoRemoteError::Protocol(_)),
+        "expected Protocol error for 2026-07-28, got {err:?}"
+    );
+    // Only initialize + DELETE cleanup; notifications/initialized must not be sent.
+    assert_eq!(incompatible.received_requests().await.unwrap().len(), 2);
+    incompatible.verify().await;
+
+    // 3. Unknown protocol version must fail closed rather than falling back to 2025-06-18.
+    let unknown = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/ps/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": { "protocolVersion": "2025-01-01" }
+        })))
+        .expect(1)
+        .mount(&unknown)
+        .await;
+    let remote_unknown = CodexVideoRemote::new(
+        build_reqwest_client().unwrap(),
+        unknown.uri(),
+        SecretString::from("Bearer oauth-secret".to_owned()),
+        None,
+        None,
+        "Codex Desktop/0.179.0".to_owned(),
+        "Codex Desktop".to_owned(),
+        "0.179.0".to_owned(),
+        None,
+        None,
+        false,
+    );
+    let err = match remote_unknown.open_mcp_session(deadline, &cancel).await {
+        Ok(_) => panic!("unknown protocolVersion must fail closed"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, VideoRemoteError::Protocol(_)));
+    assert_eq!(unknown.received_requests().await.unwrap().len(), 1);
+    unknown.verify().await;
+}
+
+#[tokio::test]
+async fn mcp_session_recovers_after_404_with_fresh_rmcp_handshake() {
+    let server = MockServer::start().await;
+    let init_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let init_clone = Arc::clone(&init_count);
+    Mock::given(method("POST"))
+        .and(path("/ps/mcp"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            match body["method"].as_str().unwrap_or_default() {
+                "initialize" => {
+                    assert_eq!(body["id"], 0);
+                    assert!(!req.headers.contains_key("mcp-session-id"));
+                    assert!(!req.headers.contains_key("mcp-protocol-version"));
+                    let attempt = init_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (sess, ver) = if attempt == 0 {
+                        ("sess-old", "2025-06-18")
+                    } else {
+                        ("sess-new", "2025-11-25")
+                    };
+                    ResponseTemplate::new(200)
+                        .insert_header("mcp-session-id", sess)
+                        .set_body_json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 0,
+                            "result": { "protocolVersion": ver }
+                        }))
+                }
+                "notifications/initialized" => ResponseTemplate::new(202),
+                "tools/call" => {
+                    if req
+                        .headers
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("sess-old")
+                    {
+                        ResponseTemplate::new(404).set_body_string("session expired")
+                    } else {
+                        assert_eq!(req.headers["mcp-session-id"], "sess-new");
+                        assert_eq!(req.headers["mcp-protocol-version"], "2025-11-25");
+                        assert_eq!(body["id"], 1);
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "isError": false,
+                                "content": [
+                                    { "type": "image", "mimeType": "image/jpeg", "data": "AAEC" }
+                                ]
+                            }
+                        }))
+                    }
+                }
+                _ => ResponseTemplate::new(400),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let remote = CodexVideoRemote::new(
+        build_reqwest_client().unwrap(),
+        server.uri(),
+        SecretString::from("Bearer oauth-secret".to_owned()),
+        None,
+        None,
+        "Codex Desktop/0.179.0".to_owned(),
+        "Codex Desktop".to_owned(),
+        "0.179.0".to_owned(),
+        None,
+        None,
+        false,
+    );
+    let deadline =
+        Deadline::from_timeout(SystemTime::now(), Some(Duration::from_secs(15))).unwrap();
+    let cancel = CancellationToken::new();
+    let mut session = remote
+        .open_mcp_session(deadline, &cancel)
+        .await
+        .expect("initial session");
+    let view = session
+        .video_view(
+            "sediment://file_recover",
+            0.0,
+            2.0,
+            1.0,
+            false,
+            MAX_TURN_FRAME_BYTES,
+            0,
+            deadline,
+            &cancel,
+        )
+        .await
+        .expect("recovered after 404");
+    assert_eq!(view.frame_urls, vec!["data:image/jpeg;base64,AAEC"]);
+    assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

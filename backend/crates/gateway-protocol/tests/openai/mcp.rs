@@ -1,8 +1,11 @@
 //! 视频 MCP 的协议版本协商和本地握手互通测试
 
-use gateway_protocol::openai::mcp;
+use gateway_protocol::openai::{
+    VIDEO_VIEW_TOOL,
+    mcp::{self, RpcReply},
+};
 use rmcp::model::{InitializeResult, JsonRpcResponse, ProtocolVersion};
-use serde_json::json;
+use serde_json::{Map, json};
 
 #[test]
 fn discovery_uses_the_negotiated_server_identity_and_only_advertises_video_tools() {
@@ -67,4 +70,45 @@ fn video_negotiates_only_known_versions_with_an_initialize_handshake() {
             "{version}"
         );
     }
+}
+
+#[test]
+fn call_tool_and_parse_rpc_reply_follow_rmcp_jsonrpc_contract() {
+    let mut arguments = Map::new();
+    arguments.insert("source_ref".to_owned(), json!("sediment://file_demo"));
+    let mut meta = Map::new();
+    meta.insert(
+        "_codex_apps".to_owned(),
+        json!({"contains_mcp_source": true}),
+    );
+
+    let encoded = serde_json::to_value(mcp::call_tool(1, VIDEO_VIEW_TOOL, arguments, meta))
+        .expect("serialize rmcp tools/call");
+    assert_eq!(encoded["jsonrpc"], "2.0");
+    assert_eq!(encoded["id"], 1);
+    assert_eq!(encoded["method"], "tools/call");
+    assert_eq!(encoded["params"]["name"], VIDEO_VIEW_TOOL);
+    assert_eq!(
+        encoded["params"]["arguments"]["source_ref"],
+        "sediment://file_demo"
+    );
+    assert_eq!(
+        encoded["params"]["_meta"]["_codex_apps"]["contains_mcp_source"],
+        true
+    );
+
+    let ok_reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}});
+    assert!(matches!(
+        mcp::parse_rpc_reply(&serde_json::to_vec(&ok_reply).unwrap()),
+        Some(RpcReply::Result(result)) if result == json!({"content": []})
+    ));
+
+    let err_reply =
+        json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}});
+    assert!(matches!(
+        mcp::parse_rpc_reply(&serde_json::to_vec(&err_reply).unwrap()),
+        Some(RpcReply::Error(message)) if message == "boom"
+    ));
+
+    assert!(mcp::parse_rpc_reply(br#"{"jsonrpc":"2.0","id":1}"#).is_none());
 }

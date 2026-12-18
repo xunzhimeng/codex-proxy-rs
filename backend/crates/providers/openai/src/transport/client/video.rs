@@ -27,15 +27,24 @@ use super::backend::{
 use crate::profile::CodexWireProfile;
 use crate::transport::{endpoint_url, response_meta};
 
-const SESSION: &str = "mcp-session-id";
-const VERSION: &str = "mcp-protocol-version";
-const PRODUCT: &str = "x-openai-product-sku";
+pub(crate) const MCP_SESSION_HEADER: &str = "mcp-session-id";
+pub(crate) const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+pub(crate) const MCP_PRODUCT_SKU_HEADER: &str = "x-openai-product-sku";
+pub(crate) const MCP_PRODUCT_SKU: &str = "codex";
+pub(crate) const MCP_ACCEPT_HEADER: &str = "application/json, text/event-stream";
+
+const SESSION: &str = MCP_SESSION_HEADER;
+const VERSION: &str = MCP_PROTOCOL_VERSION_HEADER;
+const PRODUCT: &str = MCP_PRODUCT_SKU_HEADER;
+
+pub(crate) fn mcp_user_agent_for_version(
+    version: &str,
+) -> Result<HeaderValue, reqwest::header::InvalidHeaderValue> {
+    HeaderValue::from_str(&format!("{CLIENT_NAME}/{version}"))
+}
 
 pub(super) fn mcp_user_agent(profile: &CodexWireProfile) -> CodexClientResult<HeaderValue> {
-    Ok(HeaderValue::from_str(&format!(
-        "{CLIENT_NAME}/{}",
-        profile.codex_version
-    ))?)
+    Ok(mcp_user_agent_for_version(&profile.codex_version)?)
 }
 
 fn mcp_client_version<'a>(headers: &'a HeaderMap, profile: &'a CodexWireProfile) -> &'a str {
@@ -223,12 +232,9 @@ impl CodexBackendClient {
         mut headers: HeaderMap,
         profile: &CodexWireProfile,
     ) -> CodexClientResult<EndpointResponse> {
-        headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/json, text/event-stream"),
-        );
+        headers.insert(ACCEPT, HeaderValue::from_static(MCP_ACCEPT_HEADER));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(PRODUCT, HeaderValue::from_static("codex"));
+        headers.insert(PRODUCT, HeaderValue::from_static(MCP_PRODUCT_SKU));
         let version = mcp_client_version(&headers, profile);
         let init = control_body(mcp::initialize(version))?;
         let post = self.video_rpc_post(url, &headers, init).await?;

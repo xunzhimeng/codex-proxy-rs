@@ -26,3 +26,7 @@ pub(super) use backend::{
 pub(crate) use files::CodexFilesApiResponse;
 pub(crate) use json::{JsonEndpoint, VideoMcp};
 pub use live::CodexLiveCallResponse;
+pub(crate) use video::{
+    MCP_ACCEPT_HEADER, MCP_PRODUCT_SKU, MCP_PRODUCT_SKU_HEADER, MCP_PROTOCOL_VERSION_HEADER,
+    MCP_SESSION_HEADER, mcp_user_agent_for_version,
+};

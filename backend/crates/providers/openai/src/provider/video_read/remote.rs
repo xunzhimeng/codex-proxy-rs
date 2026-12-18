@@ -6,33 +6,35 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use gateway_core::lifecycle::{CancellationToken, Deadline};
-use gateway_protocol::openai::sse::SseEventDecoder;
+use gateway_protocol::http::is_event_stream;
+use gateway_protocol::openai::VIDEO_VIEW_TOOL;
+use gateway_protocol::openai::mcp::{self, RpcReply, ServerMessage};
+use gateway_protocol::openai::sse::{SseEvent, SseEventDecoder};
 use reqwest::StatusCode;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
     USER_AGENT,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::transport::client::{read_capped_response_body, retry_after_seconds};
+use crate::profile::CodexWireProfile;
+use crate::transport::client::{
+    MCP_ACCEPT_HEADER, MCP_PRODUCT_SKU, MCP_PRODUCT_SKU_HEADER, MCP_PROTOCOL_VERSION_HEADER,
+    MCP_SESSION_HEADER, mcp_user_agent_for_version, read_capped_response_body, retry_after_seconds,
+};
 use crate::transport::{CodexUpstreamDiagnostics, endpoint_url, response_meta};
 
 const FILE_URI_PREFIX: &str = "sediment://";
 const FILE_USE_CASE: &str = "codex";
 const UPLOAD_SAFE_FILENAME: &str = "video.mp4";
 const VIDEO_CONNECTOR_ID: &str = "connector_openai_video_tool";
-const VIDEO_VIEW_TOOL: &str = "video_understanding.video_view";
 const VIDEO_VIEW_ACTION: &str = "video_view";
 const VIDEO_VIEW_RESOURCE_URI: &str =
     "/connector_openai_video_tool/implicit_link::connector_openai_video_tool/video_view";
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
-const MCP_CLIENT_NAME: &str = "codex-mcp-client";
-const DEFAULT_MCP_CLIENT_VERSION: &str = "0.179.0";
-const MCP_PRODUCT_SKU: &str = "codex";
 
 pub(crate) const VIEW_RESOLUTION: u32 = 360;
 pub(crate) const MAX_FRAMES_PER_CALL: usize = 12;
@@ -134,7 +136,7 @@ impl CodexVideoRemote {
         is_fedramp: bool,
     ) -> Self {
         let client_version = if client_version.trim().is_empty() {
-            DEFAULT_MCP_CLIENT_VERSION.to_owned()
+            CodexWireProfile::default().codex_version
         } else {
             client_version.trim().to_owned()
         };
@@ -228,9 +230,9 @@ impl CodexVideoRemote {
             remote: self.clone(),
             mcp_url: endpoint_url(&self.backend_base_url, "/ps/mcp"),
             session_id: None,
-            // 仅在 initialize 协商成功后设置 MCP-Protocol-Version，符合官方 MCP/rmcp 约定
-            protocol_version: String::new(),
-            next_id: 0,
+            // 仅在 initialize 按 rmcp 协商成功后设置 MCP-Protocol-Version
+            protocol_version: None,
+            next_id: mcp::INITIALIZE_ID + 1,
             audio_supported: true,
         };
         session.initialize(deadline, cancellation).await?;
@@ -500,8 +502,8 @@ pub struct McpVideoSession {
     remote: CodexVideoRemote,
     mcp_url: String,
     session_id: Option<String>,
-    protocol_version: String,
-    next_id: u64,
+    protocol_version: Option<String>,
+    next_id: i64,
     audio_supported: bool,
 }
 
@@ -511,46 +513,56 @@ impl McpVideoSession {
         deadline: Deadline,
         cancellation: &CancellationToken,
     ) -> Result<(), VideoRemoteError> {
-        let init_id = self.next_request_id();
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "elicitation": {
-                        "form": {},
-                        "url": {}
-                    }
-                },
-                "clientInfo": {
-                    "name": MCP_CLIENT_NAME,
-                    "title": "Codex",
-                    "version": self.remote.client_version,
-                }
-            }
-        });
-        let (result, session_id) = self
-            .send_rpc(&init_req, Some(init_id), false, deadline, cancellation)
-            .await?;
-        if let Some(session_id) = session_id {
-            self.session_id = Some(session_id);
-        }
-        let negotiated = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
+        let response = {
+            let init_req = mcp::initialize(&self.remote.client_version);
+            self.post_mcp(&init_req, deadline, cancellation).await?
+        };
+        if let Some(session_id) = response
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or(MCP_PROTOCOL_VERSION);
-        self.protocol_version = negotiated.to_owned();
-        let notify = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-        });
-        let _ = self
-            .send_rpc(&notify, None, false, deadline, cancellation)
-            .await;
+        {
+            self.session_id = Some(session_id.to_owned());
+        }
+        let handshake = async {
+            let init_raw = self
+                .read_rpc_reply(
+                    response,
+                    &Value::from(mcp::INITIALIZE_ID),
+                    deadline,
+                    cancellation,
+                )
+                .await?;
+            match mcp::parse_rpc_reply(&init_raw) {
+                Some(RpcReply::Error(detail)) => {
+                    return Err(VideoRemoteError::Protocol(detail));
+                }
+                Some(RpcReply::Result(_)) => {}
+                None => {
+                    return Err(VideoRemoteError::Protocol(
+                        "invalid MCP initialize response".to_owned(),
+                    ));
+                }
+            }
+            let negotiated = mcp::negotiated_version(&init_raw).ok_or_else(|| {
+                VideoRemoteError::Protocol("unsupported MCP protocol version".to_owned())
+            })?;
+            self.protocol_version = Some(negotiated);
+            let _ = self
+                .post_mcp(&mcp::initialized(), deadline, cancellation)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = handshake {
+            // 握手失败时若上游已分配会话，尽力释放后再返回，不发送后续工具调用
+            self.close().await;
+            self.session_id = None;
+            self.protocol_version = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -646,7 +658,8 @@ impl McpVideoSession {
             {
                 // MCP 服务端回收会话返回 404 时重建会话并重试当前 tools/call 一次
                 self.session_id = None;
-                self.protocol_version.clear();
+                self.protocol_version = None;
+                self.next_id = mcp::INITIALIZE_ID + 1;
                 self.initialize(deadline, cancellation).await?;
                 self.video_view_once(
                     source_ref,
@@ -684,39 +697,40 @@ impl McpVideoSession {
         } else {
             json!(["frames"])
         };
-        let mut arguments = json!({
-            "source_ref": source_ref,
-            "start": start,
-            "resolution": VIEW_RESOLUTION,
-            "modalities": modalities,
-        });
-        if let Some(obj) = arguments.as_object_mut() {
-            if end > 0.0 {
-                obj.insert("end".to_owned(), json!(end));
-            }
-            if fps > 0.0 {
-                obj.insert("fps".to_owned(), json!(fps));
-            }
+        let mut arguments = Map::new();
+        arguments.insert("source_ref".to_owned(), json!(source_ref));
+        arguments.insert("start".to_owned(), json!(start));
+        arguments.insert("resolution".to_owned(), json!(VIEW_RESOLUTION));
+        arguments.insert("modalities".to_owned(), modalities);
+        if end > 0.0 {
+            arguments.insert("end".to_owned(), json!(end));
         }
-        let call_req = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "tools/call",
-            "params": {
-                "name": VIDEO_VIEW_TOOL,
-                "arguments": arguments,
-                "_meta": {
-                    "_codex_apps": {
-                        "resource_uri": VIDEO_VIEW_RESOURCE_URI,
-                        "contains_mcp_source": true,
-                        "call_id": format!("call_{}", Uuid::new_v4()),
-                    }
-                }
-            }
-        });
-        let (result, _) = self
-            .send_rpc(&call_req, Some(req_id), true, deadline, cancellation)
+        if fps > 0.0 {
+            arguments.insert("fps".to_owned(), json!(fps));
+        }
+        let mut meta = Map::new();
+        meta.insert(
+            "_codex_apps".to_owned(),
+            json!({
+                "resource_uri": VIDEO_VIEW_RESOURCE_URI,
+                "contains_mcp_source": true,
+                "call_id": format!("call_{}", Uuid::new_v4()),
+            }),
+        );
+        let call_req = mcp::call_tool(req_id, VIDEO_VIEW_TOOL, arguments, meta);
+        let response = self.post_mcp(&call_req, deadline, cancellation).await?;
+        let raw = self
+            .read_rpc_reply(response, &Value::from(req_id), deadline, cancellation)
             .await?;
+        let result = match mcp::parse_rpc_reply(&raw) {
+            Some(RpcReply::Result(result)) => result,
+            Some(RpcReply::Error(detail)) => return Err(VideoRemoteError::ToolError(detail)),
+            None => {
+                return Err(VideoRemoteError::Protocol(
+                    "MCP JSON-RPC response missing result".to_owned(),
+                ));
+            }
+        };
         if result
             .get("isError")
             .and_then(Value::as_bool)
@@ -737,15 +751,12 @@ impl McpVideoSession {
 
     /// 尽力关闭上游 MCP 会话；忽略关闭失败
     pub async fn close(&self) {
-        let Some(session_id) = self.session_id.as_deref() else {
+        if self.session_id.is_none() {
             return;
-        };
-        let Ok(mut headers) = self.mcp_headers() else {
-            return;
-        };
-        if let Ok(value) = HeaderValue::from_str(session_id) {
-            headers.insert(HeaderName::from_static("mcp-session-id"), value);
         }
+        let Ok(headers) = self.mcp_headers() else {
+            return;
+        };
         let _ = tokio::time::timeout(
             MCP_CLOSE_TIMEOUT,
             self.remote
@@ -757,7 +768,7 @@ impl McpVideoSession {
         .await;
     }
 
-    fn next_request_id(&mut self) -> u64 {
+    fn next_request_id(&mut self) -> i64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         id
@@ -765,26 +776,30 @@ impl McpVideoSession {
 
     fn mcp_headers(&self) -> Result<HeaderMap, VideoRemoteError> {
         let mut headers = self.remote.backend_headers()?;
+        // 与上游 transport/client/video.rs 对齐：/ps/mcp 使用 codex-mcp-client/<version> UA
         headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/json, text/event-stream"),
+            USER_AGENT,
+            mcp_user_agent_for_version(&self.remote.client_version).map_err(|_| {
+                VideoRemoteError::Protocol("invalid mcp user-agent header".to_owned())
+            })?,
         );
+        headers.insert(ACCEPT, HeaderValue::from_static(MCP_ACCEPT_HEADER));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(
-            HeaderName::from_static("x-openai-product-sku"),
+            HeaderName::from_static(MCP_PRODUCT_SKU_HEADER),
             HeaderValue::from_static(MCP_PRODUCT_SKU),
         );
-        if !self.protocol_version.is_empty() {
+        if let Some(protocol_version) = self.protocol_version.as_deref() {
             headers.insert(
-                HeaderName::from_static("mcp-protocol-version"),
-                HeaderValue::from_str(&self.protocol_version).map_err(|_| {
+                HeaderName::from_static(MCP_PROTOCOL_VERSION_HEADER),
+                HeaderValue::from_str(protocol_version).map_err(|_| {
                     VideoRemoteError::Protocol("invalid mcp protocol version".to_owned())
                 })?,
             );
         }
         if let Some(session_id) = self.session_id.as_deref() {
             headers.insert(
-                HeaderName::from_static("mcp-session-id"),
+                HeaderName::from_static(MCP_SESSION_HEADER),
                 HeaderValue::from_str(session_id)
                     .map_err(|_| VideoRemoteError::Protocol("invalid mcp session id".to_owned()))?,
             );
@@ -792,14 +807,12 @@ impl McpVideoSession {
         Ok(headers)
     }
 
-    async fn send_rpc(
+    async fn post_mcp(
         &self,
-        payload: &Value,
-        expected_id: Option<u64>,
-        is_tool_call: bool,
+        payload: &impl Serialize,
         deadline: Deadline,
         cancellation: &CancellationToken,
-    ) -> Result<(Value, Option<String>), VideoRemoteError> {
+    ) -> Result<reqwest::Response, VideoRemoteError> {
         let headers = self.mcp_headers()?;
         let body = serde_json::to_vec(payload)
             .map_err(|_| VideoRemoteError::Protocol("failed to encode MCP JSON-RPC".to_owned()))?;
@@ -817,20 +830,80 @@ impl McpVideoSession {
         .await?
         .map_err(|error| VideoRemoteError::Transport(sanitize_reqwest_error(error)))?;
         let status = response.status();
-        let meta = capture_http_meta(&response);
-        let session_id = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let content_type = response
+        if !status.is_success() {
+            let meta = capture_http_meta(&response);
+            let capped = run_cancellable_with_timeout(
+                read_capped_response_body(response, MAX_BACKEND_JSON_BYTES),
+                BACKEND_REQUEST_TIMEOUT,
+                deadline,
+                cancellation,
+            )
+            .await?
+            .map_err(|error| VideoRemoteError::Transport(sanitize_reqwest_error(error)))?;
+            let raw = capped.into_bytes();
+            let text: String = String::from_utf8_lossy(&raw).chars().take(512).collect();
+            return Err(VideoRemoteError::PostUploadStatus(Box::new(
+                meta.into_failure(status, text),
+            )));
+        }
+        Ok(response)
+    }
+
+    async fn read_rpc_reply(
+        &self,
+        mut response: reqwest::Response,
+        expected_id: &Value,
+        deadline: Deadline,
+        cancellation: &CancellationToken,
+    ) -> Result<Bytes, VideoRemoteError> {
+        let is_sse = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .is_some_and(is_event_stream);
+        if is_sse {
+            let body_deadline = Instant::now() + BACKEND_REQUEST_TIMEOUT;
+            let mut decoder = SseEventDecoder::default();
+            let mut total_bytes = 0_usize;
+            while let Some(chunk) = {
+                let remaining = body_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(VideoRemoteError::Timeout);
+                }
+                run_cancellable_with_timeout(response.chunk(), remaining, deadline, cancellation)
+                    .await?
+                    .map_err(|error| VideoRemoteError::Transport(sanitize_reqwest_error(error)))?
+            } {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_MCP_RESPONSE_BYTES {
+                    return Err(VideoRemoteError::BudgetExceeded(
+                        "Upstream MCP response exceeded the memory limit.",
+                    ));
+                }
+                let events = decoder.push(&chunk).map_err(|_| {
+                    VideoRemoteError::Protocol("invalid MCP SSE response".to_owned())
+                })?;
+                if let Some(reply) = self
+                    .handle_sse_events(events, expected_id, deadline, cancellation)
+                    .await?
+                {
+                    return Ok(reply);
+                }
+            }
+            let tail = decoder
+                .finish()
+                .map_err(|_| VideoRemoteError::Protocol("truncated MCP SSE response".to_owned()))?;
+            if let Some(reply) = self
+                .handle_sse_events(tail, expected_id, deadline, cancellation)
+                .await?
+            {
+                return Ok(reply);
+            }
+            return Err(VideoRemoteError::Protocol(
+                "MCP SSE stream did not contain a matching response".to_owned(),
+            ));
+        }
+
         let capped = run_cancellable_with_timeout(
             read_capped_response_body(response, MAX_MCP_RESPONSE_BYTES),
             BACKEND_REQUEST_TIMEOUT,
@@ -845,31 +918,36 @@ impl McpVideoSession {
             ));
         }
         let raw = capped.into_bytes();
-        if !status.is_success() {
-            let text: String = String::from_utf8_lossy(&raw).chars().take(512).collect();
-            return Err(VideoRemoteError::PostUploadStatus(Box::new(
-                meta.into_failure(status, text),
-            )));
+        if matches!(
+            mcp::server_message(&raw, expected_id),
+            Some(ServerMessage::Reply)
+        ) {
+            return Ok(raw);
         }
-        let Some(expected_id) = expected_id else {
-            return Ok((Value::Null, session_id));
-        };
-        let message = parse_mcp_rpc_message(&raw, &content_type, expected_id)?;
-        if let Some(error) = message.get("error") {
-            let detail = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP JSON-RPC error");
-            return Err(if is_tool_call {
-                VideoRemoteError::ToolError(detail.to_owned())
-            } else {
-                VideoRemoteError::Protocol(detail.to_owned())
-            });
+        Err(VideoRemoteError::Protocol(
+            "MCP JSON response id mismatch".to_owned(),
+        ))
+    }
+
+    async fn handle_sse_events(
+        &self,
+        events: Vec<SseEvent>,
+        expected_id: &Value,
+        deadline: Deadline,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Bytes>, VideoRemoteError> {
+        for event in events {
+            match mcp::server_message(event.data.as_bytes(), expected_id) {
+                Some(ServerMessage::Reply) => return Ok(Some(Bytes::from(event.data))),
+                Some(ServerMessage::Elicitation(remote_id)) => {
+                    // 网关无交互窗口，拒绝服务端发起的 elicitation 后继续等待当前 RPC 回复
+                    let cancel = mcp::cancel_elicitation(remote_id);
+                    let _ = self.post_mcp(&cancel, deadline, cancellation).await?;
+                }
+                None => {}
+            }
         }
-        let result = message.get("result").cloned().ok_or_else(|| {
-            VideoRemoteError::Protocol("MCP JSON-RPC response missing result".to_owned())
-        })?;
-        Ok((result, session_id))
+        Ok(None)
     }
 }
 
@@ -935,54 +1013,6 @@ fn blob_backoff_delay(attempt: usize) -> Duration {
         .min(10);
     let base_ms = BLOB_BACKOFF_BASE_MS.saturating_mul(1_u64 << shift);
     Duration::from_millis(base_ms).min(MAX_BLOB_RETRY_DELAY)
-}
-
-fn parse_mcp_rpc_message(
-    raw: &[u8],
-    content_type: &str,
-    expected_id: u64,
-) -> Result<Value, VideoRemoteError> {
-    if content_type.contains("text/event-stream") {
-        let mut decoder = SseEventDecoder::default();
-        let mut events = decoder
-            .push(raw)
-            .map_err(|_| VideoRemoteError::Protocol("invalid MCP SSE response".to_owned()))?;
-        events.extend(
-            decoder
-                .finish()
-                .map_err(|_| VideoRemoteError::Protocol("truncated MCP SSE response".to_owned()))?,
-        );
-        for event in events {
-            let data = event.data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(data)
-                && matches_rpc_id(value.get("id"), expected_id)
-            {
-                return Ok(value);
-            }
-        }
-        return Err(VideoRemoteError::Protocol(
-            "MCP SSE stream did not contain a matching response".to_owned(),
-        ));
-    }
-    let value: Value = serde_json::from_slice(raw)
-        .map_err(|_| VideoRemoteError::Protocol("invalid MCP JSON response".to_owned()))?;
-    if !matches_rpc_id(value.get("id"), expected_id) {
-        return Err(VideoRemoteError::Protocol(
-            "MCP JSON response id mismatch".to_owned(),
-        ));
-    }
-    Ok(value)
-}
-
-fn matches_rpc_id(id: Option<&Value>, expected: u64) -> bool {
-    match id {
-        Some(Value::Number(num)) => num.as_u64() == Some(expected),
-        Some(Value::String(text)) => text.parse::<u64>().ok() == Some(expected),
-        _ => false,
-    }
 }
 
 fn extract_video_view_result(

@@ -1,16 +1,18 @@
 //! 视频 MCP 的控制消息和透明转发边界
 
+use std::borrow::Cow;
+
 use rmcp::model::{
-    CallToolRequestMethod, ClientCapabilities, ConstString, ElicitResult, ElicitationAction,
-    ElicitationCapability, ElicitationCreateRequestMethod, Implementation, InitializeRequest,
-    InitializeRequestParams, InitializeResult, InitializeResultMethod, InitializedNotification,
-    InitializedNotificationMethod, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    JsonRpcVersion2_0, ListToolsRequest, ListToolsRequestMethod, ListToolsResult,
-    PaginatedRequestParams, PingRequestMethod, ProtocolVersion, RequestId, ServerCapabilities,
-    ServerResult, Tool,
+    CallToolRequest, CallToolRequestMethod, CallToolRequestParams, ClientCapabilities, ConstString,
+    ElicitResult, ElicitationAction, ElicitationCapability, ElicitationCreateRequestMethod,
+    Implementation, InitializeRequest, InitializeRequestParams, InitializeResult,
+    InitializeResultMethod, InitializedNotification, InitializedNotificationMethod, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JsonRpcVersion2_0, ListToolsRequest,
+    ListToolsRequestMethod, ListToolsResult, MetaObject, PaginatedRequestParams, PingRequestMethod,
+    ProtocolVersion, RequestId, RequestMetaObject, ServerCapabilities, ServerResult, Tool,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Map, Value, json, value::RawValue};
 
 use super::{VIDEO_METADATA_TOOL, VIDEO_VIEW_TOOL};
 
@@ -208,4 +210,32 @@ pub fn server_message(body: &[u8], expected: &Value) -> Option<ServerMessage> {
 
 pub fn cancel_elicitation(id: Value) -> Value {
     reply(&id, ElicitResult::new(ElicitationAction::Cancel))
+}
+
+/// 构造标准 `rmcp` `tools/call` 请求，由客户端内部编排复用同一协议模型
+pub fn call_tool(
+    id: i64,
+    name: impl Into<Cow<'static, str>>,
+    arguments: Map<String, Value>,
+    meta: Map<String, Value>,
+) -> impl Serialize {
+    let mut params = CallToolRequestParams::new(name).with_arguments(arguments);
+    if !meta.is_empty() {
+        params.meta = Some(RequestMetaObject(MetaObject(meta)));
+    }
+    JsonRpcRequest::new(RequestId::Number(id), CallToolRequest::new(params))
+}
+
+/// 解析匹配到的标准 JSON-RPC 2.0 响应载荷（成功结果或标准错误）
+pub enum RpcReply {
+    Result(Value),
+    Error(String),
+}
+
+pub fn parse_rpc_reply(body: &[u8]) -> Option<RpcReply> {
+    if let Ok(error) = serde_json::from_slice::<JsonRpcError>(body) {
+        return Some(RpcReply::Error(error.error.message.into_owned()));
+    }
+    let response: JsonRpcResponse<Value> = serde_json::from_slice(body).ok()?;
+    Some(RpcReply::Result(response.result))
 }
