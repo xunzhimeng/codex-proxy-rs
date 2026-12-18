@@ -40,6 +40,8 @@ const SESSION_ACCOUNT_HISTORY_CAPACITY: usize = 32_768;
 const MAX_SESSION_ACCOUNT_HISTORY_ACCOUNTS: usize = 64;
 /// 401 后账号正在等待 OAuth 刷新恢复时建议客户端的短暂重试间隔
 pub(super) const SESSION_AUTH_REFRESH_RETRY_AFTER: Duration = Duration::from_secs(2);
+/// 高危 401 会话防切号锁的最大时长（与 `cyber_policy` 冷却对齐，避免将长会话锁死一整天）
+pub(super) const SESSION_AUTH_FAILURE_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
 pub(super) struct SessionAccountHistory {
@@ -51,6 +53,7 @@ pub(super) struct SessionAccountHistory {
 pub(super) struct SessionAuthFailure {
     pub(super) account_id: ProviderAccountId,
     pub(super) generation: u64,
+    pub(super) high_risk: bool,
     pub(super) expires_at: Instant,
 }
 

@@ -500,7 +500,9 @@ impl CodexCredentialSelector {
     ) -> Result<(), CredentialSelectionError> {
         let selected_account = lease.account.id().clone();
         if let Some(affinity) = session_affinity {
-            let auth_failure = self.session_auth_failure(affinity.key());
+            let auth_failure = self
+                .resolve_session_auth_failure(affinity.key(), &[], SystemTime::now())
+                .await;
             if let Some((failed_account, _)) = auth_failure.as_ref()
                 && failed_account != &selected_account
             {
@@ -1351,7 +1353,8 @@ impl CodexCredentialSelector {
                 && pinned_account.is_none()
                 && let Some(session_key) = binding_key
             {
-                self.session_auth_failure(session_key)
+                self.resolve_session_auth_failure(session_key, &candidates, SystemTime::now())
+                    .await
             } else {
                 None
             };
@@ -1866,7 +1869,9 @@ impl CodexCredentialSelector {
         key: &ProviderSessionAffinityKey,
         account_id: &ProviderAccountId,
         ttl: Duration,
+        high_risk: bool,
     ) {
+        let ttl = ttl.min(super::SESSION_AUTH_FAILURE_TTL);
         if ttl.is_zero() {
             return;
         }
@@ -1885,6 +1890,7 @@ impl CodexCredentialSelector {
                 SessionAuthFailure {
                     account_id: account_id.clone(),
                     generation,
+                    high_risk,
                     expires_at,
                 },
             );
@@ -1910,7 +1916,7 @@ impl CodexCredentialSelector {
     fn session_auth_failure(
         &self,
         key: &ProviderSessionAffinityKey,
-    ) -> Option<(ProviderAccountId, u64)> {
+    ) -> Option<(ProviderAccountId, u64, bool)> {
         let now = Instant::now();
         let mut guard = self
             .session_auth_failures
@@ -1918,7 +1924,7 @@ impl CodexCredentialSelector {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.get(key) {
             Some(entry) if now < entry.expires_at => {
-                Some((entry.account_id.clone(), entry.generation))
+                Some((entry.account_id.clone(), entry.generation, entry.high_risk))
             }
             Some(_) => {
                 guard.pop(key);
@@ -1926,6 +1932,52 @@ impl CodexCredentialSelector {
             }
             None => None,
         }
+    }
+
+    async fn resolve_session_auth_failure(
+        &self,
+        key: &ProviderSessionAffinityKey,
+        candidates: &[AccountCandidate],
+        now: SystemTime,
+    ) -> Option<(ProviderAccountId, u64)> {
+        let (failed_account, generation, high_risk) = self.session_auth_failure(key)?;
+        if high_risk {
+            return Some((failed_account, generation));
+        }
+        // 非高危 401 仅在刷新恢复期间、原账号仍可用，或后台刷新已升级为吊销/封禁时维持锁；
+        // 其余情况（如普通过期且无 RT、手动停用、API Key 失效）解除锁，允许隔离 ID 后切到健康号
+        let account = if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| candidate.account.id() == &failed_account)
+        {
+            Some(candidate.account.clone())
+        } else {
+            match self.repository.store().get_account(&failed_account).await {
+                Ok(account) => account,
+                Err(_) => return Some((failed_account, generation)),
+            }
+        };
+        if let Some(account) = account {
+            let keep_locked = is_account_auth_refreshing(&account, now)
+                || account.credential_state() == CredentialState::Banned
+                || crate::transport::diagnostics::is_high_risk_auth_failure(
+                    None,
+                    account.last_error_message(),
+                )
+                || (account.enabled()
+                    && matches!(
+                        account.credential_state(),
+                        CredentialState::Ready | CredentialState::Unknown
+                    )
+                    && account
+                        .access_token_expires_at()
+                        .is_none_or(|exp| exp > now));
+            if keep_locked {
+                return Some((failed_account, generation));
+            }
+        }
+        self.clear_session_auth_failure(key, &failed_account, generation);
+        None
     }
 
     async fn session_auth_blocked_error(

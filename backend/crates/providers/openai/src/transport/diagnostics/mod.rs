@@ -626,6 +626,41 @@ fn is_identity_verification_required(value: &str) -> bool {
     ) || value.contains("identity verification is required")
 }
 
+pub(crate) fn is_high_risk_auth_failure(code: Option<&str>, message: Option<&str>) -> bool {
+    let code_matches = code.is_some_and(|raw| {
+        let value = raw.trim().to_ascii_lowercase();
+        matches!(
+            value.as_str(),
+            "token_revoked"
+                | "token_invalidated"
+                | "refresh_token_invalidated"
+                | "refresh_token_reused"
+                | "account_banned"
+                | "account_deactivated"
+                | "account_disabled"
+                | "account_suspended"
+                | "deactivated_workspace"
+                | "organization_disabled"
+                | "workspace_deactivated"
+        ) || is_banned_account(&value)
+    });
+    if code_matches {
+        return true;
+    }
+    message.is_some_and(|raw| {
+        let value = raw.trim().to_ascii_lowercase();
+        value.contains("token revoked")
+            || value.contains("token invalidated")
+            || value.contains("invalidated oauth token")
+            || value.contains("session has ended")
+            || value.contains("refresh token invalidated")
+            || value.contains("refresh token was already used")
+            || value.contains("refresh_token_invalidated")
+            || value.contains("refresh_token_reused")
+            || is_banned_account(&value)
+    })
+}
+
 fn is_banned_account(value: &str) -> bool {
     matches!(
         value,

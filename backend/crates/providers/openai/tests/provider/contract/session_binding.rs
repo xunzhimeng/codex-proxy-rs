@@ -3858,3 +3858,169 @@ async fn openai_401_with_set_cookie_and_transient_lease_busy_wakes_immediate_ref
     );
     server.verify().await;
 }
+
+#[tokio::test]
+async fn non_high_risk_401_releases_lock_and_escalates_if_session_ended() {
+    use gateway_core::account::{AccountErrorReason, AccountStateChange, CredentialState};
+
+    // 1. 非高危 401（token_expired，非吊销/封禁）在原账号不可用且未在刷新后，允许隔离 ID 切到健康号
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_expired", "type": "invalid_request_error", "message": "Provided authentication token is expired."}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let completed_sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_non_high_risk_ok\",\"status\":\"in_progress\"}}}}\n\n{CAPTURE_COMPLETED_SSE}"
+    );
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_b",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(completed_sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = provider_with_affinity_and_base_url(
+        &store,
+        Arc::new(MemorySessionAffinity::default()),
+        server.uri(),
+    );
+
+    // 单次请求内仍不切号重试，直接返回 502 投影错误
+    let mut s1 = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-benign-401", "turn-1")),
+            context("req_benign_401_first", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match s1.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected 401"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+    assert!(err.retry_is_prohibited());
+
+    // 原账号已不可用且非高危、未在刷新 -> 后续请求允许切到账号 B，且出站 session-id 已按账号隔离
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    let mut switched = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-benign-401", "turn-2")),
+            context("req_benign_401_switched", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        switched.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = switched.next().await {
+        event.unwrap();
+    }
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    assert_ne!(
+        received[0].headers.get("session-id"),
+        received[1].headers.get("session-id"),
+        "switching accounts after non-high-risk 401 must isolate outbound session-id"
+    );
+
+    // 2. 非高危 401 后若原账号升级为会话强制终止（如 refresh_token_invalidated），仍须阻断切换最长 1 小时
+    let store2 = Arc::new(MemoryAccountStore::default());
+    create_account(&store2, "acct_subagent_a").await;
+    create_account(&store2, "acct_subagent_b").await;
+    store2.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store2.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let server2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_expired", "type": "invalid_request_error", "message": "Provided authentication token is expired."}
+        })))
+        .expect(1)
+        .mount(&server2)
+        .await;
+    let provider2 = provider_with_affinity_and_base_url(
+        &store2,
+        Arc::new(MemorySessionAffinity::default()),
+        server2.uri(),
+    );
+    let mut s_esc = provider2
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-escalated-401", "turn-1")),
+            context("req_escalated_401_first", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    loop {
+        match s_esc.next().await {
+            Some(Err(error)) => {
+                assert_eq!(error.kind(), ProviderErrorKind::Unauthorized);
+                break;
+            }
+            Some(Ok(_)) => {}
+            None => panic!("expected 401"),
+        }
+    }
+    let acct_a = store2.account("acct_subagent_a").unwrap();
+    store2
+        .apply_state_change(AccountStateChange {
+            account_id: acct_a.id().clone(),
+            expected_revision: acct_a.revision(),
+            credential_state: CredentialState::Expired,
+            observed_at: SystemTime::now(),
+            error_reason: Some(AccountErrorReason::CredentialExpired),
+            message: Some("Your session has ended. Please log in again.".to_owned()),
+        })
+        .await
+        .unwrap();
+    let blocked = provider2
+        .execute(
+            planned_request("openai", turn_request("session-escalated-401", "turn-2")),
+            context("req_escalated_401_blocked", CancellationToken::new()),
+        )
+        .await
+        .err()
+        .expect("refresh_token_invalidated escalation must block session switching");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    let detail = blocked.client_visible_upstream_error().unwrap();
+    assert_eq!(detail.code(), Some("session_account_auth_failed"));
+    assert!(
+        detail.message().contains("最长 1 小时"),
+        "blocked message should state 1-hour bound in Chinese"
+    );
+    server.verify().await;
+    server2.verify().await;
+}

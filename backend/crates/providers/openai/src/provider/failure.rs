@@ -78,6 +78,8 @@ pub(super) struct MappedProviderFailure {
     pub(super) account_failure: Option<CodexAccountFailure>,
     /// 上游返回真实 HTTP 401（区别于非 401 的凭据过期分类，用于禁止静默换号与会话切号保护）
     pub(super) http_unauthorized: bool,
+    /// 401 是否属于令牌吊销、会话强制终止或账号封禁等高危风控信号（用于区分短锁阻断与非高危切号）
+    pub(super) high_risk_auth_failure: bool,
     /// 原始上游错误描述，仅在凭据错误状态下持久化
     pub(super) error_message: Option<String>,
     pub(super) cyber_policy_failure: bool,
@@ -98,6 +100,7 @@ impl MappedProviderFailure {
             websocket_cooldown_hint: None,
             account_failure: None,
             http_unauthorized: false,
+            high_risk_auth_failure: false,
             error_message: None,
             cyber_policy_failure: false,
             model_cooldown: None,
@@ -445,6 +448,7 @@ pub(super) async fn apply_failure(
                 session_key,
                 account.id(),
                 context.session_affinity_ttl,
+                failure.high_risk_auth_failure,
             );
         }
     } else if failure.http_unauthorized
@@ -454,6 +458,7 @@ pub(super) async fn apply_failure(
             session_key,
             account.id(),
             context.session_affinity_ttl,
+            failure.high_risk_auth_failure,
         );
     }
     if needs_authoritative_quota_refresh {
@@ -946,7 +951,7 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
             .with_classification("account_selection", "session_account_auth_failed"),
         )
         .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "当前会话绑定的上游账号鉴权已失效（401），为防止跨账号串上下文触发风控降智，系统已阻止自动切换账号，请新建一个会话继续使用。",
+            "当前会话绑定的上游账号鉴权已失效（401，存在令牌吊销或风控风险），为防止跨账号串上下文触发降智，系统已暂时阻止自动切换账号（最长 1 小时），请新建一个会话继续使用。",
             Some("session_account_auth_failed".to_owned()),
             Some("invalid_request_error".to_owned()),
         )),
@@ -1815,6 +1820,11 @@ pub(super) fn map_upstream_failure(
     let upgrade_required = failure.send_phase == CodexUpstreamSendPhase::BeforePayload
         && failure.status == Some(reqwest::StatusCode::UPGRADE_REQUIRED);
     let http_unauthorized = failure.status == Some(reqwest::StatusCode::UNAUTHORIZED);
+    let high_risk_auth_failure = http_unauthorized
+        && crate::transport::diagnostics::is_high_risk_auth_failure(
+            failure.upstream_code(),
+            failure.client_message.as_deref(),
+        );
     if category == CodexFailureCategory::FlexUnavailable
         || http_unauthorized
         || (!replay_safe && continuation_summary.is_none() && !upgrade_required)
@@ -1911,6 +1921,7 @@ pub(super) fn map_upstream_failure(
         websocket_cooldown_hint: None,
         account_failure: account_failure(&failure),
         http_unauthorized,
+        high_risk_auth_failure,
         error_message: failure.client_message,
         cyber_policy_failure,
         model_cooldown: match category {

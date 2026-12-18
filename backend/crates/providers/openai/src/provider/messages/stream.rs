@@ -520,6 +520,12 @@ async fn record_message_failure(request: &ColdMessages, error: &ProviderError) {
             && failure_applied
             && let Some(session_key) = request.lease.auth_guard_session()
         {
+            let high_risk = crate::transport::diagnostics::is_high_risk_auth_failure(
+                error.upstream_code().map(|code| code.as_str()),
+                error
+                    .client_visible_upstream_error()
+                    .map(|detail| detail.message()),
+            );
             request.selector.record_session_auth_failure(
                 session_key,
                 request.lease.account_id(),
@@ -527,6 +533,7 @@ async fn record_message_failure(request: &ColdMessages, error: &ProviderError) {
                     .context
                     .account_selection_policy()
                     .session_affinity_ttl(),
+                high_risk,
             );
         }
     }
