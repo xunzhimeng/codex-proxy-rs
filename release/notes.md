@@ -1,17 +1,17 @@
-# v3.66.4
+# v3.66.5
 
-## 安全与风控隔离加固
+## 上游鉴权错误投影与 401 会话保护加固
 
-- **按 `(Client Key, 账号安装身份)` 隔离全部出站会话与缓存标识**：
-  - 将 `session-id`、`thread-id`、`x-codex-window-id`、`x-client-request-id`、`prompt_cache_key`、`conversation_id`、`context_window_id`、各级 `parent_thread_id`/`turn_metadata`、`git.{sessionId,threadId}`、Search `id` 及视频文件/MCP 线程标识统一改为按 `(Client Key, installation_id)` 派生：同账号跨 HTTP/WS/多轮保持 100% 稳定缓存命中，换号立即彻底隔离。
-  - 对 RFC 4122 UUIDv7 施加作用域级确定性毫秒回退偏移（`1..=3_600_000 ms`，永不进入未来），同账号内各 UUIDv7 保持精确时间差与顺序，跨账号及跨 Client Key 不再暴露相同毫秒时间戳。
-- **零信任 `x-codex-turn-state` 账号归属校验与跨账号状态清洗**：
-  - 进程内新增有界归属缓存（跨所有 Client Key 共享，仅存 SHA-256 摘要，不存明文），记录上游 HTTP 2xx、HTTP 4xx/5xx 响应头与 WebSocket `response.metadata` 签发的 `x-codex-turn-state` 归属账号。
-  - 检测到其他账号签发的 `x-codex-turn-state`（包含换号后客户端 `OnceLock` 残留及跨 Client Key 场景）时，自动升级为跨账号模式，全量清除 `turn_state` 与 `traceparent`/`tracestate`/`sentry-trace`/`baggage`/`x-openai-fedramp` 等原账号上下文；未观测到归属的 `turn_state` 按零信任清除，绝不透传上游。
-- **401 鉴权失败即刻报错 + 401 会话禁止切新号（正常会话切号不限）**：
-  - 上游返回 401（`CredentialExpired` / `token_revoked` 等）时，标记账号失效后直接禁止本次请求自动换号重试；同时对该显式会话记录 401 保护标记，阻止后续同会话请求自动切换到其他新账号（返回 HTTP 400 `session_account_auth_failed`），避免 401 会话继续扩散。
-  - 若原账号经 OAuth 刷新恢复正常，旧会话可回到原账号继续并自动清除标记；新会话及正常额度耗尽/限流引起的跨账号切换完全不拦截（仅在日志与 trace 记录 `session_distinct_accounts` / `account.session_hop_observed` 供观察）。
+- **上游账号 401 统一投影为 `502 upstream_account_auth_failed`**：
+  - Responses、Chat、Messages、Video、Live 与 Files 链路遇到上游账号级 HTTP 401 时不再透传原始上游 401 响应，统一返回 `502 upstream_account_auth_failed`，避免与网关 Client API Key 401 混淆；客户端 API Key 401 与管理端连接探测原始诊断保持不变。
+- **401 会话防切号保护与即时 OAuth 刷新唤醒**：
+  - 引入单调代次与凭据 `revision` 校验，彻底修复并发旧请求迟到成功误清较新 401 标记以及旧令牌迟到 401 误锁会话的竞态；严格亲和 Images 借号与子线程跟随均受 401 保护约束，且借号 401 不污染根会话；补齐 Live / Messages / `video_read` bridge / 插件适配器的成功清理。
+  - 可刷新 OAuth 账号首次触发 401（含无过期时间的 RT 账号）时，显式释放刷新租约后立即非阻塞唤醒单账号 OAuth 刷新；刷新窗口内同会话重试返回 `503 session_account_auth_refreshing`（附退避对齐的 `Retry-After`），不可恢复或停用后返回终态 `400 session_account_auth_failed`。
+  - 收敛 HTTP 403 自由文本误判（不再因权限描述中出现 `"unauthorized"` 误标凭据过期），并将非 401 凭据分类与真实 HTTP 401 隔离策略解耦。
+- **关联标识、票据归属与凭据持久化加固**：
+  - 过滤出站 `conversation_id`/`conversation-id` 原始头，补齐 Responses 正文 `context.session_id`/`context.thread_id` 按 `(Client Key, 账号安装身份)` 隔离映射，并补齐 `video_read` 桥接对 `x-codex-turn-state` 归属的记录。
+  - 管理端恢复可刷新 OAuth 账号时保留即时可刷新过期时间；宽容解析数字/字符串 `expires_in`；同身份重复导入在 `ON CONFLICT DO UPDATE` 增加 `expected_credential_revision` CAS，防止覆盖后台并发轮换的新凭据。
 
 ## 升级须知
 
-- 本版本无数据库迁移，支持平滑升级。
+- 本版本无数据库迁移，支持平滑升级；建议同步升级 `sub2api` 至 `v2.30.3` 以完整对齐上游会话/鉴权隔离错误码。
