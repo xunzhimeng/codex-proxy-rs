@@ -1,15 +1,17 @@
-# v3.66.3
+# v3.66.4
 
-## 新功能
+## 安全与风控隔离加固
 
-- **7 天周额度耗尽自动休眠与重置前自动恢复**：
-  - 在系统设置新增「周额度耗尽自动休眠」配置卡片，支持总开关、重置前提前恢复分钟数（`0–1440`，默认 `30` 分钟）及账号分组白名单（仅对指定分组生效，自动隔离自用/生图/短效分组）
-  - 后台巡检每 1 分钟基于本地额度缓存检查一次（零额外上游 HTTP 请求）：仅当整号 7 天周额度窗口耗尽（`100%` / `limitReached`）且当前早于 `reset_at - lead_minutes` 时自动停用账号，暂停额度轮询与质量探测，同时保留 `x-codex-installation-id` 与 OAuth 凭证
-  - 到达预计恢复时间后自动重新启用；关闭总开关或移出分组白名单后，已自动休眠的账号仍会按时恢复，避免产生孤儿休眠账号
-  - 严格隔离非自动休眠状态：手动启停、质量监控插件降智停用、账号恢复与凭据失效（401）均会清理自动休眠标记并受数据库 `CHECK` 约束保护，绝不误恢复手动禁用、降智或失效账号
-  - 账号列表与测试弹窗状态徽标新增「自动休眠」状态展示与悬停预计自动恢复时间提示
+- **按 `(Client Key, 账号安装身份)` 隔离全部出站会话与缓存标识**：
+  - 将 `session-id`、`thread-id`、`x-codex-window-id`、`x-client-request-id`、`prompt_cache_key`、`conversation_id`、`context_window_id`、各级 `parent_thread_id`/`turn_metadata`、`git.{sessionId,threadId}`、Search `id` 及视频文件/MCP 线程标识统一改为按 `(Client Key, installation_id)` 派生：同账号跨 HTTP/WS/多轮保持 100% 稳定缓存命中，换号立即彻底隔离。
+  - 对 RFC 4122 UUIDv7 施加作用域级确定性毫秒回退偏移（`1..=3_600_000 ms`，永不进入未来），同账号内各 UUIDv7 保持精确时间差与顺序，跨账号及跨 Client Key 不再暴露相同毫秒时间戳。
+- **零信任 `x-codex-turn-state` 账号归属校验与跨账号状态清洗**：
+  - 进程内新增有界归属缓存（跨所有 Client Key 共享，仅存 SHA-256 摘要，不存明文），记录上游 HTTP 2xx、HTTP 4xx/5xx 响应头与 WebSocket `response.metadata` 签发的 `x-codex-turn-state` 归属账号。
+  - 检测到其他账号签发的 `x-codex-turn-state`（包含换号后客户端 `OnceLock` 残留及跨 Client Key 场景）时，自动升级为跨账号模式，全量清除 `turn_state` 与 `traceparent`/`tracestate`/`sentry-trace`/`baggage`/`x-openai-fedramp` 等原账号上下文；未观测到归属的 `turn_state` 按零信任清除，绝不透传上游。
+- **401 鉴权失败即刻报错 + 401 会话禁止切新号（正常会话切号不限）**：
+  - 上游返回 401（`CredentialExpired` / `token_revoked` 等）时，标记账号失效后直接禁止本次请求自动换号重试；同时对该显式会话记录 401 保护标记，阻止后续同会话请求自动切换到其他新账号（返回 HTTP 400 `session_account_auth_failed`），避免 401 会话继续扩散。
+  - 若原账号经 OAuth 刷新恢复正常，旧会话可回到原账号继续并自动清除标记；新会话及正常额度耗尽/限流引起的跨账号切换完全不拦截（仅在日志与 trace 记录 `session_distinct_accounts` / `account.session_hop_observed` 供观察）。
 
 ## 升级须知
 
-- 本版本包含数据库迁移 `0061_weekly_quota_auto_sleep.sql`（为 `runtime_settings` 与 `provider_accounts` 新增列及约束），升级前请先备份 PostgreSQL 数据库
-- 升级后功能默认关闭，可在「系统设置 -> 运行设置 -> 周额度耗尽自动休眠」中按分组开启
+- 本版本无数据库迁移，支持平滑升级。
