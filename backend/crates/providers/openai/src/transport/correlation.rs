@@ -1,4 +1,6 @@
-//! 按 Client Key 稳定映射出站会话标识，后台请求和 Live 使用账号安装身份
+//! 按 (Client Key, 账号安装身份) 隔离出站会话与缓存标识，换号后不复用原账号关联域
+
+use std::ops::Range;
 
 use bytes::Bytes;
 use gateway_core::policy::ClientApiKeyId;
@@ -10,9 +12,14 @@ use sha2::{Digest, Sha256};
 use super::request::serialize_ascii_turn_metadata;
 use crate::automatic_context::{locate_contexts, rewrite_git_context};
 
-/// 模型会话按 Client Key 隔离；无调用方的后台请求及固定账号的 Live 沿用安装身份
+/// 模型会话按 (Client Key, 账号安装身份) 隔离，确保换号时会话/线程/缓存标识彻底切换；
+/// 仅在缺省其一时退化为单维度作用域
 #[derive(Clone, Copy)]
 pub(super) enum CorrelationScope<'a> {
+    ClientAccount {
+        client_key: &'a ClientApiKeyId,
+        installation_id: &'a str,
+    },
     ClientKey(&'a ClientApiKeyId),
     AccountInstallation(&'a str),
 }
@@ -22,11 +29,21 @@ impl<'a> CorrelationScope<'a> {
         client_api_key_id: Option<&'a ClientApiKeyId>,
         installation_id: Option<&'a str>,
     ) -> Option<Self> {
-        client_api_key_id
-            .map(Self::ClientKey)
-            .or_else(|| installation_id.map(Self::AccountInstallation))
+        let installation_id = installation_id.filter(|id| !id.is_empty());
+        match (client_api_key_id, installation_id) {
+            (Some(client_key), Some(installation_id)) => Some(Self::ClientAccount {
+                client_key,
+                installation_id,
+            }),
+            (Some(client_key), None) => Some(Self::ClientKey(client_key)),
+            (None, Some(installation_id)) => Some(Self::AccountInstallation(installation_id)),
+            (None, None) => None,
+        }
     }
 }
+
+/// 每个作用域派生的 UUIDv7 确定性回退偏移上限（1 小时，永不进入未来）
+const MAX_UUIDV7_SCOPE_OFFSET_MS: u64 = 3_600_000;
 
 // 轮次及父子轮次引用保留客户端原值，避免改变官方轮次身份与 UUIDv7 语义
 const ID_FIELDS: &[&str] = &[
@@ -55,10 +72,18 @@ const ID_HEADERS: &[&str] = &[
     "x-client-request-id",
 ];
 
-fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
-    let mut digest = Sha256::new();
-    // 会话与缓存跟随调用方，换号只改变认证和安装身份；后台请求保留账号域
+fn update_scope_digest(digest: &mut Sha256, scope: CorrelationScope<'_>) {
     match scope {
+        CorrelationScope::ClientAccount {
+            client_key,
+            installation_id,
+        } => {
+            digest.update(b"codex-client-account-correlation-v1\0");
+            for part in [client_key.as_str(), installation_id] {
+                digest.update((part.len() as u64).to_be_bytes());
+                digest.update(part.as_bytes());
+            }
+        }
         CorrelationScope::ClientKey(key) => {
             digest.update(b"codex-client-key-correlation-v1\0");
             digest.update(key.as_str().as_bytes());
@@ -68,6 +93,24 @@ fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
             digest.update(installation_id.as_bytes());
         }
     }
+}
+
+fn uuidv7_timestamp_offset_ms(scope: CorrelationScope<'_>) -> u64 {
+    let mut digest = Sha256::new();
+    digest.update(b"codex-uuidv7-ts-offset-v1\0");
+    update_scope_digest(&mut digest, scope);
+    let hash = digest.finalize();
+    let raw = u64::from_be_bytes([
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+    ]);
+    // 范围 1..=MAX_UUIDV7_SCOPE_OFFSET_MS：同作用域内所有 UUIDv7 保持精确时间差与顺序，
+    // 跨账号与跨 Key 均不暴露相同毫秒创建时间戳
+    (raw % MAX_UUIDV7_SCOPE_OFFSET_MS) + 1
+}
+
+fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
+    let mut digest = Sha256::new();
+    update_scope_digest(&mut digest, scope);
     digest.update(b"\0");
     digest.update(original.as_bytes());
     let hash = digest.finalize();
@@ -77,8 +120,22 @@ fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
         id.get_version() == Some(uuid::Version::SortRand)
             && id.get_variant() == uuid::Variant::RFC4122
     }) {
-        // 官方线程与会话使用 UUIDv7；保留毫秒时间，仅按作用域映射随机部分
-        bytes[..6].copy_from_slice(&id.as_bytes()[..6]);
+        // 官方线程与会话使用 UUIDv7；对毫秒时间戳施加作用域级确定性回退偏移，
+        // 避免跨账号或跨 Client Key 通过完全相同的毫秒时间戳关联到同一源会话
+        let orig = id.as_bytes();
+        let orig_ms = (u64::from(orig[0]) << 40)
+            | (u64::from(orig[1]) << 32)
+            | (u64::from(orig[2]) << 24)
+            | (u64::from(orig[3]) << 16)
+            | (u64::from(orig[4]) << 8)
+            | u64::from(orig[5]);
+        let mapped_ms = orig_ms.saturating_sub(uuidv7_timestamp_offset_ms(scope));
+        bytes[0] = (mapped_ms >> 40) as u8;
+        bytes[1] = (mapped_ms >> 32) as u8;
+        bytes[2] = (mapped_ms >> 24) as u8;
+        bytes[3] = (mapped_ms >> 16) as u8;
+        bytes[4] = (mapped_ms >> 8) as u8;
+        bytes[5] = mapped_ms as u8;
         bytes[6] = (bytes[6] & 0x0f) | 0x70;
     } else {
         // 自定义缓存键及非 v7 标识沿用稳定映射，不为它们补造创建时间
@@ -132,27 +189,32 @@ pub(super) fn scope_search_body(
     replace_body_id(&body, raw, &original, scope)
 }
 
-pub(crate) fn scope_file_thread(
+pub(crate) fn scope_file_thread_range(
     body: &Bytes,
-    raw: &serde_json::value::RawValue,
+    range: Range<usize>,
     original: &str,
     key: &ClientApiKeyId,
+    installation_id: &str,
 ) -> Bytes {
-    replace_body_id(body, raw.get(), original, CorrelationScope::ClientKey(key))
+    let Some(scope) = CorrelationScope::for_request(Some(key), Some(installation_id)) else {
+        return body.clone();
+    };
+    let replacement = format!("\"{}\"", scoped_id(scope, original));
+    replace_body_range(body, range, &replacement)
 }
 
 fn replace_body_id(body: &[u8], raw: &str, original: &str, scope: CorrelationScope<'_>) -> Bytes {
     let replacement = format!("\"{}\"", scoped_id(scope, original));
-    replace_body_fragment(body, raw, &replacement)
+    let offset = raw.as_ptr() as usize - body.as_ptr() as usize;
+    replace_body_range(body, offset..(offset + raw.len()), &replacement)
 }
 
-// raw 必须借用自 body，按位置替换，避免误改内容相同的其他字段
-pub(crate) fn replace_body_fragment(body: &[u8], raw: &str, replacement: &str) -> Bytes {
-    let offset = raw.as_ptr() as usize - body.as_ptr() as usize;
-    let mut scoped = Vec::with_capacity(body.len() - raw.len() + replacement.len());
-    scoped.extend_from_slice(&body[..offset]);
+// range 必须来自 body 内对应原始片段，按位置替换，避免误改内容相同的其他字段
+pub(crate) fn replace_body_range(body: &[u8], range: Range<usize>, replacement: &str) -> Bytes {
+    let mut scoped = Vec::with_capacity(body.len() - range.len() + replacement.len());
+    scoped.extend_from_slice(&body[..range.start]);
     scoped.extend_from_slice(replacement.as_bytes());
-    scoped.extend_from_slice(&body[offset + raw.len()..]);
+    scoped.extend_from_slice(&body[range.end..]);
     scoped.into()
 }
 
@@ -173,8 +235,14 @@ fn map_fields(
     changed
 }
 
-pub(crate) fn scope_mcp_metadata(meta: &mut Map<String, Value>, key: &ClientApiKeyId) {
-    let scope = CorrelationScope::ClientKey(key);
+pub(crate) fn scope_mcp_metadata(
+    meta: &mut Map<String, Value>,
+    key: &ClientApiKeyId,
+    installation_id: &str,
+) {
+    let Some(scope) = CorrelationScope::for_request(Some(key), Some(installation_id)) else {
+        return;
+    };
     map_fields(meta, scope, &["threadId", "sessionId", "windowId"]);
     if let Some(turn) = meta.get_mut("x-codex-turn-metadata") {
         scope_metadata(turn, scope);

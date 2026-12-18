@@ -2235,7 +2235,45 @@ async fn capture_turn_state_request(
             ProviderSessionState::new("openai", session_state).expect("provider session state"),
         ),
     );
-    let mut stream = provider_with_base_url(&store, server.uri())
+    let provider = provider_with_base_url(&store, server.uri());
+    if let Some(state) = client_turn_state {
+        // 先由同一账号签发该 turn_state，验证零信任校验通过后仅透传本次请求值
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .insert_header("x-codex-turn-state", state)
+                    .set_body_string(CAPTURE_COMPLETED_SSE),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let seed_op = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                Map::from_iter([
+                    ("model".to_owned(), json!("gpt-5.4")),
+                    ("input".to_owned(), json!("seed turn")),
+                ]),
+            )
+            .expect("seed payload")
+            .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+        ));
+        let mut seed_stream = provider
+            .clone()
+            .execute(
+                planned_request("openai", seed_op),
+                context("req_seed_turn_state", CancellationToken::new()),
+            )
+            .await
+            .expect("seed turn-state provider stream");
+        while let Some(event) = seed_stream.next().await {
+            event.expect("seed turn-state provider response");
+        }
+    }
+    let mut stream = provider
         .execute(
             planned_request("openai", operation),
             context("req_client_turn_state", CancellationToken::new()),
@@ -2249,7 +2287,10 @@ async fn capture_turn_state_request(
         .received_requests()
         .await
         .expect("captured turn-state request");
-    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests.len(),
+        if client_turn_state.is_some() { 2 } else { 1 }
+    );
     requests.pop().expect("single turn-state request")
 }
 
@@ -6599,7 +6640,7 @@ async fn runtime_routing_headers_override_request_identity_and_clear_when_unset(
 const KEY_INSTALLATION_SEED: &str = "3b11bc82-c666-417d-b9ff-2a34fd040385";
 
 #[tokio::test]
-async fn installation_seed_scopes_account_identity_while_cache_follows_client_key() {
+async fn installation_seed_scopes_account_identity_and_isolates_cache_per_account() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_scope_same").await;
     create_account(&store, "acct_scope_new").await;
@@ -6737,14 +6778,19 @@ async fn installation_seed_scopes_account_identity_while_cache_follows_client_ke
             .len(),
         6
     );
-    for index in [1, 2, 5, 6, 7, 8] {
-        assert_eq!(
-            bodies[0]["prompt_cache_key"],
-            bodies[index]["prompt_cache_key"]
-        );
-    }
-    assert_eq!(bodies[3]["prompt_cache_key"], bodies[4]["prompt_cache_key"]);
-    assert_ne!(bodies[0]["prompt_cache_key"], bodies[3]["prompt_cache_key"]);
+    // 同 (Client Key, installation_id) 在版本变更和重启后保持稳定缓存键；
+    // 不同账号、不同 Client Key 或不同 installation_id 必须完全隔离
+    assert_eq!(bodies[0]["prompt_cache_key"], bodies[7]["prompt_cache_key"]);
+    assert_eq!(bodies[1]["prompt_cache_key"], bodies[5]["prompt_cache_key"]);
+    assert_eq!(bodies[1]["prompt_cache_key"], bodies[8]["prompt_cache_key"]);
+    assert_eq!(
+        [0, 1, 2, 3, 4, 6]
+            .into_iter()
+            .map(|index| bodies[index]["prompt_cache_key"].as_str().unwrap())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        6
+    );
 }
 
 #[tokio::test]
@@ -7431,9 +7477,9 @@ async fn missing_affinity_full_request_should_preserve_client_turn_state() {
         .await
         .expect("captured full replay request");
 
-    assert_eq!(
-        captured_header_values(&requests[0], "x-codex-turn-state"),
-        vec![b"unowned-turn-state".to_vec()]
+    assert!(
+        captured_header_values(&requests[0], "x-codex-turn-state").is_empty(),
+        "unobserved turn_state must be stripped before upstream send"
     );
     assert_eq!(captured_request_body(&requests[0])["input"], input);
     let snapshot = trace.snapshot().unwrap();
@@ -7450,8 +7496,9 @@ async fn missing_affinity_full_request_should_preserve_client_turn_state() {
     }
     let scope = evidence("provider.request.account_scope");
     assert_eq!(scope["scope"], "unknown");
+    assert_eq!(scope["turnStateVerification"], "unverified_stripped");
     assert!(scope["before"]["turnState"].is_object());
-    assert_eq!(scope["before"]["turnState"], scope["after"]["turnState"]);
+    assert!(scope["after"]["turnState"].is_null());
     for private in [
         "private-transcript",
         "private-instructions",
@@ -7569,10 +7616,9 @@ async fn account_change_drops_only_account_bound_opaque_headers() {
     )
     .await;
 
-    assert_eq!(
-        captured_header_values(&same_account, "x-codex-turn-state"),
-        vec![b"turn-first".to_vec(), b"turn-\x80".to_vec()]
-    );
+    // 未在本实例观测归属的 x-codex-turn-state 即使是同账号也按零信任清除，
+    // 其余同账号透传 metadata 与普通扩展头仍按原合同保留
+    assert!(captured_header_values(&same_account, "x-codex-turn-state").is_empty());
     let body = captured_request_body(&same_account);
     let installation_id = body["client_metadata"]["x-codex-installation-id"]
         .as_str()
@@ -8270,13 +8316,10 @@ async fn queued_children_follow_root_migration_without_interrupting_the_running_
     assert_eq!(affinity.binding_count(), 1);
     let requests = server.received_requests().await.expect("child requests");
     assert_eq!(requests.len(), 2);
-    for (request, expected_turn_state) in requests
-        .iter()
-        .zip([Vec::<Vec<u8>>::new(), vec![b"client-turn-state".to_vec()]])
-    {
-        assert_eq!(
-            captured_header_values(request, "x-codex-turn-state"),
-            expected_turn_state
+    for request in &requests {
+        assert!(
+            captured_header_values(request, "x-codex-turn-state").is_empty(),
+            "unobserved client-turn-state must not leak onto migrated account B"
         );
         assert_eq!(
             captured_request_body(request).get("input"),

@@ -101,6 +101,8 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
             quota: &quota,
             response_origin: &response_origin,
             cyber_policy_scope: cyber_policy_scope.as_ref(),
+            admitted_session: lease.admitted_session(),
+            session_affinity_ttl: context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             upstream_model: Some(&upstream_model),
         };

@@ -223,6 +223,8 @@ pub(super) struct OpenAiFailureContext<'a> {
     pub(super) quota: &'a Arc<CodexCredentialQuotaService>,
     pub(super) response_origin: &'a Url,
     pub(super) cyber_policy_scope: Option<&'a CodexCyberPolicyScope>,
+    pub(super) admitted_session: Option<&'a ProviderSessionAffinityKey>,
+    pub(super) session_affinity_ttl: Duration,
     pub(super) allows_account_state_mutation: bool,
     pub(super) image_endpoint: bool,
     pub(super) upstream_model: Option<&'a UpstreamModelId>,
@@ -408,6 +410,15 @@ pub(super) async fn apply_failure(
             .await;
     }
     if let Some(account_failure) = failure.account_failure {
+        if matches!(account_failure, CodexAccountFailure::CredentialExpired)
+            && let Some(session_key) = context.admitted_session
+        {
+            context.selector.record_session_auth_failure(
+                session_key,
+                account.id(),
+                context.session_affinity_ttl,
+            );
+        }
         context
             .client
             .evict_websocket_account(account.id().as_str())
@@ -904,6 +915,22 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
             "The gateway found no eligible account for this session after an upstream cyber policy rejection.",
             Some("cyber_policy".to_owned()),
+            Some("invalid_request_error".to_owned()),
+        )),
+        CredentialSelectionError::SessionAuthSwitchBlocked => provider_error(
+            ProviderErrorKind::SessionPolicyRestricted,
+            UpstreamSendState::NotSent,
+        )
+        .with_retry_prohibited()
+        .with_diagnostic(
+            ProviderDiagnostic::new(
+                "当前会话绑定账号触发了 401 鉴权失败，已阻止自动切换新账号，请开启新会话",
+            )
+            .with_classification("account_selection", "session_account_auth_failed"),
+        )
+        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+            "The account bound to this session failed with a 401 authentication error; refusing to switch this session to a new account. Please start a new session.",
+            Some("session_account_auth_failed".to_owned()),
             Some("invalid_request_error".to_owned()),
         )),
         CredentialSelectionError::NoEligibleCredential => provider_error(
@@ -1754,6 +1781,7 @@ pub(super) fn map_upstream_failure(
     let upgrade_required = failure.send_phase == CodexUpstreamSendPhase::BeforePayload
         && failure.status == Some(reqwest::StatusCode::UPGRADE_REQUIRED);
     if category == CodexFailureCategory::FlexUnavailable
+        || category == CodexFailureCategory::CredentialExpired
         || (!replay_safe && continuation_summary.is_none() && !upgrade_required)
     {
         error = error.with_retry_prohibited();

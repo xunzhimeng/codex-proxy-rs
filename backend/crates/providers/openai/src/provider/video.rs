@@ -1,5 +1,7 @@
 //! 直传视频的文件归属、可调用工具和上游参数边界
 
+use std::ops::Range;
+
 use gateway_core::{
     operation::{ProviderHttpMethod, ProviderHttpRequest},
     policy::ClientApiKeyId,
@@ -78,11 +80,24 @@ impl FileState {
 
 type FileOwner = Binding<FileState>;
 
+struct McpMetaPatch {
+    meta: Map<String, Value>,
+    range: Range<usize>,
+    append_field: bool,
+}
+
 enum Action {
-    Create { thread: Option<String> },
+    Create {
+        thread: Option<String>,
+        thread_replace: Option<(Range<usize>, String)>,
+    },
     Confirm(FileOwner),
     Discover(mcp::Discovery),
-    Call { owner: FileOwner, id: Value },
+    Call {
+        owner: FileOwner,
+        id: Value,
+        meta_patch: McpMetaPatch,
+    },
 }
 
 pub(super) struct VideoRequest {
@@ -163,20 +178,30 @@ impl ResourceBindings {
                     .map(PublicModelId::new)
                     .transpose()
                     .map_err(|_| invalid())?;
-                let (thread, wire) = match context.codex_thread_id {
+                let (thread, thread_replace) = match context.codex_thread_id {
                     Some(raw) => {
                         let thread: String =
                             serde_json::from_str(raw.get()).map_err(|_| invalid())?;
                         if thread.is_empty() {
-                            (None, body.clone())
+                            (None, None)
                         } else {
-                            let wire = crate::transport::scope_file_thread(body, raw, &thread, key);
-                            (Some(thread), wire)
+                            let raw_str = raw.get();
+                            let start = raw_str.as_ptr() as usize - body.as_ptr() as usize;
+                            let range = start..(start + raw_str.len());
+                            (Some(thread.clone()), Some((range, thread)))
                         }
                     }
-                    None => (None, body.clone()),
+                    None => (None, None),
                 };
-                (Action::Create { thread }, "/files".to_owned(), model, wire)
+                (
+                    Action::Create {
+                        thread,
+                        thread_replace,
+                    },
+                    "/files".to_owned(),
+                    model,
+                    body.clone(),
+                )
             }
             "video-uploaded" => {
                 let id = request
@@ -200,9 +225,17 @@ impl ResourceBindings {
                         (Action::Discover(request), None, body.clone())
                     }
                     mcp::ClientRequest::Call { id, params } => {
-                        let (owner, wire) = self.tool_call(body, params, key).await?;
+                        let (owner, meta_patch) = self.tool_call(body, params, key).await?;
                         let model = owner.record.data.model()?;
-                        (Action::Call { owner, id }, model, wire)
+                        (
+                            Action::Call {
+                                owner,
+                                id,
+                                meta_patch,
+                            },
+                            model,
+                            body.clone(),
+                        )
                     }
                 };
                 (action, "/ps/mcp".to_owned(), model, wire)
@@ -223,7 +256,7 @@ impl ResourceBindings {
         body: &Bytes,
         params: &str,
         key: &ClientApiKeyId,
-    ) -> Result<(FileOwner, Bytes), ProviderError> {
+    ) -> Result<(FileOwner, McpMetaPatch), ProviderError> {
         let tool: ToolParams<'_> = serde_json::from_str(params).map_err(|_| invalid())?;
         let args = tool.arguments.get();
         let (name, id, expected_hash) = match tool.name.as_str() {
@@ -247,12 +280,11 @@ impl ResourceBindings {
         if hash.is_none() || expected_hash.is_some_and(|h| Some(h) != hash) {
             return Err(unavailable());
         }
-        // 保留客户端扩展，只由网关生成上游连接器路由与调用身份
-        let mut meta = match tool.meta {
+        // 保留客户端扩展，只由网关生成上游连接器路由与调用身份；线程关联在选号后按账号作用域改写
+        let mut meta: Map<String, Value> = match tool.meta {
             Some(raw) => serde_json::from_str(raw.get()).map_err(|_| invalid())?,
             None => Map::new(),
         };
-        crate::transport::scope_mcp_metadata(&mut meta, key);
         meta.insert(
             "_codex_apps".into(),
             json!({
@@ -260,16 +292,25 @@ impl ResourceBindings {
                 "contains_mcp_source":true,"call_id":format!("call_{}",Uuid::new_v4())
             }),
         );
-        let meta = Value::Object(meta);
-        let wire = if let Some(raw) = tool.meta {
-            crate::transport::replace_body_fragment(body, raw.get(), &meta.to_string())
+        let (range, append_field) = if let Some(raw) = tool.meta {
+            let raw_str = raw.get();
+            let start = raw_str.as_ptr() as usize - body.as_ptr() as usize;
+            (start..(start + raw_str.len()), false)
         } else {
             // params 已含工具名和参数，在结束括号前补入元数据
             let prefix = params.strip_suffix('}').ok_or_else(invalid)?;
             let end = &params[prefix.len()..];
-            crate::transport::replace_body_fragment(body, end, &format!(r#","_meta":{meta}}}"#))
+            let start = end.as_ptr() as usize - body.as_ptr() as usize;
+            (start..(start + end.len()), true)
         };
-        Ok((owner, wire))
+        Ok((
+            owner,
+            McpMetaPatch {
+                meta,
+                range,
+                append_field,
+            },
+        ))
     }
 }
 
@@ -290,7 +331,7 @@ impl VideoRequest {
         headers: &[MiddlewareHeader],
         key: &ClientApiKeyId,
     ) -> Option<CodexSessionAffinity> {
-        let Action::Create { thread } = &self.action else {
+        let Action::Create { thread, .. } = &self.action else {
             return None;
         };
         let mut body = Map::new();
@@ -300,6 +341,43 @@ impl VideoRequest {
         // 会话头和轮次元数据优先，缺失时用文件所属线程作为根会话
         session_affinity_with_headers(&body, request.payload().context(), headers, key)
             .or_else(|| root_session_affinity(thread.as_deref(), key))
+    }
+
+    /// 选号完成后按 `(Client Key, installation_id)` 隔离请求体内的线程与会话标识
+    pub(super) fn scoped_body(&self, key: &ClientApiKeyId, installation_id: &str) -> Bytes {
+        match &self.action {
+            Action::Create {
+                thread_replace: Some((range, thread)),
+                ..
+            } => crate::transport::scope_file_thread_range(
+                &self.body,
+                range.clone(),
+                thread,
+                key,
+                installation_id,
+            ),
+            Action::Call { meta_patch, .. } => {
+                let mut meta = meta_patch.meta.clone();
+                crate::transport::scope_mcp_metadata(&mut meta, key, installation_id);
+                let encoded = Value::Object(meta).to_string();
+                let replacement = if meta_patch.append_field {
+                    format!(r#","_meta":{encoded}}}"#)
+                } else {
+                    encoded
+                };
+                crate::transport::replace_body_range(
+                    &self.body,
+                    meta_patch.range.clone(),
+                    &replacement,
+                )
+            }
+            Action::Create {
+                thread_replace: None,
+                ..
+            }
+            | Action::Confirm(_)
+            | Action::Discover(_) => self.body.clone(),
+        }
     }
 
     pub(super) async fn admit(

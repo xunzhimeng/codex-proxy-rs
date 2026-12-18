@@ -193,9 +193,11 @@ async fn privacy_workspace_rotation_and_account_isolation_share_the_selected_acc
             serde_json::from_str(request.headers["x-codex-turn-metadata"].to_str().unwrap())
                 .unwrap();
         let switched = matches!(index, 2 | 5);
-        for field in ["turn_state", "baggage"] {
-            assert_eq!(metadata.get(field).is_none(), switched);
-        }
+        assert!(
+            metadata.get("turn_state").is_none(),
+            "unobserved turn_state must always be stripped"
+        );
+        assert_eq!(metadata.get("baggage").is_none(), switched);
     }
 }
 

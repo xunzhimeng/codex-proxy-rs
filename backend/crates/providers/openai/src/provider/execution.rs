@@ -124,14 +124,23 @@ impl CodexProvider {
         let has_explicit_state_owner = context.account_state_owner().is_some()
             || previous_session.is_some()
             || native_owner.is_some();
-        let account_scope =
-            if state_owner_cross_account || (!has_explicit_state_owner && lease.account_switch()) {
-                RequestAccountScope::Different
-            } else if has_explicit_state_owner {
-                RequestAccountScope::Same
-            } else {
-                RequestAccountScope::Unknown
-            };
+        let incoming_turn_states =
+            crate::transport::request::request_turn_state_tokens(&upstream_request);
+        let turn_state_verification = self
+            .turn_state_owners
+            .verify(&incoming_turn_states, lease.account_id());
+        let foreign_turn_state =
+            turn_state_verification == turn_state::TurnStateVerification::ForeignAccount;
+        let account_scope = if state_owner_cross_account
+            || foreign_turn_state
+            || (!has_explicit_state_owner && lease.account_switch())
+        {
+            RequestAccountScope::Different
+        } else if has_explicit_state_owner {
+            RequestAccountScope::Same
+        } else {
+            RequestAccountScope::Unknown
+        };
         if context.continuation_attempt() != ContinuationAttempt::None
             && let Some(continuation) = context.continuation()
         {
@@ -182,6 +191,7 @@ impl CodexProvider {
         let effective_guardian = upstream_request.effective_guardian_role(&middleware_headers);
         let guardian_role = effective_guardian.filter(|_| codex_oauth);
         let guardian_parent = (!state_owner_cross_account
+            && !foreign_turn_state
             && matches!(
                 guardian_role,
                 Some(CodexGuardianRole::Reviewer | CodexGuardianRole::Classifier)
@@ -204,6 +214,9 @@ impl CodexProvider {
             lease.account_id(),
             lease.installation_id(),
         );
+        if turn_state_verification == turn_state::TurnStateVerification::Unverified {
+            crate::transport::request::clear_request_turn_state(&mut upstream_request);
+        }
         scope_request_to_account(
             &mut upstream_request,
             &installation_id,
@@ -234,6 +247,8 @@ impl CodexProvider {
                 },
                 "explicitStateOwner": has_explicit_state_owner,
                 "ownerCrossAccount": state_owner_cross_account,
+                "foreignTurnState": foreign_turn_state,
+                "turnStateVerification": turn_state_verification.as_str(),
                 "accountSwitch": lease.account_switch(),
                 "accountStateReusable": account_scope.can_reuse_account_state(),
                 "before": before,
@@ -517,6 +532,7 @@ impl CodexProvider {
             session_transport_key_hash,
             session_transport_recovery: self.session_transport_recovery.clone(),
             guardian_routing: self.guardian_routing.clone(),
+            turn_state_owners: self.turn_state_owners.clone(),
             websocket_retry_count,
             stream_max_retries: self.stream_max_retries,
             session_capture,
@@ -933,6 +949,12 @@ impl CodexProvider {
             lease.account_id(),
             lease.installation_id(),
         );
+        let body = match &request.target {
+            JsonTarget::Video(video) => {
+                video.scoped_body(context.client_api_key_ref(), &installation_id)
+            }
+            JsonTarget::Native(_) => body,
+        };
         let turn_metadata = payload_context
             .get("turn_metadata")
             .and_then(Value::as_str)
@@ -1012,6 +1034,7 @@ struct ColdResponse {
     session_transport_key_hash: Option<String>,
     session_transport_recovery: CodexSessionTransportRecovery,
     guardian_routing: guardian::GuardianRouting,
+    turn_state_owners: turn_state::TurnStateOwnershipCache,
     websocket_retry_count: u32,
     stream_max_retries: u32,
     session_capture: Option<OpenAiSessionCapture>,
@@ -1362,6 +1385,8 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
             quota: &request.quota,
             response_origin: &request.response_origin,
             cyber_policy_scope: None,
+            admitted_session: request.lease.admitted_session(),
+            session_affinity_ttl: request.context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             image_endpoint,
             upstream_model: None,
@@ -1515,6 +1540,9 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
         }
         if allows_account_state_mutation {
             request.selector.record_success(&active_account, request.lease.account().revision(), request.lease.authentication()).await;
+            if let Some(session_key) = request.lease.admitted_session() {
+                request.selector.clear_session_auth_failure(session_key, active_account.id());
+            }
         }
         yield ProviderEvent::canonical(GatewayEvent::Completed(
             response_meta.with_finish_reason(FinishReason::Stop),
@@ -1539,6 +1567,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         session_transport_key_hash,
         session_transport_recovery,
         guardian_routing,
+        turn_state_owners,
         websocket_retry_count,
         stream_max_retries,
         mut session_capture,
@@ -1554,6 +1583,8 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             quota: &quota,
             response_origin: &response_origin,
             cyber_policy_scope: cyber_policy_scope.as_ref(),
+            admitted_session: lease.admitted_session(),
+            session_affinity_ttl: context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             upstream_model: Some(&upstream_model),
         };
@@ -1602,6 +1633,14 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             _ => None,
         };
         if let Err(CodexHandshakeAttemptError::Client(error)) = &response {
+            if let CodexClientError::Upstream {
+                client_response: Some(client_response),
+                ..
+            } = error
+            {
+                turn_state_owners
+                    .record_headers(client_response.client_headers(), active_account.id());
+            }
             log_client_upstream_error(
                 UpstreamErrorLogContext::new(&context, &active_account, None),
                 error,
@@ -1643,6 +1682,13 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             }
         };
         context.connection_budget().complete();
+        if let Some(turn_state) = response.turn_state.as_deref() {
+            turn_state_owners.record(turn_state, active_account.id());
+        }
+        turn_state_owners.record_headers(
+            &response.response_metadata.client_headers,
+            active_account.id(),
+        );
         if !accepts_backend_transport(transport_policy, response.transport) {
             let failure = MappedProviderFailure::plain(provider_error(
                 ProviderErrorKind::Protocol,
@@ -1798,6 +1844,8 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                     let metadata_merge = merge_response_metadata_updates(
                         response_metadata_updates.as_ref(),
                         &mut observation_state,
+                        &turn_state_owners,
+                        active_account.id(),
                     )
                     .await;
                     let observation_event = if rate_limits_changed || metadata_merge.is_some()
@@ -1875,6 +1923,8 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             let metadata_merge = merge_response_metadata_updates(
                 response_metadata_updates.as_ref(),
                 &mut observation_state,
+                &turn_state_owners,
+                active_account.id(),
             )
             .await;
             let metadata_changed = metadata_merge.unwrap_or(false);
@@ -1961,6 +2011,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 selector
                     .record_success(&active_account, lease.account().revision(), lease.authentication())
                     .await;
+                if let Some(session_key) = lease.admitted_session() {
+                    selector.clear_session_auth_failure(session_key, active_account.id());
+                }
                 trace.record("provider.account_success", json!({
                     "durationMs": started.elapsed().as_millis(),
                 }));
@@ -2078,6 +2131,8 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         let metadata_changed = merge_response_metadata_updates(
             response_metadata_updates.as_ref(),
             &mut observation_state,
+            &turn_state_owners,
+            active_account.id(),
         )
         .await
         .unwrap_or(false);
@@ -2095,6 +2150,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             selector
                 .record_success(&active_account, lease.account().revision(), lease.authentication())
                 .await;
+            if let Some(session_key) = lease.admitted_session() {
+                selector.clear_session_auth_failure(session_key, active_account.id());
+            }
             selector
                 .observe_cyber_policy_success(cyber_policy_scope.as_ref())
                 .await;
@@ -2140,7 +2198,10 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
 async fn merge_response_metadata_updates(
     updates: Option<&CodexResponseMetadataUpdates>,
     observation_state: &mut OpenAiResponseObservationState,
+    turn_state_owners: &turn_state::TurnStateOwnershipCache,
+    account_id: &gateway_core::account::ProviderAccountId,
 ) -> Option<bool> {
     let turn_state = updates?.lock().await.turn_state.take()?;
+    turn_state_owners.record(&turn_state, account_id);
     Some(observation_state.merge_client_header("x-codex-turn-state", &turn_state))
 }

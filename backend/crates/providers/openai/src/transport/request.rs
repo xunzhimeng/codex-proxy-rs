@@ -464,16 +464,144 @@ fn normalize_conversation_anchor_text(text: &str) -> String {
     rest.to_owned()
 }
 
-/// 明确换号时，同步清除请求头与正文中的原账号路由 token
-fn clear_request_turn_state(request: &mut CodexResponsesRequest) {
+/// 提取请求头、透传头、正文及各层 turn metadata 中携带的字符串形式 `x-codex-turn-state`
+pub(crate) fn request_turn_state_tokens(request: &CodexResponsesRequest) -> Vec<String> {
+    let mut tokens = Vec::new();
+    if let Some(state) = request.turn_state.as_deref() {
+        push_turn_state_token(&mut tokens, state);
+    }
+    for value in request.passthrough_headers.get_all("x-codex-turn-state") {
+        let state = String::from_utf8_lossy(value.as_bytes());
+        push_turn_state_token(&mut tokens, &state);
+    }
+    for key in TURN_STATE_KEYS {
+        if let Some(state) = request.body().get(*key).and_then(Value::as_str) {
+            push_turn_state_token(&mut tokens, state);
+        }
+    }
+    if let Some(metadata) = request.turn_metadata.as_deref() {
+        collect_turn_state_from_metadata_str(metadata, &mut tokens);
+    }
+    for value in request.passthrough_headers.get_all("x-codex-turn-metadata") {
+        if let Ok(raw) = value.to_str() {
+            collect_turn_state_from_metadata_str(raw, &mut tokens);
+        }
+    }
+    for key in TURN_METADATA_KEYS {
+        if let Some(value) = request.body().get(*key) {
+            collect_turn_state_from_metadata_value(value, &mut tokens);
+        }
+    }
+    if let Some(Value::Object(metadata)) = request.body().get("client_metadata") {
+        for key in TURN_STATE_KEYS {
+            if let Some(state) = metadata.get(*key).and_then(Value::as_str) {
+                push_turn_state_token(&mut tokens, state);
+            }
+        }
+        for key in TURN_METADATA_KEYS {
+            if let Some(value) = metadata.get(*key) {
+                collect_turn_state_from_metadata_value(value, &mut tokens);
+            }
+        }
+    }
+    tokens
+}
+
+fn push_turn_state_token(tokens: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !tokens.iter().any(|existing| existing == trimmed) {
+        tokens.push(trimmed.to_owned());
+    }
+}
+
+fn collect_turn_state_from_metadata_str(raw: &str, tokens: &mut Vec<String>) {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+        for key in TURN_STATE_KEYS {
+            if let Some(state) = map.get(*key).and_then(Value::as_str) {
+                push_turn_state_token(tokens, state);
+            }
+        }
+    }
+}
+
+fn collect_turn_state_from_metadata_value(value: &Value, tokens: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for key in TURN_STATE_KEYS {
+                if let Some(state) = map.get(*key).and_then(Value::as_str) {
+                    push_turn_state_token(tokens, state);
+                }
+            }
+        }
+        Value::String(raw) => collect_turn_state_from_metadata_str(raw, tokens),
+        _ => {}
+    }
+}
+
+fn strip_turn_state_from_metadata_str(raw: &mut String) -> bool {
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let mut changed = false;
+    for key in TURN_STATE_KEYS {
+        changed |= map.remove(*key).is_some();
+    }
+    if changed && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(map)) {
+        *raw = encoded;
+        return true;
+    }
+    false
+}
+
+fn strip_turn_state_from_metadata_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in TURN_STATE_KEYS {
+                map.remove(*key);
+            }
+        }
+        Value::String(raw) => {
+            strip_turn_state_from_metadata_str(raw);
+        }
+        _ => {}
+    }
+}
+
+/// 清除请求头、透传头、正文及各层 turn metadata 中的轮次路由 token
+pub(crate) fn clear_request_turn_state(request: &mut CodexResponsesRequest) {
     request.turn_state = None;
     request.passthrough_headers.remove("x-codex-turn-state");
     for key in TURN_STATE_KEYS {
         request.body_mut().remove(*key);
     }
+    if let Some(raw) = &mut request.turn_metadata {
+        strip_turn_state_from_metadata_str(raw);
+    }
+    for (name, value) in &mut request.passthrough_headers {
+        if name == "x-codex-turn-metadata"
+            && let Ok(raw) = value.to_str()
+        {
+            let mut stripped = raw.to_owned();
+            if strip_turn_state_from_metadata_str(&mut stripped)
+                && let Ok(encoded) = HeaderValue::from_str(&stripped)
+            {
+                *value = encoded;
+            }
+        }
+    }
+    for key in TURN_METADATA_KEYS {
+        if let Some(value) = request.body_mut().get_mut(*key) {
+            strip_turn_state_from_metadata_value(value);
+        }
+    }
     if let Some(Value::Object(metadata)) = request.body_mut().get_mut("client_metadata") {
         for key in TURN_STATE_KEYS {
             metadata.remove(*key);
+        }
+        for key in TURN_METADATA_KEYS {
+            if let Some(value) = metadata.get_mut(*key) {
+                strip_turn_state_from_metadata_value(value);
+            }
         }
     }
 }

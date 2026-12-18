@@ -24,6 +24,17 @@ async fn http_compaction_preserves_http_and_account_policy() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-codex-turn-state", "compaction-routing-token")
+                .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
         .and(header("x-codex-turn-state", "compaction-routing-token"))
         .respond_with(
             ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
@@ -31,6 +42,25 @@ async fn http_compaction_preserves_http_and_account_policy() {
         .expect(5)
         .mount(&upstream)
         .await;
+
+    let provider = provider_with_base_url(&store, upstream.uri());
+    let mut seed = provider
+        .clone()
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(request(
+                    compaction_body(),
+                    Map::from_iter([("use_websocket".to_owned(), json!(false))]),
+                )),
+            ),
+            context("req_compaction_seed", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = seed.next().await {
+        event.unwrap();
+    }
 
     for case in [
         "header",
@@ -66,9 +96,9 @@ async fn http_compaction_preserves_http_and_account_policy() {
                 }
             }
         }
-        let provider = provider_with_base_url(&store, upstream.uri());
         timeout(Duration::from_secs(10), async {
             let mut stream = provider
+                .clone()
                 .execute(
                     planned_request(
                         "openai",
@@ -96,8 +126,8 @@ async fn http_compaction_preserves_http_and_account_policy() {
     }
     assert_eq!(
         upstream.received_requests().await.unwrap().len(),
-        5,
-        "no WS opening or replay"
+        6,
+        "seed plus 5 compaction HTTP requests, no WS opening or replay"
     );
     upstream.verify().await;
 }

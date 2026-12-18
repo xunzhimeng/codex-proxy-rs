@@ -414,6 +414,8 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
             quota: &request.quota,
             response_origin: &request.response_origin,
             cyber_policy_scope: None,
+            admitted_session: request.lease.admitted_session(),
+            session_affinity_ttl: request.context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             upstream_model: None,
         };

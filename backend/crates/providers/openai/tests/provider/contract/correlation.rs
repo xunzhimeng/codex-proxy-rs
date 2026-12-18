@@ -1,4 +1,4 @@
-//! Client Key 会话域的稳定性、换号缓存身份、HTTP/WS 一致性与工具端点归属回归
+//! (Client Key, 账号) 关联域的稳定性、换号隔离、UUIDv7 时间戳去关联与 HTTP/WS 一致性回归
 
 use super::*;
 
@@ -139,8 +139,18 @@ fn replay_turn_matches_across_transports_only_within_the_same_client_key() {
     assert!(!source.contains("source-turn"));
 }
 
+fn uuidv7_millis(id: &str) -> u64 {
+    let bytes = uuid::Uuid::parse_str(id).unwrap().into_bytes();
+    (u64::from(bytes[0]) << 40)
+        | (u64::from(bytes[1]) << 32)
+        | (u64::from(bytes[2]) << 24)
+        | (u64::from(bytes[3]) << 16)
+        | (u64::from(bytes[4]) << 8)
+        | u64::from(bytes[5])
+}
+
 #[tokio::test]
-async fn client_key_correlation_survives_account_switches_across_transports() {
+async fn client_account_correlation_isolates_accounts_and_keys_across_transports() {
     let stores = [
         Arc::new(MemoryAccountStore::default()),
         Arc::new(MemoryAccountStore::default()),
@@ -293,12 +303,19 @@ async fn client_key_correlation_survives_account_switches_across_transports() {
                 let mapped = flat[field].as_str().unwrap();
                 assert_scoped_id(mapped, original);
                 let mapped_uuid = uuid::Uuid::parse_str(mapped).unwrap();
-                let original_uuid = uuid::Uuid::parse_str(original).unwrap();
                 assert_eq!(mapped_uuid.get_version(), Some(uuid::Version::SortRand));
-                assert_eq!(mapped_uuid.get_timestamp(), original_uuid.get_timestamp());
+                let orig_ms = uuidv7_millis(original);
+                let mapped_ms = uuidv7_millis(mapped);
+                assert_ne!(mapped_ms, orig_ms);
+                assert!(mapped_ms < orig_ms && orig_ms - mapped_ms <= 3_600_000);
                 assert_eq!(flat[field], header[field]);
                 assert_eq!(flat[field], full[field]);
             }
+            assert_eq!(
+                uuidv7_millis(flat["thread_id"].as_str().unwrap())
+                    - uuidv7_millis(flat["session_id"].as_str().unwrap()),
+                uuidv7_millis(THREAD_ID) - uuidv7_millis(SESSION_ID),
+            );
             assert_eq!(headers["session-id"].to_str().unwrap(), flat["session_id"]);
             assert_eq!(headers["thread-id"].to_str().unwrap(), flat["thread_id"]);
             assert_eq!(headers["x-client-turn-id"], "source-turn");
@@ -415,14 +432,32 @@ async fn client_key_correlation_survives_account_switches_across_transports() {
             ));
         }
     }
-    for index in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19] {
+    for index in [1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19] {
         assert_eq!(captures[0], captures[index]);
+    }
+    for index in [9, 10, 11] {
+        assert_eq!(captures[8], captures[index]);
     }
     for index in [13, 14, 15] {
         assert_eq!(captures[12], captures[index]);
     }
+    // 同 Client Key 换号必须彻底切换会话、线程、缓存键及 UUIDv7 时间戳
+    assert_ne!(captures[0].0, captures[8].0);
+    assert_ne!(captures[0].1, captures[8].1);
+    assert_ne!(
+        uuidv7_millis(captures[0].0[0].as_str().unwrap()),
+        uuidv7_millis(captures[8].0[0].as_str().unwrap()),
+    );
+    assert_eq!(captures[0].2, captures[8].2);
+    // 不同 Client Key 落在同账号也必须保持隔离
     assert_ne!(captures[0].0, captures[12].0);
     assert_ne!(captures[0].1, captures[12].1);
+    assert_ne!(captures[8].0, captures[12].0);
+    assert_ne!(captures[8].1, captures[12].1);
+    assert_ne!(
+        uuidv7_millis(captures[0].0[0].as_str().unwrap()),
+        uuidv7_millis(captures[12].0[0].as_str().unwrap()),
+    );
     assert_eq!(captures[0].2, captures[12].2);
     assert_ne!(installations[0], installations[8]);
     assert_eq!(installations[0], installations[12]);

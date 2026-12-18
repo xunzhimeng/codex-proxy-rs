@@ -1884,7 +1884,7 @@ async fn preferred_spillover_uses_selected_credentials_on_the_wire() {
 }
 
 #[tokio::test]
-async fn content_preference_spills_over_in_preferred_mode_and_preserves_turn_state() {
+async fn content_preference_spills_over_in_preferred_mode_and_strips_unverified_turn_state() {
     assert_spillover_on_wire(true).await;
 }
 
@@ -1983,9 +1983,9 @@ async fn assert_spillover_on_wire(anonymous: bool) {
             );
             assert!(!request.headers.contains_key("session-id"));
             assert!(!request.headers.contains_key("session_id"));
-            assert_eq!(
-                captured_header_values(request, "x-codex-turn-state"),
-                vec![b"unowned-turn-state".to_vec()]
+            assert!(
+                captured_header_values(request, "x-codex-turn-state").is_empty(),
+                "unobserved turn_state must never leak across accounts"
             );
         }
     }
@@ -2422,4 +2422,243 @@ async fn legacy_thread_turn_alias_resumes_on_the_session_primary_without_rewriti
             .unwrap(),
         Some(legacy)
     );
+}
+
+#[tokio::test]
+async fn strict_session_observes_multi_account_hops_without_blocking_failover() {
+    let store = Arc::new(MemoryAccountStore::default());
+    for (id, weight) in [
+        ("acct_subagent_a", 100),
+        ("acct_subagent_b", 90),
+        ("acct_scope_new", 80),
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, None, AccountWeight::new(weight).unwrap());
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(CAPTURE_COMPLETED_SSE),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+    let policy = account_policy()
+        .with_account_affinity(gateway_core::account::AccountAffinity::Strict)
+        .with_max_account_rotations(1);
+    let traced_context = |req_id: &str, trace: gateway_core::diagnostics::TraceContext| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            )
+            .with_trace(trace)
+            .with_request_location(Some(global_request_location())),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            policy,
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    for (req_id, turn, expected_account, disable_after, expected_hop_count) in [
+        (
+            "req_hop_1",
+            "turn-1",
+            "acct_subagent_a",
+            Some("acct_subagent_a"),
+            None,
+        ),
+        (
+            "req_hop_2",
+            "turn-2",
+            "acct_subagent_b",
+            Some("acct_subagent_b"),
+            Some(2),
+        ),
+        ("req_hop_3", "turn-3", "acct_scope_new", None, Some(3)),
+    ] {
+        let trace = gateway_core::diagnostics::TraceContext::new(req_id);
+        let mut stream = provider
+            .clone()
+            .execute(
+                planned_request("openai", turn_request("session-multi-hop", turn)),
+                traced_context(req_id, trace.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            expected_account
+        );
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        let snapshot = trace.snapshot().unwrap();
+        let hop_event = snapshot["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["stage"] == "account.session_hop_observed");
+        assert_eq!(
+            hop_event.and_then(|event| event["data"]["distinctAccountCount"].as_u64()),
+            expected_hop_count,
+            "{req_id}"
+        );
+        if let Some(disable) = disable_after {
+            store
+                .set_enabled(&ProviderAccountId::new(disable).unwrap(), false)
+                .await
+                .unwrap();
+        }
+    }
+    // 3 个账号切号全部放行，且各自生成完全独立的 session_id / prompt_cache_key
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let session_ids: BTreeSet<_> = requests
+        .iter()
+        .map(|req| req.headers["session-id"].to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(session_ids.len(), 3);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn session_401_fails_immediately_and_blocks_switching_to_new_account() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "token revoked"}
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(CAPTURE_COMPLETED_SSE),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+
+    // 第 1 次命中账号 A 返回 401 -> 必须禁止自动换号重试，直接向上返回错误
+    let mut s1 = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-401", "turn-1")),
+            context("req_401_first", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s1.metadata().provider_account_id().as_str(),
+        "acct_subagent_a"
+    );
+    let err = loop {
+        match s1.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected 401 error"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+    assert!(err.retry_is_prohibited());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // 模拟账号 A 因 401 不可用（停用/过期），池中账号 B 仍健康 -> 同会话禁止换到账号 B
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    let blocked = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-401", "turn-2")),
+            context("req_401_blocked", CancellationToken::new()),
+        )
+        .await
+        .err()
+        .expect("401 session must not switch to a fresh account");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    assert!(blocked.retry_is_prohibited());
+    assert_eq!(
+        blocked
+            .client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("session_account_auth_failed")
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // 全新会话不受影响，可直接落到健康的账号 B
+    let mut fresh = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-brand-new", "turn-3")),
+            context("req_401_fresh_session", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = fresh.next().await {
+        event.unwrap();
+    }
+
+    // 若原账号 A 经 OAuth 刷新恢复正常，旧会话可回到原账号 A 成功继续
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), true)
+        .await
+        .unwrap();
+    store
+        .repository()
+        .rotate_refreshed_oauth_secret(
+            &store.account("acct_subagent_a").unwrap(),
+            secret("at-acct_subagent_a-refreshed"),
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut recovered = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-401", "turn-4")),
+            context("req_401_recovered_a", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.metadata().provider_account_id().as_str(),
+        "acct_subagent_a"
+    );
+    while let Some(event) = recovered.next().await {
+        event.unwrap();
+    }
+    server.verify().await;
 }

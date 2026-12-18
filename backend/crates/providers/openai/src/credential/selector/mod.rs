@@ -3,9 +3,10 @@
 mod feedback;
 mod scheduling;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gateway_core::account::{AccountFeedbackStats, CredentialRevision, ProviderAccountId};
 use gateway_core::concurrency::{ConcurrencyWaitQueue, QueueRejection};
@@ -32,6 +33,19 @@ pub(crate) use scheduling::{GenerationConstraints, SelectCodexProviderEndpointCr
 
 const CYBER_POLICY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ACCOUNT_SNAPSHOT_RETRIES: u32 = 3;
+const SESSION_ACCOUNT_HISTORY_CAPACITY: usize = 32_768;
+
+#[derive(Clone)]
+pub(super) struct SessionAccountHistory {
+    pub(super) accounts: BTreeSet<ProviderAccountId>,
+    pub(super) expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub(super) struct SessionAuthFailure {
+    pub(super) account_id: ProviderAccountId,
+    pub(super) expires_at: Instant,
+}
 
 #[derive(Clone)]
 pub(crate) struct CodexCyberPolicyScope {
@@ -57,6 +71,9 @@ pub struct CodexCredentialSelector {
     scheduling_projection: SchedulingProjectionCache,
     endpoint_protocols:
         Mutex<lru::LruCache<ProviderAccountId, (CredentialRevision, ApiKeyProtocol)>>,
+    session_account_history:
+        Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAccountHistory>>,
+    session_auth_failures: Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAuthFailure>>,
 }
 
 impl CodexCredentialSelector {
@@ -99,6 +116,14 @@ impl CodexCredentialSelector {
             endpoint_protocols: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(8192).expect("positive capacity"),
             )),
+            session_account_history: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
+                    .expect("positive capacity"),
+            )),
+            session_auth_failures: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
+                    .expect("positive capacity"),
+            )),
         }
     }
 }
@@ -135,6 +160,8 @@ pub enum CredentialSelectionError {
     WebSocketUnavailable { quota_exhausted: bool },
     #[error("upstream safety policy temporarily excludes accounts for this session")]
     SessionPolicyRestricted,
+    #[error("session bound account failed with 401 authentication error")]
+    SessionAuthSwitchBlocked,
     #[error("all eligible Codex accounts have exhausted their quota")]
     QuotaExhausted,
     #[error("Codex account capacity is unavailable")]

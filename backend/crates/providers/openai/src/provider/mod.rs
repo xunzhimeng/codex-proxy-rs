@@ -108,6 +108,7 @@ mod live;
 mod messages;
 mod observation;
 mod resources;
+mod turn_state;
 mod upstream_adapter;
 mod video;
 pub(crate) mod video_read;
@@ -156,6 +157,7 @@ pub struct CodexProvider {
     session_identity: Option<CodexSessionIdentity>,
     session_transport_recovery: CodexSessionTransportRecovery,
     guardian_routing: guardian::GuardianRouting,
+    turn_state_owners: turn_state::TurnStateOwnershipCache,
     stream_max_retries: u32,
     resources: ResourceBindings,
     live_gateway: Option<Arc<CodexLiveGateway>>,
@@ -373,6 +375,7 @@ impl CodexProvider {
             session_identity: None,
             session_transport_recovery: CodexSessionTransportRecovery::default(),
             guardian_routing: guardian::GuardianRouting::default(),
+            turn_state_owners: turn_state::TurnStateOwnershipCache::default(),
             stream_max_retries,
             live_gateway: None,
             files_registry: Arc::new(OpenAiFilesRegistry::default()),

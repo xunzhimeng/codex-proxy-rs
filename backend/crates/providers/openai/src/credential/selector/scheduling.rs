@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gateway_core::account::{
     AccountAffinity, AccountCandidate, AccountCapacitySnapshot, AccountCooldown,
@@ -32,7 +32,7 @@ use url::Url;
 
 use super::{
     CYBER_POLICY_TIMEOUT, CodexCredentialSelector, CodexCyberPolicyScope, CredentialSelectionError,
-    MAX_ACCOUNT_SNAPSHOT_RETRIES,
+    MAX_ACCOUNT_SNAPSHOT_RETRIES, SessionAccountHistory, SessionAuthFailure,
 };
 use crate::credential::affinity::CodexSessionAffinity;
 use crate::credential::api_key::ApiKeyProtocol;
@@ -518,6 +518,14 @@ impl CodexCredentialSelector {
                 )));
             }
             lease.admitted_session = Some(affinity.key().clone());
+            if policy.account_affinity() != AccountAffinity::Relaxed {
+                let _ = self.record_session_account(
+                    affinity.key(),
+                    current.as_ref().map(ProviderSessionBinding::account_id),
+                    &selected_account,
+                    policy.session_affinity_ttl(),
+                );
+            }
         }
 
         let cyber_policy_scope = self
@@ -1323,8 +1331,35 @@ impl CodexCredentialSelector {
             let session_exclusions = cyber_policy_scope
                 .as_ref()
                 .and_then(|scope| scope.state.as_ref());
-            let excluded =
+            let mut excluded =
                 constraints.excluded_accounts(&candidates, follow_account, session_exclusions)?;
+            let auth_failed_account = if !diagnostic
+                && !cache_preference
+                && pinned_account.is_none()
+                && image_primary_to_keep.is_none()
+                && let Some(session_key) = binding_key
+            {
+                self.session_auth_failed_account(session_key)
+            } else {
+                None
+            };
+            if let Some(failed_account) = auth_failed_account.as_ref() {
+                // 该会话原绑定账号曾触发 401 鉴权失败：仅允许原账号恢复后继续，
+                // 禁止把该会话切换到其他新账号，避免 401 会话继续扩散
+                for candidate in &candidates {
+                    if candidate.account.id() != failed_account {
+                        excluded.insert(candidate.account.id().clone());
+                    }
+                }
+                if request.attempt.trace().is_enabled() {
+                    request.attempt.trace().record(
+                        "account.session_auth_switch_guard",
+                        serde_json::json!({
+                            "failedAccountId": failed_account.as_str(),
+                        }),
+                    );
+                }
+            }
             let mut shortest_retry = None;
             let mut busy_accounts = BTreeSet::new();
             let binding_wait_error = |rejection| {
@@ -1513,6 +1548,7 @@ impl CodexCredentialSelector {
                         !wait_candidates.is_empty(),
                         websocket_rejected,
                         session_exclusions,
+                        auth_failed_account.is_some(),
                     ));
                 };
                 affinity.observe_preferred_selection(selection.preferred());
@@ -1618,6 +1654,31 @@ impl CodexCredentialSelector {
                     }
                     continue 'capacity;
                 }
+                let session_distinct_accounts = if !diagnostic
+                    && !cache_preference
+                    && image_primary_to_keep.is_none()
+                    && affinity_mode != AccountAffinity::Relaxed
+                    && let Some(session_key) = binding_key
+                {
+                    let count = self.record_session_account(
+                        session_key,
+                        bound_account,
+                        account.id(),
+                        policy.session_affinity_ttl(),
+                    );
+                    if count > 1 && request.attempt.trace().is_enabled() {
+                        request.attempt.trace().record(
+                            "account.session_hop_observed",
+                            serde_json::json!({
+                                "distinctAccountCount": count,
+                                "accountSwitch": bound_account.is_some_and(|bound| bound != account.id()),
+                            }),
+                        );
+                    }
+                    count
+                } else {
+                    0
+                };
                 let affinity_telemetry = affinity.telemetry(account.id(), cache_preference);
                 let affinity_observation = request.session_affinity_observation;
                 tracing::info!(
@@ -1630,6 +1691,7 @@ impl CodexCredentialSelector {
                         .escape_reason
                         .map_or("", AffinityEscapeReason::as_str),
                     account_switch = affinity_telemetry.account_switch,
+                    session_distinct_accounts,
                     affinity_key_hash = affinity_observation
                         .map_or("", CodexSessionAffinity::key_hash),
                     affinity_anchor_source = affinity_observation
@@ -1745,6 +1807,111 @@ impl CodexCredentialSelector {
         .await
         .map_err(binding_store_error)?
         .map_err(binding_store_error)
+    }
+
+    pub(crate) fn record_session_auth_failure(
+        &self,
+        key: &ProviderSessionAffinityKey,
+        account_id: &ProviderAccountId,
+        ttl: Duration,
+    ) {
+        if ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return;
+        };
+        self.session_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(
+                key.clone(),
+                SessionAuthFailure {
+                    account_id: account_id.clone(),
+                    expires_at,
+                },
+            );
+    }
+
+    pub(crate) fn clear_session_auth_failure(
+        &self,
+        key: &ProviderSessionAffinityKey,
+        account_id: &ProviderAccountId,
+    ) {
+        let mut guard = self
+            .session_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .peek(key)
+            .is_some_and(|entry| &entry.account_id == account_id)
+        {
+            guard.pop(key);
+        }
+    }
+
+    fn session_auth_failed_account(
+        &self,
+        key: &ProviderSessionAffinityKey,
+    ) -> Option<ProviderAccountId> {
+        let now = Instant::now();
+        let mut guard = self
+            .session_auth_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(key) {
+            Some(entry) if now < entry.expires_at => Some(entry.account_id.clone()),
+            Some(_) => {
+                guard.pop(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_session_account(
+        &self,
+        key: &ProviderSessionAffinityKey,
+        previous_bound: Option<&ProviderAccountId>,
+        selected: &ProviderAccountId,
+        ttl: Duration,
+    ) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let now = Instant::now();
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return 0;
+        };
+        let mut history = self
+            .session_account_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = history.get_mut(key)
+            && now < entry.expires_at
+        {
+            if let Some(previous) = previous_bound {
+                entry.accounts.insert(previous.clone());
+            }
+            entry.accounts.insert(selected.clone());
+            entry.expires_at = expires_at;
+            return entry.accounts.len();
+        }
+        let mut accounts = BTreeSet::new();
+        if let Some(previous) = previous_bound {
+            accounts.insert(previous.clone());
+        }
+        accounts.insert(selected.clone());
+        let count = accounts.len();
+        history.put(
+            key.clone(),
+            SessionAccountHistory {
+                accounts,
+                expires_at,
+            },
+        );
+        count
     }
 
     async fn admit_selected_account(
@@ -1993,6 +2160,11 @@ impl CodexCredentialLease {
         self.cyber_policy_scope.as_ref()
     }
 
+    #[must_use]
+    pub(crate) const fn admitted_session(&self) -> Option<&ProviderSessionAffinityKey> {
+        self.admitted_session.as_ref()
+    }
+
     /// 租约保留本次选号的回写权限，覆盖成功、失败与流式反馈
     #[must_use]
     pub(crate) const fn allows_account_state_mutation(&self) -> bool {
@@ -2035,6 +2207,7 @@ impl fmt::Debug for CodexCredentialLease {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn no_candidate_error(
     candidates: &[AccountCandidate],
     context: &AccountSelectionContext,
@@ -2043,6 +2216,7 @@ fn no_candidate_error(
     has_wait_candidates: bool,
     websocket_rejected: bool,
     session_exclusions: Option<&ProviderSessionExclusions>,
+    auth_switch_blocked: bool,
 ) -> CredentialSelectionError {
     // 仅本轮仍在范围内的原生模型限流提供等待提示
     let remaining = candidates
@@ -2073,6 +2247,9 @@ fn no_candidate_error(
         return CredentialSelectionError::CapacityUnavailable {
             retry_after: shortest_retry,
         };
+    }
+    if auth_switch_blocked {
+        return CredentialSelectionError::SessionAuthSwitchBlocked;
     }
     // 空池和策略排除不能判成额度耗尽
     let mut statuses = remaining.map(|candidate| {

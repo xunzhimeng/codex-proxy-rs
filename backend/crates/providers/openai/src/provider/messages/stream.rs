@@ -38,6 +38,8 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
             authentication: request.lease.authentication(),
             client: &request.client, selector: &request.selector, quota: &request.quota,
             response_origin: &request.response_origin, cyber_policy_scope: None,
+            admitted_session: request.lease.admitted_session(),
+            session_affinity_ttl: request.context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation: request.lease.allows_account_state_mutation(),
             image_endpoint: false, upstream_model: Some(&request.model),
         };

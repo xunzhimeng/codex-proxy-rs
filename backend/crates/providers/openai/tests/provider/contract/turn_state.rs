@@ -125,7 +125,7 @@ async fn same_turn_full_http_request_preserves_observed_token_without_restoring_
 }
 
 #[tokio::test]
-async fn full_http_request_preserves_client_header_and_metadata_tokens() {
+async fn full_http_request_strips_unobserved_client_header_and_metadata_tokens() {
     let (_store, server, provider) = http_fixture().await;
     let mut body = full_body();
     body["client_metadata"]["x-codex-turn-state"] = json!("unobserved-token");
@@ -137,10 +137,11 @@ async fn full_http_request_preserves_client_header_and_metadata_tokens() {
     .await
     .unwrap();
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests[0].headers["x-codex-turn-state"], TOKEN);
-    assert_eq!(
-        captured_request_body(&requests[0])["client_metadata"]["x-codex-turn-state"],
-        "unobserved-token"
+    assert!(!requests[0].headers.contains_key("x-codex-turn-state"));
+    assert!(
+        captured_request_body(&requests[0])["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
     );
 }
 
@@ -256,7 +257,6 @@ async fn full_http_replay_preserves_turn_state_without_local_proof() {
         .await
         .unwrap_or_else(|error| panic!("{case}: {error:?}"));
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests[1].headers["x-codex-turn-state"], TOKEN, "{case}");
         let body = captured_request_body(&requests[1]);
         let metadata: Value = serde_json::from_str(
             requests[1].headers["x-codex-turn-metadata"]
@@ -264,10 +264,24 @@ async fn full_http_replay_preserves_turn_state_without_local_proof() {
                 .unwrap(),
         )
         .unwrap();
-        for key in ["turnState", "turn_state", "x-codex-turn-state"] {
-            assert_eq!(body[key], TOKEN, "{case}: {key}");
-            assert_eq!(body["client_metadata"][key], TOKEN, "{case}: {key}");
-            assert_eq!(metadata[key], TOKEN, "{case}: {key}");
+        if case == "new_provider" {
+            // 重启或无归属证明的新实例必须按零信任清除未观测的 turn_state，防止旧账号票据串号
+            assert!(
+                !requests[1].headers.contains_key("x-codex-turn-state"),
+                "{case}"
+            );
+            for key in ["turnState", "turn_state", "x-codex-turn-state"] {
+                assert!(body.get(key).is_none(), "{case}: {key}");
+                assert!(body["client_metadata"].get(key).is_none(), "{case}: {key}");
+                assert!(metadata.get(key).is_none(), "{case}: {key}");
+            }
+        } else {
+            assert_eq!(requests[1].headers["x-codex-turn-state"], TOKEN, "{case}");
+            for key in ["turnState", "turn_state", "x-codex-turn-state"] {
+                assert_eq!(body[key], TOKEN, "{case}: {key}");
+                assert_eq!(body["client_metadata"][key], TOKEN, "{case}: {key}");
+                assert_eq!(metadata[key], TOKEN, "{case}: {key}");
+            }
         }
     }
 }
@@ -411,10 +425,255 @@ async fn websocket_metadata_turn_state_survives_full_replay_after_completion_or_
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            echo["client_metadata"]["x-codex-turn-state"], TOKEN,
-            "failed first response: {fail_first}, new provider: {new_provider}"
-        );
+        if new_provider {
+            assert!(
+                echo["client_metadata"].get("x-codex-turn-state").is_none(),
+                "new provider without ownership proof must strip turn state (fail_first: {fail_first})"
+            );
+        } else {
+            assert_eq!(
+                echo["client_metadata"]["x-codex-turn-state"], TOKEN,
+                "failed first response: {fail_first}, new provider: {new_provider}"
+            );
+        }
         assert!(echo.get("previous_response_id").is_none());
     }
+}
+
+#[tokio::test]
+async fn foreign_account_turn_state_is_stripped_and_scrubs_cross_account_headers_even_after_failover()
+ {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_scope_same").await;
+    let server = MockServer::start().await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |_: &wiremock::Request| {
+            let token = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                "acct-a-turn-state"
+            } else {
+                "acct-b-turn-state"
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", token)
+                .set_body_string(CAPTURE_COMPLETED_SSE)
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+    let build_request = |token: Option<&str>| {
+        let mut body = full_body();
+        // 根会话 thread_id == session_id，才能触发正常跨账号故障切换而非子线程排队等待
+        body["client_metadata"]["thread_id"] = body["client_metadata"]["session_id"].clone();
+        body["client_metadata"]["sentry-trace"] = json!("client-trace");
+        if let Some(token) = token {
+            body["client_metadata"]["x-codex-turn-state"] = json!(token);
+        }
+        let mut headers = vec![
+            json!([
+                "traceparent",
+                STANDARD.encode("00-11111111111111111111111111111111-2222222222222222-01")
+            ]),
+            json!(["sentry-trace", STANDARD.encode("client-trace")]),
+            json!(["baggage", STANDARD.encode("sentry-environment=prod")]),
+        ];
+        let mut protocol_context = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            (
+                "session_id".to_owned(),
+                body["client_metadata"]["session_id"].clone(),
+            ),
+            (
+                "thread_id".to_owned(),
+                body["client_metadata"]["thread_id"].clone(),
+            ),
+            (
+                "turn_metadata".to_owned(),
+                json!(body["client_metadata"].to_string()),
+            ),
+        ]);
+        if let Some(token) = token {
+            protocol_context.insert("turn_state".to_owned(), json!(token));
+            headers.push(json!(["x-codex-turn-state", STANDARD.encode(token)]));
+        }
+        protocol_context.insert("opaque_request_headers".to_owned(), json!(headers));
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(protocol_context),
+        ))
+    };
+
+    // 第 1 轮命中账号 A，签发 acct-a-turn-state
+    collect_response(
+        &provider,
+        build_request(None),
+        context("req_turn_a1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // 账号 A 停用后切换到账号 B
+    store
+        .set_enabled(&ProviderAccountId::new("acct_scope_same").unwrap(), false)
+        .await
+        .unwrap();
+    create_account(&store, "acct_scope_new").await;
+
+    // 第 2 轮（首次换号）客户端仍回传账号 A 的票据 -> 清除并由账号 B 签发 acct-b-turn-state
+    collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state")),
+        context("req_turn_b1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // 第 3 轮（换号后的后续请求，account_switch=false）：模拟 Codex Desktop OnceLock 继续回传账号 A 票据
+    collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state")),
+        context("req_turn_b2_stale_a", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // 第 4 轮回传账号 B 自己签发的票据 -> 校验通过并保留
+    collect_response(
+        &provider,
+        build_request(Some("acct-b-turn-state")),
+        context("req_turn_b3_own", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[0].headers["chatgpt-account-id"],
+        "chatgpt-acct_scope_same"
+    );
+    for idx in [1, 2] {
+        assert_eq!(
+            requests[idx].headers["chatgpt-account-id"],
+            "chatgpt-acct_scope_new"
+        );
+        assert!(
+            !requests[idx].headers.contains_key("x-codex-turn-state"),
+            "req {idx}"
+        );
+        assert!(
+            !requests[idx].headers.contains_key("traceparent"),
+            "req {idx}"
+        );
+        assert!(
+            !requests[idx].headers.contains_key("sentry-trace"),
+            "req {idx}"
+        );
+        assert!(!requests[idx].headers.contains_key("baggage"), "req {idx}");
+        let body = captured_request_body(&requests[idx]);
+        assert!(
+            body["client_metadata"].get("x-codex-turn-state").is_none(),
+            "req {idx}"
+        );
+        assert!(
+            body["client_metadata"].get("sentry-trace").is_none(),
+            "req {idx}"
+        );
+        let metadata: Value = serde_json::from_str(
+            requests[idx].headers["x-codex-turn-metadata"]
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(metadata.get("x-codex-turn-state").is_none(), "req {idx}");
+        assert!(metadata.get("sentry-trace").is_none(), "req {idx}");
+    }
+    assert_eq!(
+        requests[3].headers["chatgpt-account-id"],
+        "chatgpt-acct_scope_new"
+    );
+    assert_eq!(
+        requests[3].headers["x-codex-turn-state"],
+        "acct-b-turn-state"
+    );
+    assert_eq!(requests[3].headers["sentry-trace"], "client-trace");
+}
+
+#[tokio::test]
+async fn foreign_account_turn_state_is_blocked_across_different_client_api_keys() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_scope_same").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "cross-key-acct-a-token")
+                .set_body_string(CAPTURE_COMPLETED_SSE),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = provider_with_base_url(&store, server.uri());
+
+    // Key A 走账号 A 签发 cross-key-acct-a-token
+    collect_response(
+        &provider,
+        full_request(full_body(), None, false),
+        context_for_request(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_key_a").unwrap(),
+                ClientApiKeyId::new("key_a").unwrap(),
+            ),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 停用账号 A，启用账号 B，模拟上游中转切到另一把 Client API Key B 并继续携带账号 A 票据
+    store
+        .set_enabled(&ProviderAccountId::new("acct_scope_same").unwrap(), false)
+        .await
+        .unwrap();
+    create_account(&store, "acct_scope_new").await;
+
+    let mut body = full_body();
+    body["client_metadata"]["x-codex-turn-state"] = json!("cross-key-acct-a-token");
+    collect_response(
+        &provider,
+        full_request(body, Some("cross-key-acct-a-token"), false),
+        context_for_request(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_key_b").unwrap(),
+                ClientApiKeyId::new("key_b").unwrap(),
+            ),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].headers["chatgpt-account-id"],
+        "chatgpt-acct_scope_same"
+    );
+    assert_eq!(
+        requests[1].headers["chatgpt-account-id"],
+        "chatgpt-acct_scope_new"
+    );
+    assert!(!requests[1].headers.contains_key("x-codex-turn-state"));
+    assert!(
+        captured_request_body(&requests[1])["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
+    );
 }
