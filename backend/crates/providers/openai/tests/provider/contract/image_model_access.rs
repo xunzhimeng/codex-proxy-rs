@@ -527,3 +527,184 @@ async fn images_filter_mixed_accounts_by_model_before_weight_and_preserve_wire()
         ]
     );
 }
+
+#[tokio::test]
+async fn strict_session_images_borrow_respects_401_guard_and_isolates_borrowed_401() {
+    use gateway_core::routing::{AccountGroupId, RoutingGroupSnapshot};
+
+    let chat = AccountGroupId::new("grp_00000000000000000000000000000011").unwrap();
+    let mixed = AccountGroupId::new("grp_00000000000000000000000000000012").unwrap();
+    let openai = ProviderKind::new("openai").unwrap();
+    let deny_image = policy(AccountModelAccessMode::Denylist, "gpt-image-2");
+    let accounts = [
+        (CPA_ACCOUNT, &chat, AccountModelAccess::all()),
+        (IMAGE_ACCOUNT, &mixed, AccountModelAccess::all()),
+    ]
+    .map(|(id, group, access)| {
+        (
+            ProviderAccountId::new(id).unwrap(),
+            RuntimeAccount::new(openai.clone(), [group.clone()].into()).with_model_access(access),
+        )
+    });
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(
+            RuntimeAccountDirectory::new(accounts.into())
+                .with_group_model_access([(chat.clone(), deny_image)].into()),
+        ),
+        ClientRoutingScope::restricted(
+            vec![
+                RoutingGroupSnapshot::new(chat.clone(), "Chat".into()),
+                RoutingGroupSnapshot::new(mixed.clone(), "Mixed".into()),
+            ],
+            [chat, mixed].into(),
+            [openai].into(),
+        )
+        .unwrap(),
+    ));
+    let server = MockServer::start().await;
+    // 前 2 次根文本正常成功，第 3 次根文本返回 401
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(header(
+            "chatgpt-account-id",
+            format!("chatgpt-{CPA_ACCOUNT}"),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(header("chatgpt-account-id", format!("chatgpt-{CPA_ACCOUNT}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "root 401"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 借号生图遇到 401
+    Mock::given(method("POST"))
+        .and(path("/codex/images/generations"))
+        .and(header("chatgpt-account-id", format!("chatgpt-{IMAGE_ACCOUNT}")))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "borrowed image 401"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, CPA_ACCOUNT).await;
+    let provider = provider_with_base_url(&store, server.uri());
+    let mk_attempt = || {
+        attempt(
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+        )
+    };
+    let text = |turn| {
+        planned_request(
+            "openai",
+            super::session_binding::turn_request("img-root", turn),
+        )
+    };
+    let gen_img = || {
+        planned_provider_endpoint_request(
+            "openai",
+            image_operation(
+                ImageRequestKind::Generation,
+                br#"{"session_id":"img-root","model":"gpt-image-2","prompt":"draw"}"#,
+            ),
+        )
+    };
+
+    // 1. 根会话绑定到健康的主账号 CPA_ACCOUNT
+    let mut s1 = provider
+        .clone()
+        .execute(text("t1"), mk_attempt())
+        .await
+        .unwrap();
+    while let Some(event) = s1.next().await {
+        event.unwrap();
+    }
+
+    // 2. 借用 IMAGE_ACCOUNT 生图遇到 401：该请求直接失败且不污染健康主账号的根会话
+    create_account(&store, IMAGE_ACCOUNT).await;
+    let mut img_stream = provider
+        .clone()
+        .execute(gen_img(), mk_attempt())
+        .await
+        .unwrap();
+    assert_eq!(
+        img_stream.metadata().provider_account_id().as_str(),
+        IMAGE_ACCOUNT
+    );
+    let img_err = loop {
+        match img_stream.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected borrowed image 401"),
+        }
+    };
+    assert_eq!(img_err.kind(), ProviderErrorKind::Unauthorized);
+    assert!(img_err.retry_is_prohibited());
+
+    // 根会话主账号 CPA_ACCOUNT 仍可正常继续，不受借号 401 污染
+    let mut s2 = provider
+        .clone()
+        .execute(text("t2"), mk_attempt())
+        .await
+        .unwrap();
+    assert_eq!(s2.metadata().provider_account_id().as_str(), CPA_ACCOUNT);
+    while let Some(event) = s2.next().await {
+        event.unwrap();
+    }
+
+    // 3. 刷新 IMAGE_ACCOUNT 使其恢复健康，然后让根会话主账号 CPA_ACCOUNT 触发 401 并停用
+    store
+        .repository()
+        .rotate_refreshed_oauth_secret(
+            &store.account(IMAGE_ACCOUNT).unwrap(),
+            secret("at-image-account-refreshed"),
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut s3 = provider
+        .clone()
+        .execute(text("t3-401"), mk_attempt())
+        .await
+        .unwrap();
+    let root_err = loop {
+        match s3.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected root 401"),
+        }
+    };
+    assert_eq!(root_err.kind(), ProviderErrorKind::Unauthorized);
+    store
+        .set_enabled(&ProviderAccountId::new(CPA_ACCOUNT).unwrap(), false)
+        .await
+        .unwrap();
+
+    // 根会话已有 401 保护标记时，Images 借号不得绕过保护去打 IMAGE_ACCOUNT
+    let blocked = provider
+        .clone()
+        .execute(gen_img(), mk_attempt())
+        .await
+        .err()
+        .expect("images borrow must not bypass active 401 session guard");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    assert_eq!(
+        blocked
+            .client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("session_account_auth_failed")
+    );
+    server.verify().await;
+}

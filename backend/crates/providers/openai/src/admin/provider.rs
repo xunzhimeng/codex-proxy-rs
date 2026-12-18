@@ -124,13 +124,13 @@ impl OpenAiAdminProvider {
         &self,
         mut incoming: NewProviderAccount,
         guard_stale_tokens: bool,
-    ) -> Result<NewProviderAccount, ProviderAdminError> {
+    ) -> Result<(NewProviderAccount, Option<CredentialRevision>), ProviderAdminError> {
         let Some(upstream_user_id) = incoming
             .account
             .upstream_user_id()
             .filter(|id| !id.trim().is_empty())
         else {
-            return Ok(incoming);
+            return Ok((incoming, None));
         };
         let Some(existing) = self
             .accounts
@@ -142,7 +142,7 @@ impl OpenAiAdminProvider {
             .await
             .map_err(map_store_error)?
         else {
-            return Ok(incoming);
+            return Ok((incoming, None));
         };
         // 认证类型不一致时跳过保留，避免因跨类型记录阻断正常导入
         if existing.provider() != incoming.account.provider()
@@ -151,13 +151,15 @@ impl OpenAiAdminProvider {
             || existing.upstream_account_id().unwrap_or_default()
                 != incoming.account.upstream_account_id().unwrap_or_default()
         {
-            return Ok(incoming);
+            return Ok((incoming, None));
         }
         let current = self
             .accounts
             .load_current_credential(existing.id())
             .await
             .map_err(map_store_error)?;
+        // 常规重复导入在 UPSERT 阶段使用本次读取的凭据版本执行 CAS，防止并发 worker RT 轮换被旧凭据回滚
+        let expected_revision = guard_stale_tokens.then_some(current.account.revision());
         if guard_stale_tokens
             && matches!(
                 evaluate_stale_oauth_import(&current, &incoming)?,
@@ -176,14 +178,14 @@ impl OpenAiAdminProvider {
                     current.account.has_refresh_token(),
                     current.account.next_refresh_at(),
                 );
-            return Ok(incoming);
+            return Ok((incoming, expected_revision));
         }
         incoming.credential = CodexCredentialCodec::preserve_installation_id(
             &incoming.credential,
             &current.credential,
         )
         .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
-        Ok(incoming)
+        Ok((incoming, expected_revision))
     }
 }
 
@@ -671,7 +673,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
         let observed_at = Utc::now();
         let mut credentials = Vec::with_capacity(prepared.accounts().len());
         for account in prepared.into_accounts() {
-            let account = self
+            let (account, expected_revision) = self
                 .reconcile_existing_account(account, true)
                 .await
                 .inspect_err(|error| {
@@ -680,7 +682,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
                         provider_admin_error_code(error.kind()),
                     );
                 })?;
-            credentials.push(prepared_create(account, observed_at)?);
+            credentials.push(prepared_create(account, expected_revision, observed_at)?);
         }
         Ok(PreparedCredentialImport {
             provider_kind: self.provider_kind.clone(),
@@ -742,7 +744,9 @@ impl ProviderAdmin for OpenAiAdminProvider {
             ) => self
                 .reconcile_existing_account(*credential, false)
                 .await
-                .and_then(|credential| prepared_create(credential, Utc::now()))
+                .and_then(|(credential, expected_revision)| {
+                    prepared_create(credential, expected_revision, Utc::now())
+                })
                 .map(|credential| PreparedAuthorizationCredential::Create(Box::new(credential))),
             (
                 AuthorizationMutationTarget::Reauthorize { .. },

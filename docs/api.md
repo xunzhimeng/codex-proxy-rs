@@ -597,37 +597,38 @@ Responses 明确换号时清理 `traceparent`、`tracestate`、`sentry-trace`、
 
 ##### 会话标识与请求隔离
 
-Responses、Images 和 Search 的会话、线程及父子线程引用在出站时按 Client Key 记录 ID 稳定映射。
+Responses、Images、Video 和 Search 的会话、线程及父子线程引用在出站时按 `(Client Key, 账号安装身份)` 组合作用域稳定映射，
+换号或账号安装身份变化后彻底切换出站关联域，不再跨账号复用会话或缓存标识。
 预测请求的 `prediction_source_thread_id` 与 `forked_from_thread_id` 指向同一线程时使用同一映射。
-UUIDv7 输入保留原始毫秒时间戳和版本，
-随机部分按 Client Key 改写；其他标识映射为 UUIDv4 形状，不补造创建时间。
+UUIDv7 输入保留版本与有效结构，并在当前作用域内对毫秒时间戳施加确定性回退偏移（`1..=3_600_000` ms，小于偏移量时饱和到 `0`），
+随机部分按作用域改写；其他标识映射为 UUIDv4 形状，不补造创建时间。
 官方格式的窗口 ID 保留 `{映射后的 thread_id}:{原窗口序号}` 结构，`context_window_id` 作为独立标识处理；
 非官方格式的窗口 ID 按普通标识映射。
-同一 Client Key 内的原始标识在换号、安装种子或画像变化后保持相同映射；不同 Client Key 使用独立的会话域。
-安装身份仍按选中账号和 Key 安装种子生成，用于账号身份字段。无 Client Key 的后台请求按账号安装身份映射会话标识。
-HTTP 请求头、正文 metadata、WS 副本及已识别的 Desktop 自动 Git 上下文使用一致映射，UUIDv7 的创建时间仍可见。
+同一 Client Key 且同一账号安装身份内的原始标识保持相同映射；不同 Client Key 或不同账号使用独立的会话域。
+账号安装身份由所选账号和 Key 安装种子生成，用于账号身份字段与关联作用域隔离。无 Client Key 的后台请求按账号安装身份映射会话标识。
+HTTP 请求头、正文顶层字段与 `context.session_id`/`context.thread_id`、正文 metadata、WS 副本及已识别的 Desktop 自动 Git 上下文使用一致映射。
 轮次及父子轮次引用保留客户端原值，包括输入项的 `internal_chat_message_metadata_passthrough.turn_id`、
 请求 metadata 中的 `turn_id`、`parent_turn_id`、`root_turn_id`、`prediction_source_turn_id`，以及 `x-client-turn-id`、
 Images 的 `x-codex-image-turn-id` 和 Desktop 自动 Git 上下文的 `clientUserMessageId`。
-输入项元数据保持不变。Search 的会话 `id` 按同一 Client Key 域映射，只替换该值的原始字节，其余正文保持不变。
-`prompt_cache_key` 同样按 Client Key 映射，保留客户端显式设置的缓存共享关系；未提供时不补造。
-同一会话换号并提交完整历史时，上游可复用仍有效的匹配前缀缓存，实际命中以返回用量为准。
+输入项元数据保持不变。Search 的会话 `id` 与 Video 的线程标识在选号后按同一作用域映射，只替换目标字段，其余正文保持不变。
+`prompt_cache_key` 同样按 `(Client Key, 账号安装身份)` 映射，保留同账号内客户端显式设置的缓存共享关系，换号后自然隔离、不跨账号复用前缀缓存；未提供时不补造。
 官方 Guardian 缓存键中的 UUID 与本次父线程或分类来源线程匹配时，保留 `guardian:` 或
 `guardian-v2:` 前缀并映射同一线程 UUID。其他缓存键按整个值映射。
 受信任插件可读取原始请求，自行生成身份并在 `outbound` 改写完整请求与关联字段；宿主不重新派生或补回业务字段，
 实际选号与计费归属保持不变，详见 [SDK 出站请求准备](../backend/crates/gateway-plugin/sdk/docs/capabilities.md#上游出站准备)。
-续接 response ID、历史 item/call ID、业务正文和未知扩展不参与映射，
-上游可以通过稳定标识关联同一 Client Key 下跨账号的会话；原生 response ID、连接和账号状态仍遵守各自续接归属
+续接 response ID、历史 item/call ID、业务正文和未知扩展不参与映射；原生 response ID、连接和账号状态仍遵守各自续接归属。
 
 `x-codex-turn-metadata` 请求头与 `client_metadata` 内的同名字段分别处理并转发，
-其中安装身份按账号生成，会话关联标识遵循上述 Client Key 映射规则。
+其中安装身份按账号生成，会话关联标识遵循上述 `(Client Key, 账号安装身份)` 映射规则。
 WS 握手的轮次元数据头只随首次请求转发，后续帧在正文中携带本轮元数据。网关优先按当前帧识别普通对话和压缩请求。
-`x-codex-beta-features` 和 `x-responsesapi-include-timing-metrics` 按原始请求头透传
+`x-codex-beta-features` 和 `x-responsesapi-include-timing-metrics` 按原始请求头透传。
 
 `x-codex-turn-state` 是上游签发的轮次路由 token。客户端在同一轮原样回传，新轮次省略。
-网关转发当前请求提供的值，明确换账号时清除。客户端 WS 握手携带的值只用于首次请求，当前帧提供的值优先。
-连接 Codex OAuth 上游时，该值写入当前 `response.create` 帧的 `client_metadata`，新上游 WS 握手省略此头。
-续接 response ID 及其他账号状态的归属独立校验
+网关在进程内按账号维护有界 LRU/TTL 归属缓存（仅保存 SHA-256 摘要，覆盖 HTTP 成功/错误响应、WS 握手/元数据及 `video_read` 桥接），
+仅当本次选中账号与本实例已观测的签发账号一致时才转发；未观测、已过期/淘汰或归属其他账号的票据均会被剥离（他号票据同时触发跨账号清洗）。
+客户端 WS 握手携带的值只用于首次请求，当前帧提供的值优先。
+连接 Codex OAuth 上游时，通过归属校验的值写入当前 `response.create` 帧的 `client_metadata`，新上游 WS 握手省略此头。
+续接 response ID 及其他账号状态的归属独立校验。
 
 #### 正文兼容
 

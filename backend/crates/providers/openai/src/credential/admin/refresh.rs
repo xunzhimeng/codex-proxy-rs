@@ -14,7 +14,7 @@ use super::{
 };
 use crate::credential::codec::CodexCredentialCodec;
 use crate::credential::recovery_log::CodexOAuthRecoveryOperation;
-use crate::credential::types::{CodexOAuthSecret, parse_access_token_expiration};
+use crate::credential::types::CodexOAuthSecret;
 
 impl CodexCredentialAdminService {
     /// 调用方必须在取得租约后重新读取凭据，并让租约覆盖交换与提交
@@ -81,6 +81,7 @@ impl CodexCredentialAdminService {
             .refresh_token
             .as_ref()
             .ok_or(CodexCredentialAdminError::MissingRefreshToken)?;
+        let observed_at = std::time::SystemTime::now();
         let tokens = self
             .refresher
             .refresh_with_proxy(
@@ -101,8 +102,14 @@ impl CodexCredentialAdminService {
                 return Err(map_refresh_failure(error));
             }
         };
-        let access_token_expires_at = match tokens.access_token.as_deref() {
-            Some(access_token) => parse_access_token_expiration(access_token),
+        let access_token_expires_at = match tokens
+            .access_token
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            Some(_) => tokens
+                .access_token_expiration(observed_at)
+                .map(DateTime::<Utc>::from),
             None => current
                 .account
                 .access_token_expires_at()
@@ -111,14 +118,17 @@ impl CodexCredentialAdminService {
         let secret = CodexOAuthSecret {
             access_token: tokens
                 .access_token
+                .filter(|value| !value.trim().is_empty())
                 .map(SecretString::from)
                 .unwrap_or_else(|| oauth.access_token.clone()),
             refresh_token: tokens
                 .refresh_token
+                .filter(|value| !value.trim().is_empty())
                 .map(SecretString::from)
                 .or_else(|| oauth.refresh_token.clone()),
             id_token: tokens
                 .id_token
+                .filter(|value| !value.trim().is_empty())
                 .map(SecretString::from)
                 .or_else(|| oauth.id_token.clone()),
         };

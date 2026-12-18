@@ -149,11 +149,21 @@ pub(crate) async fn hangup(
     }
 }
 
-/// LiveGateway 错误投影：上游显式状态与正文优先，其余用稳定错误码。
+/// LiveGateway 错误投影：上游显式状态与正文优先（上游账号 401 禁止透传，统一投影 502），其余用稳定错误码。
 pub(crate) fn live_gateway_error_response(
     shape: LiveErrorShape,
     error: &gateway_core::live::LiveGatewayError,
 ) -> Response {
+    if error.kind() == gateway_core::live::LiveGatewayErrorKind::UpstreamAuthFailed
+        || error.status() == StatusCode::UNAUTHORIZED.as_u16()
+    {
+        return live_error_response(
+            shape,
+            StatusCode::BAD_GATEWAY,
+            "Upstream account authentication failed.",
+            gateway_core::live::LiveGatewayErrorKind::UpstreamAuthFailed.code(),
+        );
+    }
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
     if let Some(body) = error.body() {
         let mut response = Response::new(axum::body::Body::from(body.clone()));

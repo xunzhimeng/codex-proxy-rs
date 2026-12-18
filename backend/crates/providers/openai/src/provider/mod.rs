@@ -1187,6 +1187,9 @@ pub(super) fn map_files_lookup_error(
         }
         gateway_core::files::FilesGatewayErrorKind::QuotaExceeded => ProviderErrorKind::RateLimited,
         gateway_core::files::FilesGatewayErrorKind::Unsupported => ProviderErrorKind::Unsupported,
+        gateway_core::files::FilesGatewayErrorKind::UpstreamAuthFailed => {
+            ProviderErrorKind::Unauthorized
+        }
         _ => ProviderErrorKind::InvalidRequest,
     };
     provider_error(kind, UpstreamSendState::NotSent)

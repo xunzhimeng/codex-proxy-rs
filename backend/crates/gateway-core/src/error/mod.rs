@@ -1535,7 +1535,8 @@ impl GatewayError {
             ProviderErrorKind::Unauthorized => Self::new(
                 GatewayErrorKind::UpstreamUnavailable,
                 "Upstream account authentication failed.",
-            ),
+            )
+            .with_client_code("upstream_account_auth_failed"),
             ProviderErrorKind::PermissionDenied => Self::new(
                 GatewayErrorKind::UpstreamUnavailable,
                 "The upstream account does not have permission for this request.",
@@ -1622,8 +1623,11 @@ impl GatewayError {
             None => gateway,
         };
         match error.client_visible_upstream_error() {
-            Some(upstream) => gateway.with_client_visible_upstream_error(upstream.clone()),
-            None => gateway,
+            // 上游账号鉴权失败不得把原始 invalid_api_key/token 文案伪装成下游 Client API Key 401
+            Some(upstream) if error.kind() != ProviderErrorKind::Unauthorized => {
+                gateway.with_client_visible_upstream_error(upstream.clone())
+            }
+            _ => gateway,
         }
     }
 

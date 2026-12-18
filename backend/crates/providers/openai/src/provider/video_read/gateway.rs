@@ -451,22 +451,44 @@ fn extract_file_id(body: &[u8]) -> Option<String> {
 fn map_files_client_error(error: CodexClientError) -> FilesGatewayError {
     match error {
         CodexClientError::Upstream {
-            status: _,
+            status,
             client_response: Some(response),
             ..
-        } => FilesGatewayError::new(
-            FilesGatewayErrorKind::UpstreamUnavailable,
-            format!(
-                "Upstream Files API failed with status {}.",
-                response.status()
-            ),
-        )
-        .with_upstream(response.status(), Some(response.body().clone())),
-        CodexClientError::Upstream { status, body, .. } => FilesGatewayError::new(
-            FilesGatewayErrorKind::UpstreamUnavailable,
-            format!("Upstream Files API failed with status {}.", status.as_u16()),
-        )
-        .with_upstream(status.as_u16(), Some(Bytes::from(body))),
+        } => {
+            if status.as_u16() == 401 || response.status() == 401 {
+                return FilesGatewayError::new(
+                    FilesGatewayErrorKind::UpstreamAuthFailed,
+                    "Upstream account authentication failed.",
+                );
+            }
+            FilesGatewayError::new(
+                FilesGatewayErrorKind::UpstreamUnavailable,
+                format!(
+                    "Upstream Files API failed with status {}.",
+                    response.status()
+                ),
+            )
+            .with_upstream(response.status(), Some(response.body().clone()))
+        }
+        CodexClientError::Upstream { status, body, .. } => {
+            if status.as_u16() == 401 {
+                return FilesGatewayError::new(
+                    FilesGatewayErrorKind::UpstreamAuthFailed,
+                    "Upstream account authentication failed.",
+                );
+            }
+            FilesGatewayError::new(
+                FilesGatewayErrorKind::UpstreamUnavailable,
+                format!("Upstream Files API failed with status {}.", status.as_u16()),
+            )
+            .with_upstream(status.as_u16(), Some(Bytes::from(body)))
+        }
+        CodexClientError::ErrorBodyRead { status, .. } if status.as_u16() == 401 => {
+            FilesGatewayError::new(
+                FilesGatewayErrorKind::UpstreamAuthFailed,
+                "Upstream account authentication failed.",
+            )
+        }
         _ => FilesGatewayError::new(
             FilesGatewayErrorKind::UpstreamUnavailable,
             "The upstream Files API request could not be completed.",

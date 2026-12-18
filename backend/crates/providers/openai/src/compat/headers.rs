@@ -11,6 +11,6 @@ use gateway_protocol::http::is_downstream_environment_request_header;
 /// 按已知来源命名空间覆盖扩展；其他未知业务头不因源码中未出现而被过滤
 pub(crate) fn is_non_codex_request_header(name: &str) -> bool {
     is_downstream_environment_request_header(name)
-        // Codex 会话别名已提取为 session-id，不能作为跨 Provider 的环境头规则
-        || name == "session_id"
+        // Codex 会话别名已提取到 canonical 上下文，不能原样透传出站或跨账号泄漏
+        || matches!(name, "session_id" | "conversation_id" | "conversation-id")
 }

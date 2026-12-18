@@ -76,6 +76,8 @@ pub(super) struct MappedProviderFailure {
     /// 仅限制后续请求重新使用 WS 的时间，不改变本轮连接寿命拒绝的重试语义
     websocket_cooldown_hint: Option<Duration>,
     pub(super) account_failure: Option<CodexAccountFailure>,
+    /// 上游返回真实 HTTP 401（区别于非 401 的凭据过期分类，用于禁止静默换号与会话切号保护）
+    pub(super) http_unauthorized: bool,
     /// 原始上游错误描述，仅在凭据错误状态下持久化
     pub(super) error_message: Option<String>,
     pub(super) cyber_policy_failure: bool,
@@ -95,6 +97,7 @@ impl MappedProviderFailure {
             websocket_transport_retryable: false,
             websocket_cooldown_hint: None,
             account_failure: None,
+            http_unauthorized: false,
             error_message: None,
             cyber_policy_failure: false,
             model_cooldown: None,
@@ -410,7 +413,32 @@ pub(super) async fn apply_failure(
             .await;
     }
     if let Some(account_failure) = failure.account_failure {
-        if matches!(account_failure, CodexAccountFailure::CredentialExpired)
+        context
+            .client
+            .evict_websocket_account(account.id().as_str())
+            .await;
+        let failure_applied = match context
+            .selector
+            .record_failure_outcome(
+                account,
+                context.authentication,
+                account_failure,
+                failure.error_message.clone(),
+            )
+            .await
+        {
+            Ok(applied) => applied,
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %account.id(),
+                    error = %error,
+                    "Failed to persist OpenAI account failure state"
+                );
+                true
+            }
+        };
+        if failure.http_unauthorized
+            && failure_applied
             && let Some(session_key) = context.admitted_session
         {
             context.selector.record_session_auth_failure(
@@ -419,26 +447,14 @@ pub(super) async fn apply_failure(
                 context.session_affinity_ttl,
             );
         }
-        context
-            .client
-            .evict_websocket_account(account.id().as_str())
-            .await;
-        if let Err(error) = context
-            .selector
-            .record_failure(
-                account,
-                context.authentication,
-                account_failure,
-                failure.error_message.clone(),
-            )
-            .await
-        {
-            tracing::warn!(
-                account_id = %account.id(),
-                error = %error,
-                "Failed to persist OpenAI account failure state"
-            );
-        }
+    } else if failure.http_unauthorized
+        && let Some(session_key) = context.admitted_session
+    {
+        context.selector.record_session_auth_failure(
+            session_key,
+            account.id(),
+            context.session_affinity_ttl,
+        );
     }
     if needs_authoritative_quota_refresh {
         schedule_authoritative_quota_refresh_after_failure(context.quota, account);
@@ -932,6 +948,23 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
             "The account bound to this session failed with a 401 authentication error; refusing to switch this session to a new account. Please start a new session.",
             Some("session_account_auth_failed".to_owned()),
             Some("invalid_request_error".to_owned()),
+        )),
+        CredentialSelectionError::SessionAuthRefreshing { retry_after } => provider_error(
+            ProviderErrorKind::AccountCapacityUnavailable,
+            UpstreamSendState::NotSent,
+        )
+        .with_retry_prohibited()
+        .with_retry_after(*retry_after)
+        .with_diagnostic(
+            ProviderDiagnostic::new(
+                "当前会话绑定账号触发了 401 鉴权失败，正在等待 OAuth 刷新恢复，请稍后重试",
+            )
+            .with_classification("account_selection", "session_account_auth_refreshing"),
+        )
+        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+            "The account bound to this session is refreshing its authentication token after a 401 error. Please retry shortly.",
+            Some("session_account_auth_refreshing".to_owned()),
+            Some("server_error".to_owned()),
         )),
         CredentialSelectionError::NoEligibleCredential => provider_error(
             ProviderErrorKind::NoEligibleAccount,
@@ -1780,36 +1813,46 @@ pub(super) fn map_upstream_failure(
     // WS opening 的 426 是明确的传输切换信号；普通拒绝不能仅凭 NotSent 触发换号
     let upgrade_required = failure.send_phase == CodexUpstreamSendPhase::BeforePayload
         && failure.status == Some(reqwest::StatusCode::UPGRADE_REQUIRED);
+    let http_unauthorized = failure.status == Some(reqwest::StatusCode::UNAUTHORIZED);
     if category == CodexFailureCategory::FlexUnavailable
-        || category == CodexFailureCategory::CredentialExpired
+        || http_unauthorized
         || (!replay_safe && continuation_summary.is_none() && !upgrade_required)
     {
         error = error.with_retry_prohibited();
     }
     error = error.with_raw_upstream_error(RawUpstreamError::new(failure.raw_body.clone()));
-    if let Some(message) = failure.client_message.as_ref() {
+    if error_kind == ProviderErrorKind::Unauthorized {
+        // 上游账号鉴权失败不得透传原始 401 响应给下游，避免与网关 Client API Key 401 混淆
         error = error.with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            message.clone(),
-            failure.client_code.clone(),
-            failure.client_error_type.clone(),
+            "Upstream account authentication failed.",
+            Some("upstream_account_auth_failed".to_owned()),
+            Some("server_error".to_owned()),
         ));
-    }
-    if let Some(response) = failure.client_response.take() {
-        let response = (*response).into_parts();
-        error = error.with_client_visible_upstream_response(
-            ClientVisibleUpstreamResponse::new(
-                response.status,
-                response.content_type,
-                response.body,
-            )
-            .with_headers(
-                response
-                    .client_headers
-                    .into_iter()
-                    .map(|(name, value)| ProviderResponseHeader::new(name, value))
-                    .collect(),
-            ),
-        );
+    } else {
+        if let Some(message) = failure.client_message.as_ref() {
+            error = error.with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                message.clone(),
+                failure.client_code.clone(),
+                failure.client_error_type.clone(),
+            ));
+        }
+        if let Some(response) = failure.client_response.take() {
+            let response = (*response).into_parts();
+            error = error.with_client_visible_upstream_response(
+                ClientVisibleUpstreamResponse::new(
+                    response.status,
+                    response.content_type,
+                    response.body,
+                )
+                .with_headers(
+                    response
+                        .client_headers
+                        .into_iter()
+                        .map(|(name, value)| ProviderResponseHeader::new(name, value))
+                        .collect(),
+                ),
+            );
+        }
     }
     if let Some(status) = failure.status {
         error = error.with_status(status.as_u16());
@@ -1866,6 +1909,7 @@ pub(super) fn map_upstream_failure(
         websocket_transport_retryable: false,
         websocket_cooldown_hint: None,
         account_failure: account_failure(&failure),
+        http_unauthorized,
         error_message: failure.client_message,
         cyber_policy_failure,
         model_cooldown: match category {

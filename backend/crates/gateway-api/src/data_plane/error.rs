@@ -135,6 +135,7 @@ pub fn engine_error_response(error: &EngineError) -> Response {
             && error.client_visible_upstream_error().and_then(|detail| detail.code())
                 != Some("previous_response_not_found"));
     if let EngineError::Provider(error) = error
+        && error.kind() != ProviderErrorKind::Unauthorized
         && let Some(upstream) = error.client_visible_upstream_response()
         && let Ok(status) = StatusCode::from_u16(upstream.status())
     {

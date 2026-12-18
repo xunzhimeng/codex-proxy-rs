@@ -46,6 +46,7 @@ impl SingleUseRefresher {
                 access_token: Some("refreshed-access-token".to_owned()),
                 refresh_token: None,
                 id_token: None,
+                expires_in: None,
             })),
         })
     }
@@ -61,6 +62,7 @@ impl SingleUseRefresher {
                 access_token: Some("refreshed-access-token".to_owned()),
                 refresh_token: None,
                 id_token: Some(id_token.to_owned()),
+                expires_in: None,
             })),
         })
     }
@@ -72,6 +74,7 @@ impl SingleUseRefresher {
                 access_token: Some(access_token),
                 refresh_token: None,
                 id_token: None,
+                expires_in: None,
             })),
         })
     }
@@ -83,6 +86,7 @@ impl SingleUseRefresher {
                 access_token: None,
                 refresh_token: None,
                 id_token: None,
+                expires_in: None,
             })),
         })
     }
@@ -277,6 +281,7 @@ async fn shutdown_preserves_inflight_token_rotation_and_skips_queued_accounts() 
                 access_token: Some("new-access".to_owned()),
                 refresh_token: Some("new-refresh".to_owned()),
                 id_token: None,
+                expires_in: None,
             })
         }
     }
@@ -1165,6 +1170,7 @@ impl TokenRefresher for PausedRefresher {
             access_token: Some("rotated-access".to_owned()),
             refresh_token: Some("rotated-refresh".to_owned()),
             id_token: None,
+            expires_in: None,
         })
     }
 }
@@ -1405,6 +1411,7 @@ async fn scheduled_refresh_rescues_rotated_tokens_on_concurrent_revision_bump_wi
             access_token: Some("rotated-at-rescued".to_owned()),
             refresh_token: Some("rotated-rt-rescued".to_owned()),
             id_token: None,
+            expires_in: None,
         })),
     });
     let service = refresh_service(&store, Arc::clone(&refresher), policy);
@@ -1494,6 +1501,7 @@ async fn scheduled_refresh_returns_stale_when_concurrent_write_already_replaced_
             access_token: Some("stale-refresh-at".to_owned()),
             refresh_token: Some("stale-refresh-rt".to_owned()),
             id_token: None,
+            expires_in: None,
         })),
     });
     let service = refresh_service(&store, refresher, policy);
@@ -1569,6 +1577,7 @@ async fn scheduled_refresh_stops_after_bounded_cas_rescue_retries() {
             access_token: Some("lost-at".to_owned()),
             refresh_token: Some("lost-rt".to_owned()),
             id_token: None,
+            expires_in: None,
         })),
     });
     let service = refresh_service(&store, refresher, policy);
@@ -1580,4 +1589,54 @@ async fn scheduled_refresh_stops_after_bounded_cas_rescue_retries() {
     ));
     // 1 次预校验 + 1 次初始尝试 + 2 次补写重试 = 4 次 load_credential
     assert_eq!(store.credential_loads(), 4);
+}
+
+#[tokio::test]
+async fn scheduled_refresh_falls_back_to_expires_in_when_access_token_is_not_jwt() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
+    let account_id = "acct_expires_in_fallback";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() - Duration::from_secs(5),
+        None,
+    )
+    .await;
+    let refresher = Arc::new(SingleUseRefresher {
+        calls: AtomicUsize::new(0),
+        response: Mutex::new(Some(TokenPair {
+            access_token: Some("opaque-non-jwt-access-token".to_owned()),
+            refresh_token: Some(" ".to_owned()),
+            id_token: None,
+            expires_in: Some(3600),
+        })),
+    });
+    let service = refresh_service(&store, refresher, policy);
+    let before = SystemTime::now();
+    let outcomes = service.refresh_due().await.expect("refresh cycle");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { account_id: id, .. }] if id == account_id
+    ));
+    let after = store.account(account_id).expect("refreshed account");
+    let expires_at = after
+        .access_token_expires_at()
+        .expect("expires_in fallback must populate access_token_expires_at");
+    assert!(expires_at >= before + Duration::from_secs(3595));
+    assert!(expires_at <= before + Duration::from_secs(3660));
+    // 空白 refresh_token 不应覆盖已有合法 RT
+    let loaded = store
+        .load_current_credential(after.id())
+        .await
+        .expect("credential");
+    let runtime = CodexCredentialCodec::decode(&loaded.credential).expect("runtime");
+    assert_eq!(
+        runtime
+            .authentication
+            .oauth()
+            .and_then(|oauth| oauth.refresh_token.as_ref())
+            .map(SecretString::expose_secret),
+        Some("rt-access-acct_expires_in_fallback")
+    );
 }

@@ -3924,6 +3924,7 @@ pub(super) fn prepared_create_with_id(
 ) -> PreparedCredentialCreate {
     let now = Utc::now();
     PreparedCredentialCreate {
+        expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access: Default::default(),
         outbound_proxy: None,

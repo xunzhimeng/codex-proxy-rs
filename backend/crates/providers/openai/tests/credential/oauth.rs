@@ -116,6 +116,7 @@ impl AuthorizationCodeExchanger for Exchanger {
             },
             id_token: SecretString::from(self.id_token.clone()),
             scopes: Some(vec!["openid".into(), "profile".into()]),
+            expires_in: None,
         })
     }
 }

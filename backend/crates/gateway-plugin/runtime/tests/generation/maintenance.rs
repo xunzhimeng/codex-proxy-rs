@@ -75,6 +75,7 @@ async fn import_account(
     let result = access
         .save(
             PreparedPluginAccountSave::Create(PreparedCredentialCreate {
+                expected_credential_revision: None,
                 preserve_catalog_etag: None,
                 account_id: gateway_core::account::ProviderAccountId::new(format!(
                     "acct_{}",

@@ -64,11 +64,17 @@ pub struct AccountProbeUpstreamResponse {
 impl AccountProbeUpstreamResponse {
     pub(crate) fn from_provider(error: &ProviderError) -> Option<Self> {
         let response = error.client_visible_upstream_response();
-        // 即使没有可展示的响应正文，Provider 收到的状态码仍可用于诊断
+        // 即使没有面向数据面透传的响应正文，管理端连接测试仍保留状态码并在缺失时回退到原始上游错误正文用于诊断
+        let body = response.map(|r| r.body().clone()).or_else(|| {
+            error
+                .raw_upstream_error()
+                .filter(|raw| !raw.as_str().is_empty())
+                .map(|raw| Bytes::copy_from_slice(raw.as_str().as_bytes()))
+        });
         Some(Self {
             status: response.map(|r| r.status()).or(error.upstream_status())?,
             content_type: response.and_then(|r| r.content_type()).map(<[u8]>::to_vec),
-            body: response.map(|r| r.body().clone()),
+            body,
         })
     }
 

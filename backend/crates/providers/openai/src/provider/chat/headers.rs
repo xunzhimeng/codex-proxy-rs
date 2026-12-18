@@ -21,7 +21,12 @@ pub(super) fn retain_messages_headers(
         .any(|prefix| name.starts_with(prefix))
             && !matches!(
                 name.as_str(),
-                "session-id" | "conversation-id" | "thread-id" | "turn-id" | "session_id"
+                "session-id"
+                    | "conversation-id"
+                    | "conversation_id"
+                    | "thread-id"
+                    | "turn-id"
+                    | "session_id"
             )
     };
     if let Some(entries) = context

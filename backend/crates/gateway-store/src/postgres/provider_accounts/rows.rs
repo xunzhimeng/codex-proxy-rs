@@ -106,6 +106,8 @@ impl fmt::Debug for ProviderAccountRecord {
 
 #[derive(Clone)]
 pub struct NewProviderAccount {
+    /// 同身份重复导入时预期命中的凭据版本；存在时在 ON CONFLICT DO UPDATE 中执行 CAS
+    pub expected_credential_revision: Option<Revision>,
     /// 同身份重复导入时，允许沿用与此标识匹配的本地目录
     pub preserve_catalog_etag: Option<String>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,

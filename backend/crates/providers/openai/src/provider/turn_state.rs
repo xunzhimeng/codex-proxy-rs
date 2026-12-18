@@ -38,7 +38,7 @@ struct TurnStateOwnerEntry {
 
 /// 进程内有界 `x-codex-turn-state` 归属缓存；仅存储票据的 SHA-256 摘要，不落明文
 #[derive(Clone)]
-pub(super) struct TurnStateOwnershipCache {
+pub(crate) struct TurnStateOwnershipCache {
     inner: Arc<Mutex<LruCache<[u8; 32], TurnStateOwnerEntry>>>,
 }
 

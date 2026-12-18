@@ -541,12 +541,12 @@ fn classify_upstream_failure(
     );
     if structured_auth_signals
         .into_iter()
-        .any(is_expired_credential)
+        .any(is_expired_credential_signal)
         || status == Some(StatusCode::UNAUTHORIZED)
         || (auth_status
             && [message.as_str(), body.as_str()]
                 .into_iter()
-                .any(is_expired_credential))
+                .any(is_expired_credential_message))
     {
         return CodexFailureCategory::CredentialExpired;
     }
@@ -648,7 +648,7 @@ fn is_banned_account(value: &str) -> bool {
         || value.contains("deactivated_workspace")
 }
 
-fn is_expired_credential(value: &str) -> bool {
+fn is_expired_credential_signal(value: &str) -> bool {
     matches!(
         value,
         "token_invalid"
@@ -660,11 +660,16 @@ fn is_expired_credential(value: &str) -> bool {
             | "invalid_api_key"
             | "authentication_error"
             | "access_token_expired"
-    ) || value.contains("token revoked")
+    ) || is_expired_credential_message(value)
+}
+
+fn is_expired_credential_message(value: &str) -> bool {
+    // 403 自由文本里常见权限说明包含 "unauthorized"（如 unauthorized to access model），
+    // 不应仅凭该词误判为凭据过期
+    value.contains("token revoked")
         || value.contains("token invalidated")
         || value.contains("token invalid")
         || value.contains("token expired")
-        || value.contains("unauthorized")
         || value.contains("invalid api key")
 }
 

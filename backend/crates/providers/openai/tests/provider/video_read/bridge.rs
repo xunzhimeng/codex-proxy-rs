@@ -771,6 +771,56 @@ async fn codex_files_gateway_handles_oauth_staging_and_api_key_native_passthroug
 }
 
 #[tokio::test]
+async fn native_files_upstream_401_maps_to_upstream_auth_failed() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "message": "Incorrect API key provided",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key"
+            }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let store = Arc::new(StubAccountStore::default());
+    store.insert_api_key(
+        "acct_apikey_401",
+        "sk-expired-upstream",
+        &format!("{}/v1", upstream.uri()),
+    );
+    let gateway = CodexFilesGateway::new(
+        Arc::new(OpenAiFilesRegistry::default()),
+        CodexCredentialRepository::new(Arc::clone(&store) as Arc<dyn ProviderAccountStore>),
+        CodexBackendClient::new(
+            build_reqwest_client().unwrap(),
+            upstream.uri(),
+            CodexWireProfileState::new(CodexWireProfile::default()),
+        ),
+    );
+    let alice = ClientApiKeyId::new("key_alice").unwrap();
+    let api_key_scope = scope_for_accounts(&["acct_apikey_401"]);
+    let err = gateway
+        .upload(FileUploadRequest {
+            client_api_key_id: &alice,
+            account_scope: &api_key_scope,
+            content_type: "multipart/form-data; boundary=b1",
+            body: multipart_video_payload("b1", "clip.mp4", &sample_mp4_bytes()),
+            backend: FilesBackendPreference::Native,
+            protocol_headers: Vec::new(),
+        })
+        .await
+        .expect_err("upstream 401 must fail");
+    assert_eq!(err.kind(), FilesGatewayErrorKind::UpstreamAuthFailed);
+    assert_eq!(err.status(), 502);
+    assert!(err.body().is_none());
+    upstream.verify().await;
+}
+
+#[tokio::test]
 async fn codex_video_remote_upload_and_mcp_view_frames_audio_and_silent_fallback() {
     let server = MockServer::start().await;
     let blob_url = format!("{}/blob/video.mp4?sig=mock", server.uri());

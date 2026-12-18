@@ -365,6 +365,7 @@ async fn files_routes_handle_upload_retrieve_delete_and_backend_headers() {
         "The requested file was not found.",
     )));
     let missing = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -379,6 +380,45 @@ async fn files_routes_handle_upload_retrieve_delete_and_backend_headers() {
     let err_json: Value =
         serde_json::from_slice(&to_bytes(missing.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(err_json["error"]["code"], "file_not_found");
+
+    // 7. Upstream account 401 must never leak raw HTTP 401 to downstream clients.
+    for upstream_err in [
+        FilesGatewayError::new(
+            FilesGatewayErrorKind::UpstreamAuthFailed,
+            "Upstream account authentication failed.",
+        ),
+        FilesGatewayError::new(
+            FilesGatewayErrorKind::UpstreamUnavailable,
+            "raw upstream 401",
+        )
+        .with_upstream(
+            401,
+            Some(Bytes::from_static(
+                br#"{"error":{"message":"secret upstream auth failure"}}"#,
+            )),
+        ),
+    ] {
+        *files.retrieve_response.lock().unwrap() = Some(Err(upstream_err));
+        let auth_failed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/files/{file_id}"))
+                    .header(AUTHORIZATION, format!("Bearer {TEST_KEY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_failed.status(), StatusCode::BAD_GATEWAY);
+        let raw = to_bytes(auth_failed.into_body(), 64 * 1024).await.unwrap();
+        let body_text = String::from_utf8_lossy(&raw);
+        assert!(!body_text.contains("secret upstream auth failure"));
+        let err_json: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(err_json["error"]["code"], "upstream_account_auth_failed");
+        assert_eq!(err_json["error"]["type"], "server_error");
+    }
 }
 
 #[tokio::test]

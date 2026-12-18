@@ -285,6 +285,7 @@ impl CredentialService {
         let account_id = ProviderAccountId::new(format!("acct_{}", Uuid::now_v7().simple()))
             .map_err(|_| error(Kind::Internal))?;
         Ok(PreparedCredentialCreate {
+            expected_credential_revision: None,
             preserve_catalog_etag: Some(grant.material.registration.clone()),
             account_id,
             provider_kind: self.kind.clone(),

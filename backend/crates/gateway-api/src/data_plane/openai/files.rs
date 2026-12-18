@@ -288,6 +288,21 @@ fn forwardable_headers(headers: &[ProviderResponseHeader]) -> Vec<(HeaderName, H
 }
 
 fn files_error_response(error: &FilesGatewayError) -> Response {
+    if error.kind() == FilesGatewayErrorKind::UpstreamAuthFailed
+        || error.status() == StatusCode::UNAUTHORIZED.as_u16()
+    {
+        return protocol_error_response(
+            StatusCode::BAD_GATEWAY,
+            ProtocolErrorBody {
+                error: ProtocolError {
+                    kind: FilesGatewayErrorKind::UpstreamAuthFailed.error_type(),
+                    code: FilesGatewayErrorKind::UpstreamAuthFailed.code(),
+                    message: "Upstream account authentication failed.".to_owned(),
+                    param: None,
+                },
+            },
+        );
+    }
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if let Some(body) = error.body() {
         let mut response = Response::new(Body::from(body.clone()));

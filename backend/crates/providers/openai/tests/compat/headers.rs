@@ -40,6 +40,8 @@ const DOWNSTREAM_CLIENT_HEADERS: &[(&str, &str)] = &[
     ("sec-ch-ua-platform", "synthetic-platform"),
     ("Sec-Fetch-Site", "same-origin"),
     ("session_id", "synthetic-alias"),
+    ("conversation_id", "synthetic-conversation-alias"),
+    ("conversation-id", "synthetic-conversation-hyphen"),
     ("sec-fetch-future", "future"),
     ("sec-ch-ua-future", "future"),
 ];

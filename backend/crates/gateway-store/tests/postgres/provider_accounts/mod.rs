@@ -2580,6 +2580,7 @@ async fn authorization_create_returns_existing_account_id_when_identity_is_upser
                 ),
                 credential: AuthorizationCredentialCommit::Create(Box::new(
                     PreparedCredentialCreate {
+                        expected_credential_revision: None,
                         preserve_catalog_etag: None,
                         model_access: Default::default(),
                         outbound_proxy: None,
@@ -2758,6 +2759,7 @@ async fn core_refresh_cas_updates_profile_and_credential_under_one_revision() {
     let repository = PgProviderAccountRepository::new(database.pool.clone());
     repository
         .insert_provider_account(NewProviderAccount {
+            expected_credential_revision: None,
             preserve_catalog_etag: None,
             model_access: Default::default(),
             outbound_proxy: None,
@@ -3735,6 +3737,7 @@ async fn disabled_account_updates_credentials_without_enabling_scheduling() {
 
 pub(super) fn account(id: &str, upstream_user_id: &str) -> NewProviderAccount {
     NewProviderAccount {
+        expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access: Default::default(),
         outbound_proxy: None,
@@ -4353,5 +4356,172 @@ async fn disabling_quota_credits_revokes_credit_only_access_even_with_a_late_obs
     observe(QuotaState::allowed(SystemTime::now())).await;
     set_policy(false).await;
     assert_eq!(access().await, QuotaAccessState::Allowed);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn recover_oauth_account_keeps_expired_timestamp_due_for_refresh() {
+    let Some(database) = TestDatabase::create("recover_oauth_due_refresh").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let mut oauth = account("acct_recover_oauth", "user-recover-oauth");
+    oauth.has_refresh_token = true;
+    oauth.credential_state = CredentialState::Expired;
+    oauth.access_token_expires_at = Some(Utc::now() - chrono::Duration::hours(4));
+    oauth.next_refresh_at = Some(Utc::now() + chrono::Duration::hours(1));
+    repository
+        .insert_provider_account(oauth.clone())
+        .await
+        .expect("insert oauth account");
+
+    let mut no_rt = account("acct_recover_no_rt", "user-recover-no-rt");
+    no_rt.has_refresh_token = false;
+    no_rt.credential_state = CredentialState::Expired;
+    no_rt.access_token_expires_at = Some(Utc::now() - chrono::Duration::hours(4));
+    repository
+        .insert_provider_account(no_rt.clone())
+        .await
+        .expect("insert non-rt account");
+
+    for id in [&oauth.id, &no_rt.id] {
+        repository
+            .recover_provider_account_admin(gateway_store::postgres::RecoverProviderAccount {
+                account_id: id.clone(),
+                audit: audit("audit_recover", "recover", id),
+            })
+            .await
+            .expect("recover account");
+    }
+
+    let recovered_oauth = repository
+        .load_provider_account(&oauth.id)
+        .await
+        .expect("load oauth")
+        .expect("oauth exists");
+    assert_eq!(
+        recovered_oauth.summary.credential_state,
+        CredentialState::Ready
+    );
+    assert!(
+        recovered_oauth
+            .summary
+            .access_token_expires_at
+            .is_some_and(|exp| exp <= Utc::now()),
+        "refreshable OAuth account must remain due for immediate refresh instead of NULL"
+    );
+    assert_eq!(recovered_oauth.summary.next_refresh_at, None);
+
+    let due = repository
+        .list_refresh_candidates(ProviderRefreshQuery::new(
+            ProviderKind::new("openai").unwrap(),
+            SystemTime::now() + Duration::from_secs(300),
+            SystemTime::now() - Duration::from_secs(7200),
+            SystemTime::now(),
+            std::num::NonZeroU32::new(10).unwrap(),
+        ))
+        .await
+        .expect("list due refresh");
+    assert!(
+        due.iter()
+            .any(|item| item.account.id().as_str() == oauth.id.as_str()),
+        "recovered refreshable OAuth account must be picked up immediately by refresh query"
+    );
+
+    let recovered_no_rt = repository
+        .load_provider_account(&no_rt.id)
+        .await
+        .expect("load non-rt")
+        .expect("non-rt exists");
+    assert_eq!(recovered_no_rt.summary.access_token_expires_at, None);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn reimport_upsert_rejects_stale_expected_credential_revision_without_rolling_back_rt() {
+    let Some(database) = TestDatabase::create("reimport_upsert_cas").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let mut initial = account("acct_upsert_cas", "user-upsert-cas");
+    initial.has_refresh_token = true;
+    repository
+        .insert_provider_account(initial.clone())
+        .await
+        .expect("insert initial");
+
+    // 模拟后台刷新 worker 并发将 revision 从 1 推进到 2，并写入更新后的 RT
+    let rev2 = repository
+        .compare_and_swap_credentials(credential_update(
+            &initial.id,
+            1,
+            "worker-rotated-rt-secret",
+        ))
+        .await
+        .expect("worker rotates rev 1 -> 2");
+    assert_eq!(rev2.get(), 2);
+
+    // 并发重导仍携带旧的 expected_credential_revision = 1 -> 必须返回 StaleRevision 冲突且不覆盖新 RT
+    let mut stale_reimport = account("acct_upsert_cas_reimport", "user-upsert-cas");
+    stale_reimport.has_refresh_token = true;
+    stale_reimport.expected_credential_revision = Some(Revision::new(1).unwrap());
+    let conflict = repository
+        .import_provider_accounts(ImportProviderAccounts {
+            settings: None,
+            outbound_proxy: None,
+            scope: ProviderAccountAdminScope {
+                provider_kind: "openai".to_owned(),
+            },
+            accounts: vec![stale_reimport],
+            audit: audit("audit_stale_cas", "import", &initial.id),
+        })
+        .await
+        .expect_err("stale expected_credential_revision must fail with StaleRevision");
+    assert!(matches!(
+        conflict,
+        StoreError::Conflict {
+            kind: ConflictKind::StaleRevision,
+            ..
+        }
+    ));
+
+    let after_conflict = repository
+        .load_provider_account(&initial.id)
+        .await
+        .expect("load after conflict")
+        .expect("account exists");
+    assert_eq!(after_conflict.summary.credential_revision.get(), 2);
+    assert!(
+        after_conflict
+            .provider_credentials_json
+            .as_value()
+            .to_string()
+            .contains("worker-rotated-rt-secret")
+    );
+
+    // 携带最新 expected_credential_revision = 2 则可正常提交推进到 3
+    let mut fresh_reimport = account("acct_upsert_cas_fresh", "user-upsert-cas");
+    fresh_reimport.has_refresh_token = true;
+    fresh_reimport.expected_credential_revision = Some(Revision::new(2).unwrap());
+    let imported = repository
+        .import_provider_accounts(ImportProviderAccounts {
+            settings: None,
+            outbound_proxy: None,
+            scope: ProviderAccountAdminScope {
+                provider_kind: "openai".to_owned(),
+            },
+            accounts: vec![fresh_reimport],
+            audit: audit("audit_fresh_cas", "import", &initial.id),
+        })
+        .await
+        .expect("matching expected_credential_revision succeeds");
+    assert_eq!(imported.account_ids, [initial.id.as_str()]);
+    assert_eq!(
+        imported
+            .credential_revisions
+            .get(&initial.id)
+            .map(|r| r.get()),
+        Some(3)
+    );
     database.close().await;
 }

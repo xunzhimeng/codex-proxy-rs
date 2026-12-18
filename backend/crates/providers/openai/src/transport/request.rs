@@ -619,7 +619,7 @@ pub(crate) fn scope_request_to_account(
     account_scope: RequestAccountScope,
     guardian: Option<CodexGuardianRole>,
 ) {
-    // 全量请求缺少续接归属并不表示换号，客户端回传的轮次 token 不依赖本地缓存
+    // 轮次 token 归属已由 Provider 的 TurnStateOwnershipCache 校验；明确换号时一并清理所有追踪与合规副本
     if account_scope == RequestAccountScope::Different {
         clear_request_turn_state(request);
         // 明确换号时同步清理各 wire 副本，避免把原账号的追踪与合规上下文带给新账号

@@ -415,6 +415,11 @@ fn account_failure_classification_uses_status_and_structured_evidence() {
         ),
         (
             403,
+            r#"{"error":{"message":"you are unauthorized to access this feature"}}"#,
+            CodexFailureCategory::PermissionDenied,
+        ),
+        (
+            403,
             r#"{"error":{"message":"access forbidden"}}"#,
             CodexFailureCategory::PermissionDenied,
         ),

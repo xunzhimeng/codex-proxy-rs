@@ -32,6 +32,7 @@ use crate::provider::failure::{
 use crate::provider::observation::{
     codex_response_observation, openai_response_timings, synchronize_passive_quota_headers,
 };
+use crate::provider::turn_state::TurnStateOwnershipCache;
 use crate::transport::canonical::{CodexCanonicalDecoder, CodexCanonicalOutcome};
 use crate::transport::protocol::responses::CodexResponsesRequest;
 use crate::transport::{
@@ -62,6 +63,7 @@ pub(crate) struct CodexVideoBridgeParams {
     pub(crate) selector: Arc<CodexCredentialSelector>,
     pub(crate) quota: Arc<CodexCredentialQuotaService>,
     pub(crate) lease: Arc<CodexCredentialLease>,
+    pub(crate) turn_state_owners: TurnStateOwnershipCache,
 }
 
 struct TurnOutcome {
@@ -88,6 +90,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
             selector,
             quota,
             lease,
+            turn_state_owners,
         } = params;
 
         let mut active_account = lease.account().clone();
@@ -101,7 +104,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
             quota: &quota,
             response_origin: &response_origin,
             cyber_policy_scope: cyber_policy_scope.as_ref(),
-            admitted_session: lease.admitted_session(),
+            admitted_session: lease.auth_guard_session(),
             session_affinity_ttl: context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             upstream_model: Some(&upstream_model),
@@ -237,6 +240,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
                 account_selection,
                 &trace,
                 &context,
+                &turn_state_owners,
             )
             .await;
 
@@ -256,6 +260,16 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
                     }
                     match error {
                         CodexHandshakeAttemptError::Client(client_error) => {
+                            if let CodexClientError::Upstream {
+                                client_response: Some(client_response),
+                                ..
+                            } = &client_error
+                            {
+                                turn_state_owners.record_headers(
+                                    client_response.client_headers(),
+                                    active_account.id(),
+                                );
+                            }
                             log_client_upstream_error(
                                 UpstreamErrorLogContext::new(&context, &active_account, None),
                                 &client_error,
@@ -732,13 +746,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
                 )
                 .await;
             }
-            selector
-                .record_success(
-                    &active_account,
-                    lease.account().revision(),
-                    lease.authentication(),
-                )
-                .await;
+            selector.record_lease_success(&lease, &active_account).await;
             selector
                 .observe_cyber_policy_success(cyber_policy_scope.as_ref())
                 .await;
@@ -790,6 +798,7 @@ async fn execute_bridge_turn(
     account_selection: CodexAccountSelectionTelemetry<'_>,
     trace: &gateway_core::diagnostics::TraceContext,
     context: &AttemptContext,
+    turn_state_owners: &TurnStateOwnershipCache,
 ) -> Result<TurnOutcome, CodexHandshakeAttemptError> {
     let deadline = context.deadline();
     let cancellation = context.cancellation();
@@ -815,6 +824,14 @@ async fn execute_bridge_turn(
             res.map_err(CodexHandshakeAttemptError::Client)?
         }
     };
+
+    if let Some(turn_state) = response.turn_state.as_deref() {
+        turn_state_owners.record(turn_state, active_account.id());
+    }
+    turn_state_owners.record_headers(
+        &response.response_metadata.client_headers,
+        active_account.id(),
+    );
 
     let diagnostics = response.diagnostics;
     let response_metadata = response.response_metadata;

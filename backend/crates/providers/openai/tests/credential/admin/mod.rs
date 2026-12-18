@@ -28,6 +28,7 @@ impl TokenRefresher for SuccessfulImportRefresher {
             }))),
             refresh_token: None,
             id_token: None,
+            expires_in: None,
         })
     }
 }

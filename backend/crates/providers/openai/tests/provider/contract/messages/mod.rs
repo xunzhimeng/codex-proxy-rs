@@ -71,10 +71,24 @@ fn chat_operation(stream: bool) -> Operation {
     if stream {
         body["stream_options"] = json!({"include_usage":true});
     }
+    let mut context = source.protocol_payload().context().clone();
+    if let Some(entries) = context
+        .get_mut("opaque_request_headers")
+        .and_then(Value::as_array_mut)
+    {
+        entries.push(json!([
+            "conversation-id",
+            STANDARD.encode("raw-conv-hyphen")
+        ]));
+        entries.push(json!([
+            "conversation_id",
+            STANDARD.encode("raw-conv-underscore")
+        ]));
+    }
     Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object("chat_completions", body.as_object().unwrap().clone())
             .unwrap()
-            .with_context(source.protocol_payload().context().clone()),
+            .with_context(context),
     ))
 }
 
@@ -311,6 +325,8 @@ async fn chat_reaches_each_selected_protocol_with_target_header_boundaries() {
             assert_eq!(body["stop_sequences"], json!(["END"]));
             for name in [
                 "session-id",
+                "conversation-id",
+                "conversation_id",
                 "thread-id",
                 "x-codex-future",
                 "x-openai-internal-future",

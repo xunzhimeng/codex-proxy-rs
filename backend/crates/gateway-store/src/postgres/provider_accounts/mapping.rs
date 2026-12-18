@@ -55,7 +55,12 @@ pub(crate) fn admin_account_record(
 pub(crate) fn prepared_account(
     credential: PreparedCredentialCreate,
 ) -> StoreResult<NewProviderAccount> {
+    let expected_credential_revision = credential
+        .expected_credential_revision
+        .map(|revision| Revision::new(revision.get()))
+        .transpose()?;
     Ok(NewProviderAccount {
+        expected_credential_revision,
         preserve_catalog_etag: credential.preserve_catalog_etag,
         outbound_proxy: credential.outbound_proxy,
         id: credential.account_id.as_str().to_owned(),

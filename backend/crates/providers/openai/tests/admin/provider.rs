@@ -3191,6 +3191,10 @@ async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_path
         .await
         .expect("same RT import keeps stored secret");
     let same_rt_cred = &same_rt_prepared.credentials[0];
+    assert_eq!(
+        same_rt_cred.expected_credential_revision,
+        Some(gateway_admin::model::Revision::new(1).unwrap())
+    );
     assert_eq!(same_rt_cred.name, "updated-label");
     assert_eq!(same_rt_cred.outbound_proxy.as_ref(), Some(&proxy));
     assert_eq!(same_rt_cred.access_token_expires_at, Some(stored_exp));
@@ -3222,6 +3226,10 @@ async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_path
             })))
             .await
             .expect("equal or newer iat allowed");
+        assert_eq!(
+            allowed.credentials[0].expected_credential_revision,
+            Some(gateway_admin::model::Revision::new(1).unwrap())
+        );
         let runtime = decode_prepared_oauth_credential(&allowed.credentials[0]);
         assert_eq!(runtime.installation_id, healthy_install_id);
         assert_eq!(runtime.transport, ResponsesTransport::Http);
@@ -3299,4 +3307,17 @@ async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_path
     let pat_runtime = decode_prepared_oauth_credential(&pat_imported.credentials[0]);
     assert_eq!(pat_runtime.installation_id, healthy_install_id);
     assert_eq!(pat_runtime.transport, ResponsesTransport::Http);
+
+    // (h) 首次导入全新身份时 expected_credential_revision 为 None
+    let fresh_import = admin
+        .prepare_import(import_one(json!({
+            "accessToken": jwt_with_times("user-guard-brand-new", "ws-new", Some(3000), Some(2_000_001_000)),
+            "refreshToken": "rt-brand-new"
+        })))
+        .await
+        .expect("brand new identity import");
+    assert_eq!(
+        fresh_import.credentials[0].expected_credential_revision,
+        None
+    );
 }

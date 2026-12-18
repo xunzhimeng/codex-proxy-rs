@@ -1614,6 +1614,63 @@ fn credential_expired_failure_refreshes_an_unexpired_oauth_token_once() {
 }
 
 #[test]
+fn credential_expired_failure_refreshes_oauth_token_without_expiry_once() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let mut verified_account = profile("chatgpt-acct_no_exp");
+    verified_account.access_token_expires_at = None;
+    block_on(store.seed_oauth_credential(ImportCodexOAuthCredential {
+        account_id: "acct_no_exp".to_owned(),
+        name: "oauth without exp".to_owned(),
+        secret: secret("at-no-exp"),
+        verified_account,
+        next_refresh_at: None,
+        enabled: true,
+    }));
+    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
+    let before = store.account("acct_no_exp").expect("account");
+    assert_eq!(before.access_token_expires_at(), None);
+    assert!(before.has_refresh_token());
+
+    // 无 access_token_expires_at 的可刷新 OAuth 账号首次 401 应写入当前过期时间并保持 Ready 交给续期
+    block_on(selector.record_failure(
+        &before,
+        &oauth_auth("at-no-exp"),
+        CodexAccountFailure::CredentialExpired,
+        None,
+    ))
+    .expect("first 401 defers to refresh");
+    let deferred = store.account("acct_no_exp").expect("account");
+    assert_eq!(deferred.credential_state(), CredentialState::Ready);
+    assert!(
+        deferred
+            .access_token_expires_at()
+            .is_some_and(|exp| exp <= SystemTime::now())
+    );
+
+    // 续期产生新版本但仍无 exp 且未经成功确认再次 401 时，防循环保护应直接置 Expired
+    block_on(store.repository().rotate_refreshed_oauth_secret(
+        &deferred,
+        secret("at-no-exp-v2"),
+        None,
+        None,
+    ))
+    .expect("rotate without exp");
+    let refreshed = store.account("acct_no_exp").expect("refreshed");
+    assert_eq!(refreshed.access_token_expires_at(), None);
+    block_on(selector.record_failure(
+        &refreshed,
+        &oauth_auth("at-no-exp-v2"),
+        CodexAccountFailure::CredentialExpired,
+        None,
+    ))
+    .expect("second unconfirmed 401 marks expired");
+    assert_eq!(
+        store.account("acct_no_exp").unwrap().credential_state(),
+        CredentialState::Expired
+    );
+}
+
+#[test]
 fn successful_request_across_cookie_revision_only_rearms_the_same_access_token() {
     for token_changed in [false, true] {
         let store = Arc::new(MemoryAccountStore::default());

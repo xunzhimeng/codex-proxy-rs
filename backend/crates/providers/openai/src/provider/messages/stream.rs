@@ -38,7 +38,7 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
             authentication: request.lease.authentication(),
             client: &request.client, selector: &request.selector, quota: &request.quota,
             response_origin: &request.response_origin, cyber_policy_scope: None,
-            admitted_session: request.lease.admitted_session(),
+            admitted_session: request.lease.auth_guard_session(),
             session_affinity_ttl: request.context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation: request.lease.allows_account_state_mutation(),
             image_endpoint: false, upstream_model: Some(&request.model),
@@ -99,6 +99,12 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
                         && let Some(snapshot) = observation(timings) {
                         yield ProviderEvent::observation(snapshot);
                     }
+                    if state.completed && request.lease.allows_account_state_mutation() {
+                        request
+                            .selector
+                            .record_lease_success(&request.lease, request.lease.account())
+                            .await;
+                    }
                     yield event;
                     if state.completed { break; }
                 }
@@ -115,6 +121,12 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
                     if observe_content_timings(&event, &mut timings, request.context.timing_started_at())
                         && let Some(snapshot) = observation(timings) {
                         yield ProviderEvent::observation(snapshot);
+                    }
+                    if state.completed && request.lease.allows_account_state_mutation() {
+                        request
+                            .selector
+                            .record_lease_success(&request.lease, request.lease.account())
+                            .await;
                     }
                     yield event;
                     if state.completed { break; }
@@ -163,6 +175,12 @@ pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
                 if let Some(snapshot) = observation(timings) {
                     event.attach_observation(snapshot);
                 }
+            }
+            if request.lease.allows_account_state_mutation() {
+                request
+                    .selector
+                    .record_lease_success(&request.lease, request.lease.account())
+                    .await;
             }
             yield event.with_fact(GatewayEvent::Completed(meta.with_finish_reason(finish_reason(value.get("stop_reason").and_then(Value::as_str)))));
         }
@@ -440,16 +458,19 @@ fn message_error(value: &Value) -> ProviderError {
         Some("api_error") => ProviderErrorKind::Unavailable,
         _ => ProviderErrorKind::Protocol,
     };
-    provider_error(kind, UpstreamSendState::Sent).with_client_visible_upstream_error(
-        ClientVisibleUpstreamError::new(
+    let mut mapped = provider_error(kind, UpstreamSendState::Sent)
+        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
             error
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("The Messages upstream returned an error."),
             None,
             error_type.map(str::to_owned),
-        ),
-    )
+        ));
+    if kind == ProviderErrorKind::Unauthorized {
+        mapped = mapped.with_retry_prohibited();
+    }
+    mapped
 }
 
 async fn observed_frame(
@@ -479,9 +500,9 @@ async fn record_message_failure(request: &ColdMessages, error: &ProviderError) {
     };
     if let Some(failure) = failure {
         // 账号写回复用 selector 的凭据 revision 校验，流内错误不能污染已轮换的凭据
-        if let Err(error) = request
+        let failure_applied = match request
             .selector
-            .record_failure(
+            .record_failure_outcome(
                 request.lease.account(),
                 request.lease.authentication(),
                 failure,
@@ -489,7 +510,24 @@ async fn record_message_failure(request: &ColdMessages, error: &ProviderError) {
             )
             .await
         {
-            tracing::warn!(account_id = %request.lease.account_id(), error = %error, "Failed to record Messages account failure");
+            Ok(applied) => applied,
+            Err(error) => {
+                tracing::warn!(account_id = %request.lease.account_id(), error = %error, "Failed to record Messages account failure");
+                true
+            }
+        };
+        if error.kind() == ProviderErrorKind::Unauthorized
+            && failure_applied
+            && let Some(session_key) = request.lease.auth_guard_session()
+        {
+            request.selector.record_session_auth_failure(
+                session_key,
+                request.lease.account_id(),
+                request
+                    .context
+                    .account_selection_policy()
+                    .session_affinity_ttl(),
+            );
         }
     }
 }

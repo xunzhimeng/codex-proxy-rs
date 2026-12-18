@@ -31,14 +31,22 @@ impl CredentialCommitGuard for OpenAiCredentialCommitGuard {
 
 pub(super) fn prepared_create(
     prepared: NewProviderAccount,
+    expected_credential_revision: Option<CredentialRevision>,
     observed_at: DateTime<Utc>,
 ) -> Result<PreparedCredentialCreate, ProviderAdminError> {
+    let expected_credential_revision = expected_credential_revision
+        .map(|revision| {
+            Revision::new(revision.get())
+                .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Internal))
+        })
+        .transpose()?;
     let NewProviderAccount {
         account,
         model_access,
         credential,
     } = prepared;
     Ok(PreparedCredentialCreate {
+        expected_credential_revision,
         preserve_catalog_etag: None,
         model_access,
         outbound_proxy: account.outbound_proxy().cloned(),

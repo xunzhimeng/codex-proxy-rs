@@ -64,6 +64,26 @@ pub struct TokenPair {
     pub refresh_token: Option<String>,
     /// 官方刷新响应省略时由持久化调用方保留当前 ID token
     pub id_token: Option<String>,
+    /// 上游返回的访问令牌有效秒数；当新 access token 无法解析 JWT `exp` 时兜底使用
+    pub expires_in: Option<u64>,
+}
+
+impl TokenPair {
+    /// 优先解析新 access token 的 JWT `exp`，缺失或不可解析时回退到 `observed_at + expires_in`
+    #[must_use]
+    pub(crate) fn access_token_expiration(
+        &self,
+        observed_at: std::time::SystemTime,
+    ) -> Option<std::time::SystemTime> {
+        let access_token = self.access_token.as_deref()?;
+        super::types::parse_access_token_expiration(access_token)
+            .map(std::time::SystemTime::from)
+            .or_else(|| {
+                self.expires_in
+                    .filter(|&seconds| seconds > 0)
+                    .and_then(|seconds| observed_at.checked_add(Duration::from_secs(seconds)))
+            })
+    }
 }
 
 impl fmt::Debug for TokenPair {
@@ -79,6 +99,7 @@ impl fmt::Debug for TokenPair {
                 &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_in", &self.expires_in)
             .finish()
     }
 }
@@ -324,6 +345,7 @@ pub struct AuthorizationTokenSet {
     pub secret: crate::credential::CodexOAuthSecret,
     pub id_token: SecretString,
     pub scopes: Option<Vec<String>>,
+    pub expires_in: Option<u64>,
 }
 
 impl fmt::Debug for AuthorizationTokenSet {
@@ -518,11 +540,25 @@ pub fn openai_token_client(
     ))
 }
 
+fn deserialize_optional_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_u64(),
+        Some(serde_json::Value::String(raw)) => raw.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Deserialize)]
 struct RefreshTokenResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
     id_token: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_lenient")]
+    expires_in: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -585,6 +621,8 @@ struct AuthorizationCodeResponse {
     access_token: String,
     refresh_token: String,
     id_token: String,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_lenient")]
+    expires_in: Option<u64>,
 }
 
 #[async_trait]
@@ -721,6 +759,7 @@ impl AuthorizationCodeExchanger for OpenAiTokenClient {
             scopes: tokens
                 .scope
                 .map(|scope| scope.split_ascii_whitespace().map(str::to_owned).collect()),
+            expires_in: tokens.expires_in.filter(|&seconds| seconds > 0),
         })
     }
 }
@@ -790,6 +829,7 @@ fn parse_token_pair(body: &[u8]) -> Result<TokenPair, gateway_core::error::Error
         refresh_token: tokens.refresh_token,
         // 官方刷新响应允许省略 ID token；缺失时由调用方保留当前值
         id_token: tokens.id_token,
+        expires_in: tokens.expires_in.filter(|&seconds| seconds > 0),
     })
 }
 

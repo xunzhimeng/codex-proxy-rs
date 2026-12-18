@@ -215,6 +215,7 @@ async fn bounded_oauth_response_should_parse_the_official_rotated_token_fields()
     assert_eq!(tokens.access_token.as_deref(), Some("access-rotated"));
     assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-rotated"));
     assert_eq!(tokens.id_token.as_deref(), Some("header.e30.signature"));
+    assert_eq!(tokens.expires_in, Some(3600));
 }
 
 #[tokio::test]
@@ -694,4 +695,33 @@ async fn malformed_success_retains_json_source_without_retaining_token_body() {
     assert!(source.column() > 0);
     assert!(error.upstream().is_none());
     assert!(!format!("{error:?} {error}").contains("PRIVATE_ACCESS"));
+}
+
+#[tokio::test]
+async fn refresh_leniently_parses_string_or_malformed_expires_in() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "opaque-access-string-exp",
+            "refresh_token": "rt-string-exp",
+            "expires_in": "3600"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "opaque-access-bad-exp",
+            "refresh_token": "rt-bad-exp",
+            "expires_in": -10
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let first = client(&server).refresh("refresh-1").await.unwrap();
+    assert_eq!(first.expires_in, Some(3600));
+    let second = client(&server).refresh("refresh-2").await.unwrap();
+    assert_eq!(second.expires_in, None);
+    assert_eq!(second.refresh_token.as_deref(), Some("rt-bad-exp"));
 }

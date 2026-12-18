@@ -62,6 +62,7 @@ const ID_FIELDS: &[&str] = &[
     "codexWindowId",
     "parentThreadId",
 ];
+const CONTEXT_ID_FIELDS: &[&str] = &["session_id", "thread_id"];
 const METADATA_FIELDS: &[&str] = &["turnMetadata", "turn_metadata", "x-codex-turn-metadata"];
 // Live 的 x-session-id 与 voice-session-id 是业务会话引用，必须原样传递
 const ID_HEADERS: &[&str] = &[
@@ -103,8 +104,8 @@ fn uuidv7_timestamp_offset_ms(scope: CorrelationScope<'_>) -> u64 {
     let raw = u64::from_be_bytes([
         hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
     ]);
-    // 范围 1..=MAX_UUIDV7_SCOPE_OFFSET_MS：同作用域内所有 UUIDv7 保持精确时间差与顺序，
-    // 跨账号与跨 Key 均不暴露相同毫秒创建时间戳
+    // 范围 1..=MAX_UUIDV7_SCOPE_OFFSET_MS：对大于偏移量的正常时间戳保留同作用域内的时间差与顺序
+    // （小于偏移量时饱和到 0），降低跨账号与跨 Key 通过毫秒创建时间戳关联的概率
     (raw % MAX_UUIDV7_SCOPE_OFFSET_MS) + 1
 }
 
@@ -368,6 +369,9 @@ pub(super) fn scope_request(
                     scope_metadata(value, scope);
                 }
             }
+        }
+        if let Some(Value::Object(context)) = object.get_mut("context") {
+            map_fields(context, scope, CONTEXT_ID_FIELDS);
         }
     }
     // 只处理官方自动 Git 上下文的关联字段，不扫描普通用户输入和工具输出

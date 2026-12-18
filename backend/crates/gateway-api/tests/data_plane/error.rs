@@ -517,6 +517,48 @@ fn engine_provider_unsupported_capability_should_remain_unsupported() {
     );
 }
 
+#[tokio::test]
+async fn upstream_account_unauthorized_returns_bad_gateway_instead_of_leaking_raw_401() {
+    use bytes::Bytes;
+    use gateway_core::error::ClientVisibleUpstreamResponse;
+    use gateway_core::upstream::OpaqueUpstreamValue;
+
+    let error = EngineError::Provider(
+        ProviderError::new(ProviderErrorKind::Unauthorized, UpstreamSendState::Sent)
+            .with_status(401)
+            .with_retry_prohibited()
+            .with_upstream_request_id(OpaqueUpstreamValue::new("req_upstream_401"))
+            .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                "Incorrect API key provided.",
+                Some("invalid_api_key".to_owned()),
+                Some("invalid_request_error".to_owned()),
+            ))
+            .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
+                401,
+                Some(b"application/json".to_vec()),
+                Bytes::from_static(
+                    br#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+                ),
+            )),
+    );
+
+    let response = engine_error_response(&error);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.headers()["x-request-id"], "req_upstream_401");
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": {
+                "message": "Upstream account authentication failed.",
+                "type": "server_error",
+                "code": "upstream_account_auth_failed"
+            }
+        })
+    );
+}
+
 #[test]
 fn engine_provider_credential_failures_should_not_impersonate_client_auth_failures() {
     let mut messages = std::collections::HashSet::new();

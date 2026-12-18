@@ -5,6 +5,7 @@ mod scheduling;
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use super::catalog::CodexCredentialCatalogService;
 use super::cookie::CodexCookiePolicy;
 use super::quota::CodexCredentialQuotaService;
 use super::recovery_feedback::RecoveryFeedback;
+use super::refresh::CodexCredentialRefreshService;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::scheduling_projection::SchedulingProjectionCache;
 
@@ -34,6 +36,10 @@ pub(crate) use scheduling::{GenerationConstraints, SelectCodexProviderEndpointCr
 const CYBER_POLICY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ACCOUNT_SNAPSHOT_RETRIES: u32 = 3;
 const SESSION_ACCOUNT_HISTORY_CAPACITY: usize = 32_768;
+/// 单会话观测集合的账号 ID 上限（仅用于日志与 trace 观测，不影响正常选号与切号）
+const MAX_SESSION_ACCOUNT_HISTORY_ACCOUNTS: usize = 64;
+/// 401 后账号正在等待 OAuth 刷新恢复时建议客户端的短暂重试间隔
+pub(super) const SESSION_AUTH_REFRESH_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(super) struct SessionAccountHistory {
@@ -44,6 +50,7 @@ pub(super) struct SessionAccountHistory {
 #[derive(Clone)]
 pub(super) struct SessionAuthFailure {
     pub(super) account_id: ProviderAccountId,
+    pub(super) generation: u64,
     pub(super) expires_at: Instant,
 }
 
@@ -74,6 +81,9 @@ pub struct CodexCredentialSelector {
     session_account_history:
         Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAccountHistory>>,
     session_auth_failures: Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAuthFailure>>,
+    next_session_auth_failure_generation: AtomicU64,
+    oauth_refresh: Option<Arc<CodexCredentialRefreshService>>,
+    oauth_refresh_in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
 }
 
 impl CodexCredentialSelector {
@@ -124,7 +134,17 @@ impl CodexCredentialSelector {
                 std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
                     .expect("positive capacity"),
             )),
+            next_session_auth_failure_generation: AtomicU64::new(1),
+            oauth_refresh: None,
+            oauth_refresh_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// 挂载 401 后即时非阻塞 OAuth 刷新唤醒服务（受刷新租约与单账号在途去重保护）
+    #[must_use]
+    pub fn with_oauth_refresh(mut self, refresh: Arc<CodexCredentialRefreshService>) -> Self {
+        self.oauth_refresh = Some(refresh);
+        self
     }
 }
 
@@ -162,6 +182,8 @@ pub enum CredentialSelectionError {
     SessionPolicyRestricted,
     #[error("session bound account failed with 401 authentication error")]
     SessionAuthSwitchBlocked,
+    #[error("session bound account is refreshing authentication credentials")]
+    SessionAuthRefreshing { retry_after: Duration },
     #[error("all eligible Codex accounts have exhausted their quota")]
     QuotaExhausted,
     #[error("Codex account capacity is unavailable")]

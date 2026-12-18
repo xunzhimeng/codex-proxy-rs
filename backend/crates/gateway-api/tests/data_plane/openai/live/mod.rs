@@ -617,3 +617,96 @@ async fn live_should_preserve_client_profile_but_strip_account_and_transport_hea
         .collect();
     assert_eq!(values, [b"first".as_slice(), b"\x80second".as_slice()]);
 }
+
+#[tokio::test]
+async fn live_hangup_and_sideband_upstream_401_map_to_502_without_leaking_401() {
+    use gateway_core::live::{
+        LiveCallOutcome, LiveGateway, LiveGatewayError, LiveGatewayErrorKind, LiveHangupRequest,
+        LiveRelay, LiveSidebandRequest,
+    };
+
+    struct AuthFailingLiveGateway;
+    impl LiveGateway for AuthFailingLiveGateway {
+        fn open_sideband<'a>(
+            &'a self,
+            _request: LiveSidebandRequest<'a>,
+        ) -> BoxFuture<'a, Result<LiveRelay, LiveGatewayError>> {
+            Box::pin(async {
+                Err(LiveGatewayError::new(
+                    LiveGatewayErrorKind::UpstreamUnavailable,
+                    "raw sideband 401",
+                )
+                .with_upstream(
+                    401,
+                    Some(Bytes::from_static(
+                        br#"{"error":{"message":"upstream sideband secret"}}"#,
+                    )),
+                ))
+            })
+        }
+
+        fn hangup<'a>(
+            &'a self,
+            _request: LiveHangupRequest<'a>,
+        ) -> BoxFuture<'a, Result<LiveCallOutcome, LiveGatewayError>> {
+            Box::pin(async {
+                Err(LiveGatewayError::new(
+                    LiveGatewayErrorKind::UpstreamAuthFailed,
+                    "Upstream account authentication failed.",
+                ))
+            })
+        }
+    }
+
+    let capture = Arc::new(LiveCapture {
+        gateway: Some(Arc::new(AuthFailingLiveGateway)),
+        ..LiveCapture::default()
+    });
+    let app = api_router(capture).await;
+
+    let hangup = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/realtime/calls/call_401/hangup")
+                .header(AUTHORIZATION, format!("Bearer {LIVE_KEY}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hangup.status(), StatusCode::BAD_GATEWAY);
+    let hangup_body: Value =
+        serde_json::from_slice(&to_bytes(hangup.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(hangup_body["error"]["code"], "upstream_account_auth_failed");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut ws_request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{address}/v1/live/call_401"
+        ))
+        .unwrap();
+    ws_request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {LIVE_KEY}").parse().unwrap(),
+    );
+    let err = tokio_tungstenite::connect_async(ws_request)
+        .await
+        .expect_err("sideband upstream 401 must fail handshake with 502");
+    server.abort();
+    let tokio_tungstenite::tungstenite::Error::Http(response) = err else {
+        panic!("expected HTTP rejection on sideband handshake, got {err:?}");
+    };
+    assert_eq!(response.status().as_u16(), 502);
+    let sideband_raw = response.into_body().unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&sideband_raw).contains("upstream sideband secret"));
+    let sideband_body: Value = serde_json::from_slice(&sideband_raw).unwrap();
+    assert_eq!(
+        sideband_body["error"]["code"],
+        "upstream_account_auth_failed"
+    );
+}

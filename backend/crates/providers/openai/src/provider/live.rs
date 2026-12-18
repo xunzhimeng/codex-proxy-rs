@@ -414,7 +414,7 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
             quota: &request.quota,
             response_origin: &request.response_origin,
             cyber_policy_scope: None,
-            admitted_session: request.lease.admitted_session(),
+            admitted_session: request.lease.auth_guard_session(),
             session_affinity_ttl: request.context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             upstream_model: None,
@@ -527,7 +527,10 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
 
         yield ProviderEvent::observation(observation);
         if allows_account_state_mutation {
-            request.selector.record_success(&active_account, request.lease.account().revision(), request.lease.authentication()).await;
+            request
+                .selector
+                .record_lease_success(&request.lease, &active_account)
+                .await;
         }
         let response_meta = ResponseMeta::for_provider_endpoint(&request_id);
         yield ProviderEvent::canonical(GatewayEvent::Started(response_meta.clone()));
@@ -627,6 +630,12 @@ impl CodexLiveGateway {
 fn map_sideband_dial_error(error: CodexWebSocketExchangeError) -> LiveGatewayError {
     match error {
         CodexWebSocketExchangeError::Upstream(upstream) => {
+            if upstream.status_code == 401 {
+                return LiveGatewayError::new(
+                    LiveGatewayErrorKind::UpstreamAuthFailed,
+                    "Upstream account authentication failed.",
+                );
+            }
             let body = upstream
                 .client_response
                 .as_ref()
@@ -647,25 +656,47 @@ fn map_sideband_dial_error(error: CodexWebSocketExchangeError) -> LiveGatewayErr
 fn map_live_http_error(error: CodexClientError) -> LiveGatewayError {
     match error {
         CodexClientError::Upstream {
-            status: _,
+            status,
             client_response: Some(response),
             ..
-        } => LiveGatewayError::new(
-            LiveGatewayErrorKind::UpstreamUnavailable,
-            format!(
-                "codex live upstream call failed with status {}",
-                response.status()
-            ),
-        )
-        .with_upstream(response.status(), Some(response.body().clone())),
-        CodexClientError::Upstream { status, body, .. } => LiveGatewayError::new(
-            LiveGatewayErrorKind::UpstreamUnavailable,
-            format!(
-                "codex live upstream call failed with status {}",
-                status.as_u16()
-            ),
-        )
-        .with_upstream(status.as_u16(), Some(Bytes::from(body))),
+        } => {
+            if status.as_u16() == 401 || response.status() == 401 {
+                return LiveGatewayError::new(
+                    LiveGatewayErrorKind::UpstreamAuthFailed,
+                    "Upstream account authentication failed.",
+                );
+            }
+            LiveGatewayError::new(
+                LiveGatewayErrorKind::UpstreamUnavailable,
+                format!(
+                    "codex live upstream call failed with status {}",
+                    response.status()
+                ),
+            )
+            .with_upstream(response.status(), Some(response.body().clone()))
+        }
+        CodexClientError::Upstream { status, body, .. } => {
+            if status.as_u16() == 401 {
+                return LiveGatewayError::new(
+                    LiveGatewayErrorKind::UpstreamAuthFailed,
+                    "Upstream account authentication failed.",
+                );
+            }
+            LiveGatewayError::new(
+                LiveGatewayErrorKind::UpstreamUnavailable,
+                format!(
+                    "codex live upstream call failed with status {}",
+                    status.as_u16()
+                ),
+            )
+            .with_upstream(status.as_u16(), Some(Bytes::from(body)))
+        }
+        CodexClientError::ErrorBodyRead { status, .. } if status.as_u16() == 401 => {
+            LiveGatewayError::new(
+                LiveGatewayErrorKind::UpstreamAuthFailed,
+                "Upstream account authentication failed.",
+            )
+        }
         other => local_live_error(other, "The voice call request could not be completed."),
     }
 }

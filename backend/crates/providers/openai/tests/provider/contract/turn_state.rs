@@ -206,7 +206,7 @@ async fn client_turn_state_does_not_authorize_an_unowned_previous_response_id() 
 }
 
 #[tokio::test]
-async fn full_http_replay_preserves_turn_state_without_local_proof() {
+async fn full_http_replay_requires_observed_turn_state_ownership() {
     for case in ["new_provider", "expired_affinity", "missing_turn"] {
         let (store, server, provider) = http_fixture().await;
         let first_context = if case == "expired_affinity" {

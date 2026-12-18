@@ -640,8 +640,17 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                      credential_state = case when credential_state = 'unknown' then 'unknown' else 'ready' end,
                      credential_observed_at = now(),
                      access_token_expires_at = case
+                         when has_refresh_token then
+                             case
+                                 when access_token_expires_at is null or access_token_expires_at <= now() then now()
+                                 else access_token_expires_at
+                             end
                          when access_token_expires_at <= now() then null
                          else access_token_expires_at
+                     end,
+                     next_refresh_at = case
+                         when has_refresh_token then null
+                         else next_refresh_at
                      end,
                      provider_quota_json = null, quota_paused = false, quota_warmup_state = '{}'::jsonb, quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
                      quota_observed_at = null,
@@ -821,6 +830,10 @@ pub(crate) async fn upsert_provider_account_in_transaction(
         ),
         None => None,
     };
+    let expected_credential_revision = account
+        .expected_credential_revision
+        .map(|revision| to_i64(revision.get()))
+        .transpose()?;
     let imported = sqlx::query_as::<_, (String, i64)>(
         "insert into provider_accounts (
            outbound_proxy_url, outbound_proxy_id, id, provider_kind, name, email, upstream_user_id,
@@ -864,6 +877,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            last_error_reason = null,
            last_error_message = null,
            updated_at = greatest(now(), provider_accounts.updated_at, excluded.credential_observed_at)
+         where $22::bigint is null or provider_accounts.credential_revision = $22
          returning id, credential_revision",
     )
     .bind(&account.id)
@@ -887,6 +901,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
     .bind(proxy_id)
     .bind(account.model_access.as_ref().map(sqlx::types::Json))
     .bind(account.preserve_catalog_etag.is_some())
+    .bind(expected_credential_revision)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| {
@@ -908,7 +923,11 @@ pub(crate) async fn upsert_provider_account_in_transaction(
         source: None,
         entity: ENTITY,
         id: account.id.clone(),
-        kind: ConflictKind::InvalidTransition,
+        kind: if account.expected_credential_revision.is_some() {
+            ConflictKind::StaleRevision
+        } else {
+            ConflictKind::InvalidTransition
+        },
     })?;
     let (id, revision) = imported;
     if revision > 1 {

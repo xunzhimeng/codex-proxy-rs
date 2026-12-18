@@ -225,6 +225,7 @@ fn prepare_create(
 ) -> Result<PreparedCredentialCreate, PluginFault> {
     validate_facts(&facts)?;
     Ok(PreparedCredentialCreate {
+        expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access: None,
         outbound_proxy: None,

@@ -168,7 +168,25 @@ pub async fn initialize(
         config.base_url().to_owned(),
         Arc::clone(&runtime_policy),
     ));
-    let selector = Arc::new(CodexCredentialSelector::new(
+    let token_client = Arc::new(
+        credential::token_client::openai_token_client(
+            config.token_client_config(),
+            profile.clone(),
+            Arc::clone(&runtime_policy),
+        )
+        .map_err(|_| OpenAiInitializeError::TokenClient)?,
+    );
+    let refresher: Arc<dyn TokenRefresher> = token_client.clone();
+    let exchanger: Arc<dyn AuthorizationCodeExchanger> = token_client.clone();
+    let refresh = Arc::new(CodexCredentialRefreshService::new(
+        repository.clone(),
+        Arc::clone(&refresher),
+        Arc::clone(&leases),
+        credential_state,
+        Arc::clone(&runtime_policy),
+        ports.diagnostics(),
+    ));
+    let mut selector = CodexCredentialSelector::new(
         provider_kind.clone(),
         repository.clone(),
         Arc::clone(&leases),
@@ -180,7 +198,11 @@ pub async fn initialize(
         Arc::clone(&account_feedback),
         CodexCookiePolicy::official().map_err(|_| OpenAiInitializeError::CookiePolicy)?,
         upstream_info,
-    ));
+    );
+    if config.oauth_refresh_enabled() {
+        selector = selector.with_oauth_refresh(Arc::clone(&refresh));
+    }
+    let selector = Arc::new(selector);
     let core = Arc::new(
         CodexProvider::new(
             selector,
@@ -197,21 +219,11 @@ pub async fn initialize(
         .with_session_identity(session_identity.clone())
         .with_timezone(config.timezone)
         .with_live_support(repository.clone())
-        .with_files_support(repository.clone()),
+        .with_files_support(repository),
     );
-    let token_client = Arc::new(
-        credential::token_client::openai_token_client(
-            config.token_client_config(),
-            profile.clone(),
-            Arc::clone(&runtime_policy),
-        )
-        .map_err(|_| OpenAiInitializeError::TokenClient)?,
-    );
-    let refresher: Arc<dyn TokenRefresher> = token_client.clone();
-    let exchanger: Arc<dyn AuthorizationCodeExchanger> = token_client.clone();
     let credential_admin = Arc::new(
         CodexCredentialAdminService::new(
-            Arc::clone(&refresher),
+            refresher,
             Arc::clone(&leases),
             Arc::clone(&runtime_policy),
             ports.diagnostics(),
@@ -219,14 +231,6 @@ pub async fn initialize(
         .with_personal_access_token_client(token_client)
         .with_installation_identity(session_identity),
     );
-    let refresh = Arc::new(CodexCredentialRefreshService::new(
-        repository,
-        refresher,
-        Arc::clone(&leases),
-        credential_state,
-        Arc::clone(&runtime_policy),
-        ports.diagnostics(),
-    ));
     let pending = Arc::new(OpenAiOAuthPendingStore::new(
         ports.oauth_pending(),
         provider_kind.clone(),

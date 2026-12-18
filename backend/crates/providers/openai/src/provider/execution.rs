@@ -389,6 +389,7 @@ impl CodexProvider {
                     selector: Arc::clone(&self.selector),
                     quota: Arc::clone(&self.quota),
                     lease: Arc::clone(&lease),
+                    turn_state_owners: self.turn_state_owners.clone(),
                 },
             );
             let stream = ProviderStream::new(metadata, events, lease);
@@ -1385,7 +1386,7 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
             quota: &request.quota,
             response_origin: &request.response_origin,
             cyber_policy_scope: None,
-            admitted_session: request.lease.admitted_session(),
+            admitted_session: request.lease.auth_guard_session(),
             session_affinity_ttl: request.context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             image_endpoint,
@@ -1539,10 +1540,10 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
             }
         }
         if allows_account_state_mutation {
-            request.selector.record_success(&active_account, request.lease.account().revision(), request.lease.authentication()).await;
-            if let Some(session_key) = request.lease.admitted_session() {
-                request.selector.clear_session_auth_failure(session_key, active_account.id());
-            }
+            request
+                .selector
+                .record_lease_success(&request.lease, &active_account)
+                .await;
         }
         yield ProviderEvent::canonical(GatewayEvent::Completed(
             response_meta.with_finish_reason(FinishReason::Stop),
@@ -1583,7 +1584,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             quota: &quota,
             response_origin: &response_origin,
             cyber_policy_scope: cyber_policy_scope.as_ref(),
-            admitted_session: lease.admitted_session(),
+            admitted_session: lease.auth_guard_session(),
             session_affinity_ttl: context.account_selection_policy().session_affinity_ttl(),
             allows_account_state_mutation,
             upstream_model: Some(&upstream_model),
@@ -2008,12 +2009,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             if allows_account_state_mutation && completed && terminal_failure.is_none() {
                 // 完成事实交给下游前更新账号健康，绑定已经在发送前完成
                 let started = Instant::now();
-                selector
-                    .record_success(&active_account, lease.account().revision(), lease.authentication())
-                    .await;
-                if let Some(session_key) = lease.admitted_session() {
-                    selector.clear_session_auth_failure(session_key, active_account.id());
-                }
+                selector.record_lease_success(&lease, &active_account).await;
                 trace.record("provider.account_success", json!({
                     "durationMs": started.elapsed().as_millis(),
                 }));
@@ -2044,7 +2040,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                     for event in client_events.commit(events) {
                         yield event;
                     }
-                } else if atomic_upstream_failure {
+                } else if atomic_upstream_failure
+                    && failure.error.kind() != ProviderErrorKind::Unauthorized
+                {
                     failure.error = with_atomic_failure_events(failure.error, events, &context);
                 }
                 Err(continuation_recovery_error(
@@ -2147,12 +2145,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         }
         if allows_account_state_mutation && completed && terminal_failure.is_none() {
             // 尾部 finish() 也可能产出 completed，账号健康更新先于下游 yield
-            selector
-                .record_success(&active_account, lease.account().revision(), lease.authentication())
-                .await;
-            if let Some(session_key) = lease.admitted_session() {
-                selector.clear_session_auth_failure(session_key, active_account.id());
-            }
+            selector.record_lease_success(&lease, &active_account).await;
             selector
                 .observe_cyber_policy_success(cyber_policy_scope.as_ref())
                 .await;
@@ -2176,7 +2169,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 for event in client_events.commit(events) {
                     yield event;
                 }
-            } else if atomic_upstream_failure {
+            } else if atomic_upstream_failure
+                && failure.error.kind() != ProviderErrorKind::Unauthorized
+            {
                 failure.error = failure
                     .error
                     .with_atomic_client_events(events);

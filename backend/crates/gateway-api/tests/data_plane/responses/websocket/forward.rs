@@ -891,3 +891,35 @@ async fn account_selection_errors_distinguish_quota_from_websocket_requirements(
         }
     }
 }
+
+#[tokio::test]
+async fn initial_upstream_account_unauthorized_emits_502_instead_of_401() {
+    let provider = ProviderError::new(ProviderErrorKind::Unauthorized, UpstreamSendState::Sent)
+        .with_status(401)
+        .with_retry_prohibited()
+        .with_upstream_request_id(gateway_core::error::OpaqueUpstreamValue::new(
+            "req_ws_upstream_401",
+        ))
+        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+            "Incorrect API key provided.",
+            Some("invalid_api_key".to_owned()),
+            Some("invalid_request_error".to_owned()),
+        ))
+        .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
+            401,
+            Some(b"application/json".to_vec()),
+            Bytes::from_static(
+                br#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+            ),
+        ));
+    let error = initial_error(EngineError::Provider(provider), Vec::new()).await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["status"], 502);
+    assert_eq!(error["error"]["code"], "upstream_account_auth_failed");
+    assert_eq!(error["error"]["type"], "server_error");
+    assert_eq!(
+        error["error"]["message"],
+        "Upstream account authentication failed."
+    );
+    assert_eq!(error["headers"]["x-request-id"], "req_ws_upstream_401");
+}

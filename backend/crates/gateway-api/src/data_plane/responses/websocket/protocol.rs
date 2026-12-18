@@ -162,7 +162,11 @@ pub(super) fn initial_engine_error_event(
         EngineError::Provider(provider) => Some(provider),
         _ => None,
     };
-    let upstream = provider.and_then(|error| error.client_visible_upstream_response());
+    let upstream_account_auth_failed =
+        provider.is_some_and(|error| error.kind() == ProviderErrorKind::Unauthorized);
+    let upstream = (!upstream_account_auth_failed)
+        .then(|| provider.and_then(|error| error.client_visible_upstream_response()))
+        .flatten();
     // 最终失败响应优先于会话快照，避免混入先前 attempt 或 opening 的关联头
     let mut headers = if let Some((provider, response)) = provider.zip(upstream) {
         let mut headers = response.headers().to_vec();
@@ -180,7 +184,9 @@ pub(super) fn initial_engine_error_event(
             headers.remove(name);
         }
     }
-    let status = if provider
+    let status = if upstream_account_auth_failed {
+        default_status
+    } else if provider
         .is_some_and(|error| error.kind() == ProviderErrorKind::UpstreamCapacityUnavailable)
         && gateway.client_error_code() != Some("previous_response_not_found")
     {

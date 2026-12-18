@@ -163,23 +163,32 @@ impl CodexCredentialAdminService {
             return Ok((secret, access_token_expires_at));
         }
         let refresh_token = refresh_token.ok_or(CodexCredentialAdminError::InvalidCredential)?;
+        let observed_at = std::time::SystemTime::now();
         let tokens = self
             .refresher
             .refresh_with_proxy(&refresh_token, proxy)
             .await
             .map_err(map_refresh_failure)?;
+        let access_token_expires_at = tokens
+            .access_token_expiration(observed_at)
+            .map(DateTime::<Utc>::from);
         let access_token = tokens
             .access_token
+            .filter(|value| !value.trim().is_empty())
             .ok_or(CodexCredentialAdminError::InvalidCredential)?;
-        let access_token_expires_at = parse_access_token_expiration(&access_token);
         let secret = CodexOAuthSecret {
             access_token: SecretString::from(access_token),
-            // RT 未轮换时仍保留导入提供的 RT，保证本次补全不会丢失后续刷新能力
+            // RT 未轮换或为空时仍保留导入提供的 RT，保证本次补全不会丢失后续刷新能力
             refresh_token: tokens
                 .refresh_token
+                .filter(|value| !value.trim().is_empty())
                 .map(SecretString::from)
                 .or_else(|| Some(SecretString::from(refresh_token))),
-            id_token: tokens.id_token.map(SecretString::from).or(id_token),
+            id_token: tokens
+                .id_token
+                .filter(|value| !value.trim().is_empty())
+                .map(SecretString::from)
+                .or(id_token),
         };
         Self::record_recovery_log(
             CodexOAuthRecoveryOperation::ImportRefreshToken,

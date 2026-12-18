@@ -2552,14 +2552,17 @@ async fn session_401_fails_immediately_and_blocks_switching_to_new_account() {
         .with_priority(1)
         .mount(&server)
         .await;
+    let completed_sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_scope_capture\",\"status\":\"in_progress\"}}}}\n\n{CAPTURE_COMPLETED_SSE}"
+    );
     Mock::given(method("POST"))
         .and(path("/codex/responses"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(CAPTURE_COMPLETED_SSE),
+                .set_body_string(completed_sse),
         )
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
     let affinity = Arc::new(MemorySessionAffinity::default());
@@ -2587,6 +2590,15 @@ async fn session_401_fails_immediately_and_blocks_switching_to_new_account() {
     };
     assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
     assert!(err.retry_is_prohibited());
+    assert!(
+        err.client_visible_upstream_response().is_none(),
+        "upstream 401 must not passthrough raw 401 response"
+    );
+    assert_eq!(
+        err.client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("upstream_account_auth_failed")
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
     // 模拟账号 A 因 401 不可用（停用/过期），池中账号 B 仍健康 -> 同会话禁止换到账号 B
@@ -2650,6 +2662,834 @@ async fn session_401_fails_immediately_and_blocks_switching_to_new_account() {
         .execute(
             planned_request("openai", turn_request("session-401", "turn-4")),
             context("req_401_recovered_a", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.metadata().provider_account_id().as_str(),
+        "acct_subagent_a"
+    );
+    while let Some(event) = recovered.next().await {
+        event.unwrap();
+    }
+
+    // 恢复成功后保护标记已清除：后续账号 A 正常停用/不可用时，允许重新切换到账号 B
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    let mut failover = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-401", "turn-5")),
+            context("req_401_post_recovery_failover", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        failover.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = failover.next().await {
+        event.unwrap();
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn concurrent_stale_success_does_not_clear_newer_401_session_guard() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let completed_sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_scope_capture\",\"status\":\"in_progress\"}}}}\n\n{CAPTURE_COMPLETED_SSE}"
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body = captured_request_body(req);
+            if body.to_string().contains("input-fast-401") {
+                ResponseTemplate::new(401).set_body_json(json!({
+                    "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "token revoked"}
+                }))
+            } else {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(completed_sse.clone())
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+    let tagged_turn = |session: &str, turn: &str, input: &str| {
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                json!({
+                    "model": "gpt-5.4",
+                    "input": input,
+                    "client_metadata": {"x-codex-turn-metadata": json!({"session_id": session, "thread_id": session, "turn_id": turn}).to_string()}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([("use_websocket".into(), json!(false))])),
+        ))
+    };
+
+    // R1 与 R2 并发准入同一会话和账号 A：R1 尚未完成前，R2 先收到 401 写入保护
+    let mut r1 = provider
+        .clone()
+        .execute(
+            planned_request(
+                "openai",
+                tagged_turn("session-race-401", "turn-slow-ok", "input-slow-ok"),
+            ),
+            context("req_race_r1", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let mut r2 = provider
+        .clone()
+        .execute(
+            planned_request(
+                "openai",
+                tagged_turn("session-race-401", "turn-fast-401", "input-fast-401"),
+            ),
+            context("req_race_r2", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let r2_err = loop {
+        match r2.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected R2 401 error"),
+        }
+    };
+    assert_eq!(r2_err.kind(), ProviderErrorKind::Unauthorized);
+    assert!(r2_err.retry_is_prohibited());
+
+    // R1（401 之前准入的旧请求）随后真正完成（含 Completed 事实），仍不得清除 R2 新写入的 401 保护标记
+    let mut r1_completed = false;
+    while let Some(event) = r1.next().await {
+        r1_completed |= event
+            .unwrap()
+            .canonical_facts()
+            .iter()
+            .any(|fact| matches!(fact, GatewayEvent::Completed(_)));
+    }
+    assert!(
+        r1_completed,
+        "R1 must emit Completed to prove generation guard prevented clearing"
+    );
+
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    let blocked = provider
+        .clone()
+        .execute(
+            planned_request(
+                "openai",
+                turn_request("session-race-401", "turn-after-race"),
+            ),
+            context("req_race_after", CancellationToken::new()),
+        )
+        .await
+        .err()
+        .expect("stale concurrent success must not clear newer 401 session guard");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    assert_eq!(
+        blocked
+            .client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("session_account_auth_failed")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn stale_token_401_after_rotation_does_not_lock_session() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "stale token"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_b",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(CAPTURE_COMPLETED_SSE),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+
+    // R1 拿到旧 revision 凭据的租约，但尚未收到响应前凭据已轮换到新 AT
+    let mut stale = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-stale-401", "turn-1")),
+            context("req_stale_401", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    store
+        .repository()
+        .rotate_refreshed_oauth_secret(
+            &store.account("acct_subagent_a").unwrap(),
+            secret("at-acct_subagent_a-new-rev"),
+            Some(SystemTime::now() + Duration::from_secs(3600)),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match stale.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected stale 401"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+
+    // 迟到的旧令牌 401 被凭据版本核验忽略，不得锁定会话；账号 A 停用后可正常切到 B
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    let mut switched = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-stale-401", "turn-2")),
+            context("req_stale_after", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        switched.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = switched.next().await {
+        event.unwrap();
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn non_401_credential_expired_does_not_trigger_401_session_guard() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"code": "token_expired", "type": "invalid_request_error", "message": "unauthorized: token expired"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_b",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(CAPTURE_COMPLETED_SSE),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+
+    // HTTP 403 token_expired 虽归类为 CredentialExpired，但非真实 HTTP 401，不触发 401 阻断策略
+    let mut s1 = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-403-expired", "turn-1")),
+            context("req_403_expired", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match s1.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected 403 error"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+    assert!(!err.retry_is_prohibited());
+
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    let mut s2 = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-403-expired", "turn-2")),
+            context("req_403_failover", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s2.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = s2.next().await {
+        event.unwrap();
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn strict_descendant_fails_fast_with_session_auth_switch_blocked_after_root_401() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            "chatgpt-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "token revoked"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+    let strict = || {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_strict_descendant_401").unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            )
+            .with_request_location(Some(global_request_location())),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy().with_account_affinity(gateway_core::account::AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    let mut root = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-desc-401", "turn-1")),
+            strict(),
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match root.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected root 401"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+
+    store
+        .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
+        .await
+        .unwrap();
+    // 严格亲和后代线程（follow_only）不得挂在排队等待直到超时，应立刻返回 session_account_auth_failed
+    let child_op = Operation::Generate(generate_with_session_context(
+        "session-desc-401",
+        Some("child-thread-1"),
+        Some(r#"{"subagent_kind":"thread_spawn"}"#),
+    ));
+    let blocked = timeout(
+        Duration::from_millis(500),
+        provider.execute(planned_request("openai", child_op), strict()),
+    )
+    .await
+    .expect("strict descendant must fail fast instead of waiting for queue timeout")
+    .err()
+    .expect("descendant must be rejected with SessionAuthSwitchBlocked");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    assert_eq!(
+        blocked
+            .client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("session_account_auth_failed")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn session_401_while_oauth_account_refreshing_returns_503_and_wakes_immediate_refresh() {
+    use gateway_core::provider_ports::{
+        ProviderCredentialState, ProviderCredentialStatePort, ProviderLeasePort, ProviderStoreError,
+    };
+    use provider_openai::credential::token_client::{RefreshFailure, TokenPair, TokenRefresher};
+    use provider_openai::credential::{CodexCredentialRefreshService, CodexCredentialSelector};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct NoopCredentialState;
+
+    impl ProviderCredentialStatePort for NoopCredentialState {
+        fn replace(
+            &self,
+            _: ProviderCredentialState,
+        ) -> BoxFuture<'_, Result<(), ProviderStoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> BoxFuture<'a, Result<Option<ProviderCredentialState>, ProviderStoreError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn record_refresh_backoff<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+            _: Duration,
+        ) -> BoxFuture<'a, Result<u32, ProviderStoreError>> {
+            Box::pin(async { Ok(1) })
+        }
+
+        fn clear_refresh_backoff<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> BoxFuture<'a, Result<(), ProviderStoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct GatedRefresher {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenRefresher for GatedRefresher {
+        async fn refresh(&self, _refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(TokenPair {
+                access_token: Some("at-acct_subagent_a-woken".to_owned()),
+                refresh_token: Some("rt-acct_subagent_a-woken".to_owned()),
+                id_token: None,
+                expires_in: Some(3600),
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryAccountStore::default());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_subagent_a".to_owned(),
+            name: "acct_subagent_a".to_owned(),
+            secret: secret("at-acct_subagent_a"),
+            verified_account: profile("chatgpt-acct_subagent_a"),
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    create_account(&store, "acct_subagent_b").await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(90).unwrap());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "token revoked"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let completed_sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_woken_ok\",\"status\":\"in_progress\"}}}}\n\n{CAPTURE_COMPLETED_SSE}"
+    );
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_a-woken",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(completed_sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 模拟 Redis 租约语义：Refresh 租约 Drop 不会同步释放，只有显式 release().await 才会释放
+    struct ExplicitReleaseRefreshLeasePort {
+        inner: TestLeaseCoordinator,
+        refresh_locks: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+        explicit_refresh_releases: Arc<AtomicUsize>,
+    }
+
+    struct ExplicitReleaseGuard {
+        account_id: ProviderAccountId,
+        refresh_locks: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+        explicit_refresh_releases: Arc<AtomicUsize>,
+    }
+
+    impl gateway_core::provider_ports::ProviderLeaseGuard for ExplicitReleaseGuard {
+        fn release(
+            self: Box<Self>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(), gateway_core::provider_ports::ProviderStoreError>,
+        > {
+            Box::pin(async move {
+                self.refresh_locks.lock().unwrap().remove(&self.account_id);
+                self.explicit_refresh_releases
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    impl ProviderLeasePort for ExplicitReleaseRefreshLeasePort {
+        fn load_state<'a>(
+            &'a self,
+            client_api_key_id: &'a ClientApiKeyId,
+            provider_kind: &'a ProviderKind,
+            accounts: &'a [ProviderAccountId],
+            pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<
+                gateway_core::provider_ports::ProviderSchedulingState,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            self.inner
+                .load_state(client_api_key_id, provider_kind, accounts, pool)
+        }
+
+        fn try_acquire(
+            &self,
+            request: gateway_core::provider_ports::ProviderLeaseRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<
+                gateway_core::provider_ports::ProviderLeaseAcquisition,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            match request {
+                gateway_core::provider_ports::ProviderLeaseRequest::Refresh(refresh) => {
+                    let account_id = refresh.account_id().clone();
+                    let refresh_locks = Arc::clone(&self.refresh_locks);
+                    let explicit_refresh_releases = Arc::clone(&self.explicit_refresh_releases);
+                    Box::pin(async move {
+                        if !refresh_locks.lock().unwrap().insert(account_id.clone()) {
+                            return Ok(
+                                gateway_core::provider_ports::ProviderLeaseAcquisition::Busy {
+                                    retry_after: None,
+                                },
+                            );
+                        }
+                        Ok(
+                            gateway_core::provider_ports::ProviderLeaseAcquisition::Acquired(
+                                Box::new(ExplicitReleaseGuard {
+                                    account_id,
+                                    refresh_locks,
+                                    explicit_refresh_releases,
+                                }),
+                            ),
+                        )
+                    })
+                }
+                other => self.inner.try_acquire(other),
+            }
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let refresher = Arc::new(GatedRefresher {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+    let explicit_refresh_releases = Arc::new(AtomicUsize::new(0));
+    let leases: Arc<dyn ProviderLeasePort> = Arc::new(ExplicitReleaseRefreshLeasePort {
+        inner: TestLeaseCoordinator::default(),
+        refresh_locks: Arc::new(Mutex::new(BTreeSet::new())),
+        explicit_refresh_releases: Arc::clone(&explicit_refresh_releases),
+    });
+    let refresh_service = Arc::new(CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::clone(&refresher) as Arc<dyn TokenRefresher>,
+        Arc::clone(&leases),
+        Arc::new(NoopCredentialState),
+        crate::support::runtime_policy(),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    ));
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let profile = wire_profile();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("HTTP client");
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    let catalog = Arc::new(CodexCredentialCatalogService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        server.uri(),
+        catalog_cache(),
+        crate::support::runtime_policy(),
+    ));
+    let quota = Arc::new(CodexCredentialQuotaService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        server.uri(),
+        cooldowns.clone(),
+        crate::support::runtime_policy(),
+        Default::default(),
+    ));
+    let feedback = Arc::new(AccountFeedbackStats::default());
+    let selector = Arc::new(
+        CodexCredentialSelector::new(
+            ProviderKind::new("openai").unwrap(),
+            store.repository(),
+            leases,
+            affinity,
+            Arc::new(MemorySessionExclusions::default()),
+            Arc::clone(&quota),
+            Arc::clone(&catalog),
+            cooldowns,
+            Arc::clone(&feedback),
+            CodexCookiePolicy::official().unwrap(),
+            store.clone(),
+        )
+        .with_oauth_refresh(refresh_service),
+    );
+    let provider = Arc::new(
+        CodexProvider::new(
+            selector,
+            catalog,
+            quota,
+            feedback,
+            http,
+            profile,
+            server.uri(),
+            Arc::new(CodexWebSocketPool::default()),
+            0,
+        )
+        .unwrap(),
+    );
+
+    // 1. 账号 A 触发 401 -> 立刻到期 AT 并唤醒后台单账号 OAuth 刷新，不透传原始 401
+    let mut s1 = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-refreshing-401", "turn-1")),
+            context("req_401_wake", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match s1.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected 401"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+    assert!(err.retry_is_prohibited());
+    assert!(err.client_visible_upstream_response().is_none());
+    assert_eq!(
+        err.client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("upstream_account_auth_failed")
+    );
+    let gateway_err = gateway_core::error::GatewayError::from_provider(&err);
+    assert_eq!(
+        gateway_err.kind(),
+        gateway_core::error::GatewayErrorKind::UpstreamUnavailable
+    );
+    assert_eq!(
+        gateway_err.client_error_code(),
+        Some("upstream_account_auth_failed")
+    );
+
+    // 后台刷新已被 401 立刻唤醒（且必然先显式 release 掉了到期写入阶段的 Refresh 租约，否则 Redis 异步 Drop 语义下会自竞争失败）
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("401 must immediately wake up OAuth refresh");
+    assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        explicit_refresh_releases.load(Ordering::SeqCst) >= 1,
+        "401 handler must explicitly release refresh lease before waking background refresh"
+    );
+
+    // 2. 刷新尚未完成期间，同会话请求与严格亲和后代线程均应快速返回可重试 503 session_account_auth_refreshing + Retry-After: 2
+    let refreshing = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-refreshing-401", "turn-2")),
+            context("req_401_while_refreshing", CancellationToken::new()),
+        )
+        .await
+        .err()
+        .expect("refreshing session must not switch to account B");
+    assert_eq!(
+        refreshing.kind(),
+        ProviderErrorKind::AccountCapacityUnavailable
+    );
+    assert!(refreshing.retry_is_prohibited());
+    assert_eq!(refreshing.retry_after(), Some(Duration::from_secs(2)));
+    assert_eq!(
+        refreshing
+            .client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("session_account_auth_refreshing")
+    );
+    let refreshing_gateway = gateway_core::error::GatewayError::from_provider(&refreshing);
+    assert_eq!(
+        refreshing_gateway.kind(),
+        gateway_core::error::GatewayErrorKind::AccountCapacityUnavailable
+    );
+    assert_eq!(
+        refreshing_gateway.retry_after(),
+        Some(Duration::from_secs(2))
+    );
+    assert_eq!(
+        refreshing_gateway.client_error_code(),
+        Some("session_account_auth_refreshing")
+    );
+    let strict_child_op = Operation::Generate(generate_with_session_context(
+        "session-refreshing-401",
+        Some("child-thread-refreshing"),
+        Some(r#"{"subagent_kind":"thread_spawn"}"#),
+    ));
+    let strict_ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_strict_child_refreshing").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_request_location(Some(global_request_location())),
+        NonZeroU32::MIN,
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy().with_account_affinity(gateway_core::account::AccountAffinity::Strict),
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let child_refreshing = timeout(
+        Duration::from_millis(500),
+        provider
+            .clone()
+            .execute(planned_request("openai", strict_child_op), strict_ctx),
+    )
+    .await
+    .expect("strict descendant must fail fast during OAuth refresh instead of waiting 30s")
+    .err()
+    .expect("descendant must receive session_account_auth_refreshing");
+    assert_eq!(
+        child_refreshing.kind(),
+        ProviderErrorKind::AccountCapacityUnavailable
+    );
+    assert_eq!(
+        child_refreshing
+            .client_visible_upstream_error()
+            .and_then(|detail| detail.code()),
+        Some("session_account_auth_refreshing")
+    );
+    assert_eq!(child_refreshing.retry_after(), Some(Duration::from_secs(2)));
+
+    // 3. 放行后台刷新后，账号 A 自动获得新 AT，同会话直接回到账号 A 成功恢复
+    release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store
+            .account("acct_subagent_a")
+            .unwrap()
+            .access_token_expires_at()
+            .is_some_and(|exp| exp > SystemTime::now())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "immediate OAuth refresh did not persist refreshed access token in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut recovered = provider
+        .clone()
+        .execute(
+            planned_request("openai", turn_request("session-refreshing-401", "turn-3")),
+            context("req_401_after_wake_refresh", CancellationToken::new()),
         )
         .await
         .unwrap();

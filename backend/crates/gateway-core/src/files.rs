@@ -62,12 +62,13 @@ pub enum FilesGatewayErrorKind {
     Forbidden,
     QuotaExceeded,
     CredentialUnavailable,
+    UpstreamAuthFailed,
     UpstreamUnavailable,
     Unsupported,
 }
 
 impl FilesGatewayErrorKind {
-    /// 默认 HTTP 状态码；上游显式状态优先于此映射
+    /// 默认 HTTP 状态码；上游显式状态优先于此映射（上游账号鉴权失败固定 502）
     #[must_use]
     pub const fn default_status(self) -> u16 {
         match self {
@@ -76,6 +77,7 @@ impl FilesGatewayErrorKind {
             Self::NotFound => 404,
             Self::PayloadTooLarge => 413,
             Self::QuotaExceeded => 429,
+            Self::UpstreamAuthFailed => 502,
             Self::CredentialUnavailable | Self::UpstreamUnavailable => 503,
             Self::Unsupported => 501,
         }
@@ -91,7 +93,9 @@ impl FilesGatewayErrorKind {
             Self::Forbidden => "permission_error",
             Self::NotFound => "not_found_error",
             Self::QuotaExceeded => "rate_limit_error",
-            Self::CredentialUnavailable | Self::UpstreamUnavailable => "server_error",
+            Self::CredentialUnavailable | Self::UpstreamAuthFailed | Self::UpstreamUnavailable => {
+                "server_error"
+            }
         }
     }
 
@@ -105,6 +109,7 @@ impl FilesGatewayErrorKind {
             Self::Forbidden => "file_access_denied",
             Self::QuotaExceeded => "file_storage_quota_exceeded",
             Self::CredentialUnavailable => "credential_unavailable",
+            Self::UpstreamAuthFailed => "upstream_account_auth_failed",
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::Unsupported => "files_unsupported",
         }
@@ -145,6 +150,9 @@ impl FilesGatewayError {
 
     #[must_use]
     pub fn status(&self) -> u16 {
+        if matches!(self.kind, FilesGatewayErrorKind::UpstreamAuthFailed) {
+            return self.kind.default_status();
+        }
         self.upstream_status
             .unwrap_or_else(|| self.kind.default_status())
     }
@@ -156,6 +164,9 @@ impl FilesGatewayError {
 
     #[must_use]
     pub fn body(&self) -> Option<&Bytes> {
+        if matches!(self.kind, FilesGatewayErrorKind::UpstreamAuthFailed) {
+            return None;
+        }
         self.upstream_body.as_ref()
     }
 }

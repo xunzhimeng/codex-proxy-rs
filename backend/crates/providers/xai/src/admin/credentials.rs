@@ -85,6 +85,7 @@ pub(super) fn prepared_create(
         credential,
     } = prepared;
     Ok(PreparedCredentialCreate {
+        expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access,
         account_id: account.id().clone(),

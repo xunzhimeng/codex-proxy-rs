@@ -531,14 +531,21 @@ impl CodexOAuthAdminService {
         ) {
             return Err(CodexOAuthAdminError::CallbackRejected);
         }
+        let observed_at = std::time::SystemTime::now();
         let AuthorizationTokenSet {
             mut secret,
             id_token,
             scopes,
+            expires_in,
         } = self.exchange_pending(&pending, code, proxy).await?;
         let mutation = pending.mutation.clone();
         let access_token_expires_at =
-            parse_access_token_expiration(secret.access_token.expose_secret());
+            parse_access_token_expiration(secret.access_token.expose_secret()).or_else(|| {
+                expires_in
+                    .filter(|&seconds| seconds > 0)
+                    .and_then(|seconds| observed_at.checked_add(Duration::from_secs(seconds)))
+                    .map(DateTime::<Utc>::from)
+            });
         let metadata = parse_chatgpt_jwt_claims(id_token.expose_secret())
             .map_err(|_| CodexOAuthAdminError::TokenRejected)?
             .with_access_token_fallback(&secret.access_token);

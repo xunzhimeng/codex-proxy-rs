@@ -102,6 +102,8 @@ impl fmt::Debug for PrepareCredentialImport {
 /// Provider 已验证、可由 Store 原子创建的一份 credential
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedCredentialCreate {
+    /// 预检查阶段已观测到同身份既有账号时的预期凭据版本；用于 UPSERT CAS，防止并发刷新被旧凭据回滚
+    pub expected_credential_revision: Option<Revision>,
     /// 同身份重复导入时，允许沿用与此标识匹配的本地目录
     pub preserve_catalog_etag: Option<String>,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,

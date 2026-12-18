@@ -3828,6 +3828,88 @@ fn probe_observation_store_failure_preserves_the_provider_error() {
     assert!(upstream.content_type().is_none());
 }
 
+#[test]
+fn unauthorized_probe_failure_preserves_raw_upstream_body_without_client_passthrough() {
+    struct UnauthorizedProbeProvider;
+
+    #[async_trait]
+    impl Provider for UnauthorizedProbeProvider {
+        fn name(&self) -> &'static str {
+            "openai"
+        }
+
+        fn catalog_generation(&self) -> ProviderCatalogGeneration {
+            ProviderCatalogGeneration::default()
+        }
+
+        async fn query_model_capabilities(
+            &self,
+        ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(
+            self: Arc<Self>,
+            _request: ProviderRequest,
+            _context: AttemptContext,
+        ) -> Result<ProviderStream, ProviderError> {
+            Err(
+                ProviderError::new(ProviderErrorKind::Unauthorized, UpstreamSendState::Sent)
+                    .with_status(401)
+                    .with_raw_upstream_error(gateway_core::error::RawUpstreamError::new(
+                        r#"{"error":{"message":"invalid_api_key","code":"invalid_api_key"}}"#,
+                    )),
+            )
+        }
+    }
+
+    let store = Arc::new(TrackingExecutionStore::default());
+    let providers =
+        ProviderRegistry::new([Arc::new(UnauthorizedProbeProvider) as Arc<dyn Provider>])
+            .expect("provider registry");
+    let service = DefaultExecutionService::new(
+        RuntimeSnapshotHandle::new(probe_snapshot()),
+        store,
+        providers,
+        Arc::new(UnusedAdmissions),
+        Arc::new(UnusedContinuation),
+        Arc::new(RecordingClientApiKeyUsage::default()),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+
+    let error = block_on(service.probe(
+        AccountProbeRequest {
+            target: AccountProbeTarget::ConnectionTest(
+                ProviderAccountId::new("acct_probe").expect("account ID"),
+            ),
+            provider_kind: ProviderKind::new("openai").expect("provider kind"),
+            upstream_model: UpstreamModelId::new("gpt-probe").expect("model ID"),
+            operation: probe_operation(),
+        },
+        None,
+    ))
+    .expect_err("unauthorized probe must fail");
+
+    assert_eq!(error.kind(), GatewayErrorKind::UpstreamUnavailable);
+    assert_eq!(
+        error.client_error_code(),
+        Some("upstream_account_auth_failed")
+    );
+    assert_eq!(error.source(), AccountProbeErrorSource::Upstream);
+    let upstream = error
+        .upstream_response()
+        .expect("probe must keep upstream status and diagnostic body for admin");
+    assert_eq!(upstream.status(), 401);
+    assert!(upstream.content_type().is_none());
+    assert_eq!(
+        upstream.body(),
+        Some(&Bytes::from_static(
+            br#"{"error":{"message":"invalid_api_key","code":"invalid_api_key"}}"#
+        ))
+    );
+    assert!(!format!("{error:?}").contains("invalid_api_key"));
+}
+
 struct FailingProvider {
     include_body: bool,
 }

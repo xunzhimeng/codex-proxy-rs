@@ -657,3 +657,177 @@ async fn cache_key_preserves_explicit_sharing_and_omission_within_a_client_key()
     assert!(bodies[2].get("prompt_cache_key").is_none());
     assert_ne!(bodies[0]["prompt_cache_key"], bodies[3]["prompt_cache_key"]);
 }
+
+#[tokio::test]
+async fn body_context_session_and_thread_ids_are_scoped_per_account_preserving_extensions() {
+    let body_obj = || {
+        json!({
+            "model": "gpt-5.4",
+            "input": [],
+            "context": {
+                "session_id": SESSION_ID,
+                "thread_id": THREAD_ID,
+                "custom_extension": "preserve-me"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+    let req_a = capture_scoped_http_request(
+        "req_ctx_a",
+        "acct_scope_same",
+        "acct_scope_same",
+        body_obj(),
+        Map::new(),
+    )
+    .await;
+    let req_b = capture_scoped_http_request(
+        "req_ctx_b",
+        "acct_scope_new",
+        "acct_scope_new",
+        body_obj(),
+        Map::new(),
+    )
+    .await;
+    let body_a = captured_request_body(&req_a);
+    let body_b = captured_request_body(&req_b);
+    let ctx_a = &body_a["context"];
+    let ctx_b = &body_b["context"];
+    assert_eq!(ctx_a["custom_extension"], "preserve-me");
+    assert_eq!(ctx_b["custom_extension"], "preserve-me");
+    assert_scoped_id(ctx_a["session_id"].as_str().unwrap(), SESSION_ID);
+    assert_scoped_id(ctx_a["thread_id"].as_str().unwrap(), THREAD_ID);
+    assert_scoped_id(ctx_b["session_id"].as_str().unwrap(), SESSION_ID);
+    assert_scoped_id(ctx_b["thread_id"].as_str().unwrap(), THREAD_ID);
+    // 请求头与正文 context 保持同作用域映射一致，换号后彻底隔离
+    assert_eq!(
+        req_a.headers["session-id"],
+        ctx_a["session_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        req_a.headers["thread-id"],
+        ctx_a["thread_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        req_b.headers["session-id"],
+        ctx_b["session_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        req_b.headers["thread-id"],
+        ctx_b["thread_id"].as_str().unwrap()
+    );
+    assert_ne!(ctx_a["session_id"], ctx_b["session_id"]);
+    assert_ne!(ctx_a["thread_id"], ctx_b["thread_id"]);
+}
+
+#[tokio::test]
+async fn uuidv7_small_timestamps_saturate_to_zero_without_losing_v7_shape() {
+    const ZERO_TS_V7: &str = "00000000-0000-7000-8000-000000000001";
+    const SMALL_TS_V7: &str = "00000000-04d2-7000-8000-000000000002";
+    let body_obj = || {
+        json!({
+            "model": "gpt-5.4",
+            "input": [],
+            "session_id": ZERO_TS_V7,
+            "thread_id": SMALL_TS_V7,
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+    let req_a = capture_scoped_http_request(
+        "req_v7_sat_a",
+        "acct_scope_same",
+        "acct_scope_same",
+        body_obj(),
+        Map::new(),
+    )
+    .await;
+    let req_b = capture_scoped_http_request(
+        "req_v7_sat_b",
+        "acct_scope_new",
+        "acct_scope_new",
+        body_obj(),
+        Map::new(),
+    )
+    .await;
+    let body_a = captured_request_body(&req_a);
+    let body_b = captured_request_body(&req_b);
+    for field in ["session_id", "thread_id"] {
+        let mapped_a = body_a[field].as_str().unwrap();
+        let mapped_b = body_b[field].as_str().unwrap();
+        let parsed_a = uuid::Uuid::parse_str(mapped_a).unwrap();
+        let parsed_b = uuid::Uuid::parse_str(mapped_b).unwrap();
+        assert_eq!(parsed_a.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(parsed_a.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(parsed_b.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(parsed_b.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(uuidv7_millis(mapped_a), 0);
+        assert_eq!(uuidv7_millis(mapped_b), 0);
+        assert_ne!(mapped_a, mapped_b);
+    }
+    assert_ne!(body_a["session_id"], body_a["thread_id"]);
+}
+
+#[tokio::test]
+async fn inbound_conversation_id_headers_are_filtered_and_do_not_leak_across_accounts() {
+    const RAW_CONV_UNDERSCORE: &str = "raw-client-conv-underscore-secret";
+    const RAW_CONV_HYPHEN: &str = "raw-client-conv-hyphen-secret";
+
+    let body_obj = || {
+        json!({
+            "model": "gpt-5.4",
+            "input": [],
+            "prompt_cache_key": RAW_CONV_HYPHEN,
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+    let mut ctx = Map::new();
+    ctx.insert("conversation_id".to_owned(), json!(RAW_CONV_HYPHEN));
+    ctx.insert("session_id".to_owned(), json!(SESSION_ID));
+    ctx.insert(
+        "opaque_request_headers".to_owned(),
+        json!([
+            ["conversation_id", STANDARD.encode(RAW_CONV_UNDERSCORE)],
+            ["conversation-id", STANDARD.encode(RAW_CONV_HYPHEN)],
+            ["x-conversation-id", STANDARD.encode("keep-extension-conv")],
+        ]),
+    );
+
+    let req_a = capture_scoped_http_request(
+        "req_conv_hdr_a",
+        "acct_scope_same",
+        "acct_scope_same",
+        body_obj(),
+        ctx.clone(),
+    )
+    .await;
+    let req_b = capture_scoped_http_request(
+        "req_conv_hdr_b",
+        "acct_scope_new",
+        "acct_scope_new",
+        body_obj(),
+        ctx,
+    )
+    .await;
+
+    for req in [&req_a, &req_b] {
+        assert!(!req.headers.contains_key("conversation_id"));
+        assert!(!req.headers.contains_key("conversation-id"));
+        assert_eq!(req.headers["x-conversation-id"], "keep-extension-conv");
+        let serialized_headers = format!("{:?}", req.headers);
+        assert!(!serialized_headers.contains(RAW_CONV_UNDERSCORE));
+        assert!(!serialized_headers.contains(RAW_CONV_HYPHEN));
+        let body = captured_request_body(req);
+        assert!(!body.to_string().contains(RAW_CONV_UNDERSCORE));
+        assert!(!body.to_string().contains(RAW_CONV_HYPHEN));
+    }
+    assert_ne!(req_a.headers["session-id"], req_b.headers["session-id"]);
+    assert_ne!(
+        captured_request_body(&req_a)["prompt_cache_key"],
+        captured_request_body(&req_b)["prompt_cache_key"]
+    );
+}

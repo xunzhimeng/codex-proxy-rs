@@ -175,6 +175,8 @@ pub enum LiveGatewayErrorKind {
     InvalidCallId,
     /// 钉住的账号凭据不可用。
     CredentialUnavailable,
+    /// 上游账号鉴权失败（禁止向客户端透传原始 HTTP 401）。
+    UpstreamAuthFailed,
     /// 上游握手或调用失败。
     UpstreamUnavailable,
     /// 该 Provider 不支持请求的 live 能力。
@@ -189,6 +191,7 @@ impl LiveGatewayErrorKind {
             Self::CallNotFound => 404,
             Self::CallBusy => 409,
             Self::OwnerMismatch | Self::InvalidCallId => 403,
+            Self::UpstreamAuthFailed => 502,
             Self::CredentialUnavailable | Self::UpstreamUnavailable => 503,
             Self::Unsupported => 501,
         }
@@ -203,6 +206,7 @@ impl LiveGatewayErrorKind {
             Self::OwnerMismatch => "realtime_call_scope_mismatch",
             Self::InvalidCallId => "invalid_call_id",
             Self::CredentialUnavailable => "codex_auth_unavailable",
+            Self::UpstreamAuthFailed => "upstream_account_auth_failed",
             Self::UpstreamUnavailable => "realtime_upstream_unavailable",
             Self::Unsupported => "realtime_capability_not_supported",
         }
@@ -246,9 +250,12 @@ impl LiveGatewayError {
         &self.message
     }
 
-    /// 投影给客户端的 HTTP 状态；上游显式状态优先。
+    /// 投影给客户端的 HTTP 状态；上游显式状态优先（上游账号鉴权失败固定 502）。
     #[must_use]
     pub const fn status(&self) -> u16 {
+        if matches!(self.kind, LiveGatewayErrorKind::UpstreamAuthFailed) {
+            return self.kind.default_status();
+        }
         match self.status {
             Some(status) => status,
             None => self.kind.default_status(),
@@ -257,6 +264,9 @@ impl LiveGatewayError {
 
     #[must_use]
     pub fn body(&self) -> Option<&Bytes> {
+        if matches!(self.kind, LiveGatewayErrorKind::UpstreamAuthFailed) {
+            return None;
+        }
         self.body.as_ref()
     }
 }

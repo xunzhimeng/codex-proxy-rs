@@ -130,6 +130,7 @@ impl CredentialService {
             api_key: input.api_key,
         };
         Ok(PreparedCredentialCreate {
+            expected_credential_revision: None,
             preserve_catalog_etag: None,
             account_id: ProviderAccountId::new(format!("acct_{}", uuid::Uuid::now_v7().simple()))
                 .map_err(|_| error(Kind::Internal))?,
