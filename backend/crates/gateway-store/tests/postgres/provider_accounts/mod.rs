@@ -4388,7 +4388,7 @@ async fn recover_oauth_account_keeps_expired_timestamp_due_for_refresh() {
         repository
             .recover_provider_account_admin(gateway_store::postgres::RecoverProviderAccount {
                 account_id: id.clone(),
-                audit: audit("audit_recover", "recover", id),
+                audit: audit(&format!("audit_recover_{id}"), "recover", id),
             })
             .await
             .expect("recover account");
