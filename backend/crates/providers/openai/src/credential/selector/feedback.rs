@@ -28,6 +28,11 @@ use crate::credential::types::{
 
 const CYBER_POLICY_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const IMMEDIATE_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(65);
+const IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(800),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredentialExpiryAction {
@@ -320,14 +325,8 @@ impl CodexCredentialSelector {
         }
         .await;
         // Redis 租约的 Drop 仅异步 spawn 清理，必须显式等待 release 完成再唤醒即时 OAuth 刷新，避免自竞争租约
-        if let Some(guard) = guard
-            && let Err(error) = guard.release().await
-        {
-            tracing::warn!(
-                account_id = %sent.id(),
-                error = %error,
-                "OpenAI credential expiry refresh lease release failed"
-            );
+        if let Some(guard) = guard {
+            release_credential_mutation_guard(sent.id(), guard, "credential_expiry").await;
         }
         let Some(action) = result? else {
             return Ok(false);
@@ -447,12 +446,23 @@ impl CodexCredentialSelector {
         let catalog = std::sync::Arc::clone(&self.catalog);
         drop(handle.spawn(async move {
             let _guard = in_flight_guard;
-            match tokio::time::timeout(
-                IMMEDIATE_OAUTH_REFRESH_TIMEOUT,
-                refresh.refresh_account_now(&account_id),
-            )
-            .await
-            {
+            let outcome = tokio::time::timeout(IMMEDIATE_OAUTH_REFRESH_TIMEOUT, async {
+                let mut retry_delays = IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS.into_iter();
+                loop {
+                    let result = refresh.refresh_account_now(&account_id).await;
+                    if matches!(
+                        result,
+                        Ok(Some(CodexCredentialRefreshOutcome::LeaseUnavailable { .. }))
+                    ) && let Some(delay) = retry_delays.next()
+                    {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return result;
+                }
+            })
+            .await;
+            match outcome {
                 Ok(Ok(Some(outcome))) => {
                     let changed = matches!(
                         outcome,
@@ -669,49 +679,54 @@ impl CodexCredentialSelector {
                 rejected: parsed.rejected,
             });
         }
-        let Some(_guard) = self.credential_mutation_guard(account).await? else {
+        let Some(guard) = self.credential_mutation_guard(account).await? else {
             // 刷新正在交换或提交 token，跳过可由后续响应再次捕获的 Cookie
             return Ok(CodexCookieCaptureOutcome {
                 credential_revision: None,
                 rejected: parsed.rejected,
             });
         };
-        let mut data = self.repository.cookie_data(account).await?;
-        let Some(cookies) = data.cookies_mut() else {
-            return Ok(CodexCookieCaptureOutcome {
-                credential_revision: None,
-                rejected: headers.len(),
-            });
-        };
-        for input in parsed.inputs {
-            let scope = self.cookie_policy.validate_capture(
-                &input.response_origin,
-                input.domain_attribute.as_deref(),
-                &input.name,
-                &input.path,
-            )?;
-            cookies.retain(|cookie| {
-                !(cookie.name == input.name
-                    && cookie.domain == scope.domain
-                    && cookie.path == input.path)
-            });
-            if !input.delete {
-                cookies.push(CodexCookie {
-                    name: input.name,
-                    value: input.value.expose_secret().to_owned(),
-                    domain: scope.domain,
-                    path: input.path,
-                    host_only: scope.host_only,
-                    secure: input.secure,
-                    expires_at: input.expires_at,
+        let result = async {
+            let mut data = self.repository.cookie_data(account).await?;
+            let Some(cookies) = data.cookies_mut() else {
+                return Ok(CodexCookieCaptureOutcome {
+                    credential_revision: None,
+                    rejected: headers.len(),
                 });
+            };
+            for input in parsed.inputs {
+                let scope = self.cookie_policy.validate_capture(
+                    &input.response_origin,
+                    input.domain_attribute.as_deref(),
+                    &input.name,
+                    &input.path,
+                )?;
+                cookies.retain(|cookie| {
+                    !(cookie.name == input.name
+                        && cookie.domain == scope.domain
+                        && cookie.path == input.path)
+                });
+                if !input.delete {
+                    cookies.push(CodexCookie {
+                        name: input.name,
+                        value: input.value.expose_secret().to_owned(),
+                        domain: scope.domain,
+                        path: input.path,
+                        host_only: scope.host_only,
+                        secure: input.secure,
+                        expires_at: input.expires_at,
+                    });
+                }
             }
+            let revision = self.persist_cookie_data(data).await?;
+            Ok(CodexCookieCaptureOutcome {
+                credential_revision: Some(revision.get()),
+                rejected: parsed.rejected,
+            })
         }
-        let revision = self.persist_cookie_data(data).await?;
-        Ok(CodexCookieCaptureOutcome {
-            credential_revision: Some(revision.get()),
-            rejected: parsed.rejected,
-        })
+        .await;
+        release_credential_mutation_guard(account.id(), guard, "capture_response_cookies").await;
+        result
     }
 
     async fn persist_cookie_data(
@@ -756,30 +771,50 @@ impl CodexCredentialSelector {
         account: &ProviderAccount,
         recovery: CookieRecovery,
     ) -> Result<(), CredentialSelectionError> {
-        let Some(_guard) = self.credential_mutation_guard(account).await? else {
+        let Some(guard) = self.credential_mutation_guard(account).await? else {
             return Ok(());
         };
-        let mut data = self.repository.cookie_data(account).await?;
-        let Some(cookies) = data.cookies_mut() else {
-            return Ok(());
-        };
-        if cookies.is_empty() {
-            return Ok(());
-        }
-        match recovery {
-            CookieRecovery::ExpireAt(expires_at) => {
-                let expires_at = chrono::DateTime::<chrono::Utc>::from(expires_at);
-                for cookie in cookies {
-                    cookie.expires_at = Some(
-                        cookie
-                            .expires_at
-                            .map_or(expires_at, |current| current.min(expires_at)),
-                    );
-                }
+        let result = async {
+            let mut data = self.repository.cookie_data(account).await?;
+            let Some(cookies) = data.cookies_mut() else {
+                return Ok(());
+            };
+            if cookies.is_empty() {
+                return Ok(());
             }
-            CookieRecovery::Clear => cookies.clear(),
+            match recovery {
+                CookieRecovery::ExpireAt(expires_at) => {
+                    let expires_at = chrono::DateTime::<chrono::Utc>::from(expires_at);
+                    for cookie in cookies {
+                        cookie.expires_at = Some(
+                            cookie
+                                .expires_at
+                                .map_or(expires_at, |current| current.min(expires_at)),
+                        );
+                    }
+                }
+                CookieRecovery::Clear => cookies.clear(),
+            }
+            self.persist_cookie_data(data).await?;
+            Ok(())
         }
-        self.persist_cookie_data(data).await?;
-        Ok(())
+        .await;
+        release_credential_mutation_guard(account.id(), guard, "apply_cookie_recovery").await;
+        result
+    }
+}
+
+async fn release_credential_mutation_guard(
+    account_id: &ProviderAccountId,
+    guard: Box<dyn ProviderLeaseGuard>,
+    operation: &'static str,
+) {
+    if let Err(error) = guard.release().await {
+        tracing::warn!(
+            account_id = %account_id,
+            operation,
+            error = %error,
+            "OpenAI credential mutation refresh lease release failed"
+        );
     }
 }

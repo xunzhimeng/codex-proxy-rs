@@ -3413,6 +3413,12 @@ async fn session_401_while_oauth_account_refreshing_returns_503_and_wakes_immedi
             .and_then(|detail| detail.code()),
         Some("session_account_auth_refreshing")
     );
+    assert!(
+        refreshing
+            .client_visible_upstream_error()
+            .is_some_and(|detail| detail.message().contains("正在自动刷新鉴权凭证")),
+        "503 refreshing message should be clear Chinese"
+    );
     let refreshing_gateway = gateway_core::error::GatewayError::from_provider(&refreshing);
     assert_eq!(
         refreshing_gateway.kind(),
@@ -3500,5 +3506,355 @@ async fn session_401_while_oauth_account_refreshing_returns_503_and_wakes_immedi
     while let Some(event) = recovered.next().await {
         event.unwrap();
     }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn openai_401_with_set_cookie_and_transient_lease_busy_wakes_immediate_refresh() {
+    use gateway_core::provider_ports::{
+        ProviderCredentialState, ProviderCredentialStatePort, ProviderLeasePort, ProviderStoreError,
+    };
+    use provider_openai::credential::token_client::{RefreshFailure, TokenPair, TokenRefresher};
+    use provider_openai::credential::{CodexCredentialRefreshService, CodexCredentialSelector};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    struct NoopCredentialState;
+
+    impl ProviderCredentialStatePort for NoopCredentialState {
+        fn replace(
+            &self,
+            _: ProviderCredentialState,
+        ) -> BoxFuture<'_, Result<(), ProviderStoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> BoxFuture<'a, Result<Option<ProviderCredentialState>, ProviderStoreError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn record_refresh_backoff<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+            _: Duration,
+        ) -> BoxFuture<'a, Result<u32, ProviderStoreError>> {
+            Box::pin(async { Ok(1) })
+        }
+
+        fn clear_refresh_backoff<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> BoxFuture<'a, Result<(), ProviderStoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct ImmediateRefresher {
+        started: Arc<Notify>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenRefresher for ImmediateRefresher {
+        async fn refresh(&self, _refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            Ok(TokenPair {
+                access_token: Some("at-acct_subagent_a-refreshed".to_owned()),
+                refresh_token: Some("rt-acct_subagent_a-refreshed".to_owned()),
+                id_token: None,
+                expires_in: Some(3600),
+            })
+        }
+    }
+
+    // 模拟 Redis 租约语义（仅显式 release().await 才释放），并在即时刷新首次争锁时注入一次瞬态 Busy
+    struct TransientBusyRefreshLeasePort {
+        inner: TestLeaseCoordinator,
+        refresh_locks: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+        explicit_refresh_releases: Arc<AtomicUsize>,
+        remaining_injected_busy: Arc<AtomicUsize>,
+        acquire_attempts: Arc<AtomicUsize>,
+    }
+
+    struct ExplicitReleaseGuard {
+        account_id: ProviderAccountId,
+        refresh_locks: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+        explicit_refresh_releases: Arc<AtomicUsize>,
+    }
+
+    impl gateway_core::provider_ports::ProviderLeaseGuard for ExplicitReleaseGuard {
+        fn release(
+            self: Box<Self>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(), gateway_core::provider_ports::ProviderStoreError>,
+        > {
+            Box::pin(async move {
+                self.refresh_locks.lock().unwrap().remove(&self.account_id);
+                self.explicit_refresh_releases
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    impl ProviderLeasePort for TransientBusyRefreshLeasePort {
+        fn load_state<'a>(
+            &'a self,
+            client_api_key_id: &'a ClientApiKeyId,
+            provider_kind: &'a ProviderKind,
+            accounts: &'a [ProviderAccountId],
+            pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<
+                gateway_core::provider_ports::ProviderSchedulingState,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            self.inner
+                .load_state(client_api_key_id, provider_kind, accounts, pool)
+        }
+
+        fn try_acquire(
+            &self,
+            request: gateway_core::provider_ports::ProviderLeaseRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<
+                gateway_core::provider_ports::ProviderLeaseAcquisition,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            match request {
+                gateway_core::provider_ports::ProviderLeaseRequest::Refresh(refresh) => {
+                    let account_id = refresh.account_id().clone();
+                    let refresh_locks = Arc::clone(&self.refresh_locks);
+                    let explicit_refresh_releases = Arc::clone(&self.explicit_refresh_releases);
+                    let remaining_injected_busy = Arc::clone(&self.remaining_injected_busy);
+                    let attempt = self.acquire_attempts.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        // 第 0 次为 401 到期写入租约；第 1 次为即时刷新首次拿锁，注入一次瞬态 Busy 验证短退避重试
+                        if attempt >= 1
+                            && remaining_injected_busy
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                    v.checked_sub(1)
+                                })
+                                .is_ok()
+                        {
+                            return Ok(
+                                gateway_core::provider_ports::ProviderLeaseAcquisition::Busy {
+                                    retry_after: None,
+                                },
+                            );
+                        }
+                        if !refresh_locks.lock().unwrap().insert(account_id.clone()) {
+                            return Ok(
+                                gateway_core::provider_ports::ProviderLeaseAcquisition::Busy {
+                                    retry_after: None,
+                                },
+                            );
+                        }
+                        Ok(
+                            gateway_core::provider_ports::ProviderLeaseAcquisition::Acquired(
+                                Box::new(ExplicitReleaseGuard {
+                                    account_id,
+                                    refresh_locks,
+                                    explicit_refresh_releases,
+                                }),
+                            ),
+                        )
+                    })
+                }
+                other => self.inner.try_acquire(other),
+            }
+        }
+    }
+
+    let store = Arc::new(MemoryAccountStore::default());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_subagent_a".to_owned(),
+            name: "acct_subagent_a".to_owned(),
+            secret: secret("at-acct_subagent_a"),
+            verified_account: profile("chatgpt-acct_subagent_a"),
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    store.set_scheduling("acct_subagent_a", None, AccountWeight::new(100).unwrap());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_a",
+        ))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("set-cookie", "__cf_bm=from_401; Path=/; Secure; HttpOnly")
+                .set_body_json(json!({
+                    "error": {"code": "token_revoked", "type": "invalid_request_error", "message": "token revoked"}
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let started = Arc::new(Notify::new());
+    let refresher = Arc::new(ImmediateRefresher {
+        started: Arc::clone(&started),
+        calls: AtomicUsize::new(0),
+    });
+    let refresh_locks = Arc::new(Mutex::new(BTreeSet::new()));
+    let explicit_refresh_releases = Arc::new(AtomicUsize::new(0));
+    let leases: Arc<dyn ProviderLeasePort> = Arc::new(TransientBusyRefreshLeasePort {
+        inner: TestLeaseCoordinator::default(),
+        refresh_locks: Arc::clone(&refresh_locks),
+        explicit_refresh_releases: Arc::clone(&explicit_refresh_releases),
+        remaining_injected_busy: Arc::new(AtomicUsize::new(1)),
+        acquire_attempts: Arc::new(AtomicUsize::new(0)),
+    });
+    let refresh_service = Arc::new(CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::clone(&refresher) as Arc<dyn TokenRefresher>,
+        Arc::clone(&leases),
+        Arc::new(NoopCredentialState),
+        crate::support::runtime_policy(),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    ));
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let profile = wire_profile();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("HTTP client");
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    let catalog = Arc::new(CodexCredentialCatalogService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        server.uri(),
+        catalog_cache(),
+        crate::support::runtime_policy(),
+    ));
+    let quota = Arc::new(CodexCredentialQuotaService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        server.uri(),
+        cooldowns.clone(),
+        crate::support::runtime_policy(),
+        Default::default(),
+    ));
+    let feedback = Arc::new(AccountFeedbackStats::default());
+    let selector = Arc::new(
+        CodexCredentialSelector::new(
+            ProviderKind::new("openai").unwrap(),
+            store.repository(),
+            leases,
+            affinity,
+            Arc::new(MemorySessionExclusions::default()),
+            Arc::clone(&quota),
+            Arc::clone(&catalog),
+            cooldowns,
+            Arc::clone(&feedback),
+            CodexCookiePolicy::official().unwrap(),
+            store.clone(),
+        )
+        .with_oauth_refresh(refresh_service),
+    );
+    let provider = Arc::new(
+        CodexProvider::new(
+            Arc::clone(&selector),
+            catalog,
+            quota,
+            feedback,
+            http,
+            profile,
+            server.uri(),
+            Arc::new(CodexWebSocketPool::default()),
+            0,
+        )
+        .unwrap(),
+    );
+
+    // 1. 401 带 Set-Cookie 时不得抢锁持久化 401 Cookie，且即时刷新遇瞬态 LeaseUnavailable 应短退避重试并立刻完成
+    let mut s1 = provider
+        .execute(
+            planned_request("openai", turn_request("session-cookie-401", "turn-1")),
+            context("req_cookie_401_wake", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match s1.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => {}
+            None => panic!("expected 401"),
+        }
+    };
+    assert_eq!(err.kind(), ProviderErrorKind::Unauthorized);
+
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect(
+            "immediate OAuth refresh must retry past transient LeaseUnavailable and wake promptly",
+        );
+    assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store
+            .account("acct_subagent_a")
+            .unwrap()
+            .access_token_expires_at()
+            .is_some_and(|exp| exp > SystemTime::now())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "refreshed access token was not persisted in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. 验证普通非 401 响应的 capture_response_cookies 也会显式 release Refresh 租约，不留异步 Drop 竞态
+    refresh_locks.lock().unwrap().clear();
+    let releases_before = explicit_refresh_releases.load(Ordering::SeqCst);
+    let refreshed_account = store.account("acct_subagent_a").unwrap();
+    let cookie_outcome = selector
+        .capture_response_cookies(
+            &refreshed_account,
+            &url::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap(),
+            &["__cf_bm=fresh_cookie; Path=/; Secure; HttpOnly".to_owned()],
+        )
+        .await
+        .expect("capture cookies");
+    assert!(cookie_outcome.credential_revision.is_some());
+    assert!(
+        explicit_refresh_releases.load(Ordering::SeqCst) > releases_before,
+        "capture_response_cookies must explicitly release refresh lease before returning"
+    );
+    assert!(
+        refresh_locks.lock().unwrap().is_empty(),
+        "refresh lock must already be released when capture_response_cookies returns"
+    );
     server.verify().await;
 }

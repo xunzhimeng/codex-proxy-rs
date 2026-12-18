@@ -460,6 +460,7 @@ pub(super) async fn apply_failure(
         schedule_authoritative_quota_refresh_after_failure(context.quota, account);
     }
     if failure.capture_response_cookies
+        && !failure.http_unauthorized
         && !failure.set_cookie_headers.is_empty()
         && let Err(error) = context
             .selector
@@ -945,7 +946,7 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
             .with_classification("account_selection", "session_account_auth_failed"),
         )
         .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "The account bound to this session failed with a 401 authentication error; refusing to switch this session to a new account. Please start a new session.",
+            "当前会话绑定的上游账号鉴权已失效（401），为防止跨账号串上下文触发风控降智，系统已阻止自动切换账号，请新建一个会话继续使用。",
             Some("session_account_auth_failed".to_owned()),
             Some("invalid_request_error".to_owned()),
         )),
@@ -962,7 +963,7 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
             .with_classification("account_selection", "session_account_auth_refreshing"),
         )
         .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "The account bound to this session is refreshing its authentication token after a 401 error. Please retry shortly.",
+            "当前会话绑定的上游账号正在自动刷新鉴权凭证（401），为防止串号降智暂不切换其他账号，请稍等几秒后重试；如仍失败请新建会话。",
             Some("session_account_auth_refreshing".to_owned()),
             Some("server_error".to_owned()),
         )),
@@ -1933,10 +1934,13 @@ pub(super) fn map_upstream_failure(
         rate_limit_headers: failure.rate_limit_headers,
         headers_observed_at: failure.headers_observed_at,
         observation,
-        capture_response_cookies: !matches!(
-            category,
-            CodexFailureCategory::CloudflareChallenge | CodexFailureCategory::CloudflarePathBlocked
-        ),
+        // 401 响应紧接着触发即时 OAuth 刷新，不再持久化失败响应的 Cookie 以免推进凭据版本或争抢同一 Refresh 租约
+        capture_response_cookies: !http_unauthorized
+            && !matches!(
+                category,
+                CodexFailureCategory::CloudflareChallenge
+                    | CodexFailureCategory::CloudflarePathBlocked
+            ),
     }
 }
 
