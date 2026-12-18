@@ -1,23 +1,15 @@
-# v3.66.2
+# v3.66.3
 
-## 上游同步与问题修复
+## 新功能
 
-- 同步上游 `zyycn/codex-proxy-rs` 至最新主线（`f84d0944f`，含 `v3.66.1-rc.1` 全部修复）：
-  - 视频 MCP 握手与协议版本协商对齐 Codex rmcp SDK，工具发现按租约读取上游 `serverInfo` 与工具定义并保留扩展字段与原始响应
-  - OpenAI 明确返回刷新令牌已过期、已使用或已撤销（含 HTTP 401）时停止后台反复续期，其余 401 保留有界恢复退避
-  - 修复指定客户端身份后，Responses 请求中的 `client_metadata.originator` 仍沿用原值的问题
-  - 在账号亲和的优先和严格模式下，Responses 和 Chat Completions 缺少 Codex 会话标识时，依次参考 `X-Session-ID` 和 `X-Conversation-ID` 选择账号
-
-## Fork 保留功能与加固
-
-- **OpenAI OAuth 防 401 加固**：
-  - 保留刷新并发 CAS 抢救、未轮换时保留原 `refresh_token`，以及基于上游身份的重导入陈旧令牌保护
-  - 采纳上游 `status != 401` 停用判定保护与管理 API `40001` 失效凭据错误契约
-- **原生 OpenAI Responses `video_read` 与 `/v1/files` 支持**（与上游 `/v1/openai/backend-api/*` 共存无冲突）：
-  - 提供标准 `/v1/files` 与 `/v1/files/{file_id}` 接口，兼容 OAuth 暂存与 API Key 原生透传
-  - 支持 `server` 透明桥接模式与 `client` 原生透传模式
-- **Fork 发行与自更新目标**：GitHub Actions Release 镜像、Host 默认更新仓库、`deploy/compose.yaml` 与 `deploy/install.sh` 保持指向 `xunzhimeng/codex-proxy-rs`
+- **7 天周额度耗尽自动休眠与重置前自动恢复**：
+  - 在系统设置新增「周额度耗尽自动休眠」配置卡片，支持总开关、重置前提前恢复分钟数（`0–1440`，默认 `30` 分钟）及账号分组白名单（仅对指定分组生效，自动隔离自用/生图/短效分组）
+  - 后台巡检每 1 分钟基于本地额度缓存检查一次（零额外上游 HTTP 请求）：仅当整号 7 天周额度窗口耗尽（`100%` / `limitReached`）且当前早于 `reset_at - lead_minutes` 时自动停用账号，暂停额度轮询与质量探测，同时保留 `x-codex-installation-id` 与 OAuth 凭证
+  - 到达预计恢复时间后自动重新启用；关闭总开关或移出分组白名单后，已自动休眠的账号仍会按时恢复，避免产生孤儿休眠账号
+  - 严格隔离非自动休眠状态：手动启停、质量监控插件降智停用、账号恢复与凭据失效（401）均会清理自动休眠标记并受数据库 `CHECK` 约束保护，绝不误恢复手动禁用、降智或失效账号
+  - 账号列表与测试弹窗状态徽标新增「自动休眠」状态展示与悬停预计自动恢复时间提示
 
 ## 升级须知
 
-- 通过管理 API 手动刷新或仅用刷新令牌导入 OpenAI 账号时，若上游以 `401` 明确告知刷新令牌失效，错误码从 `50201` 改为 `40001`，请重新授权该账号
+- 本版本包含数据库迁移 `0061_weekly_quota_auto_sleep.sql`（为 `runtime_settings` 与 `provider_accounts` 新增列及约束），升级前请先备份 PostgreSQL 数据库
+- 升级后功能默认关闭，可在「系统设置 -> 运行设置 -> 周额度耗尽自动休眠」中按分组开启
