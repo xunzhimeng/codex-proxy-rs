@@ -2390,3 +2390,913 @@ async fn usage_quote_reuses_native_override_and_reports_incomplete_input() {
             .is_none()
     );
 }
+
+fn unsigned_test_jwt(payload: Value) -> String {
+    format!(
+        "header.{}.signature",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("test JWT payload"))
+    )
+}
+
+fn decode_prepared_oauth_credential(
+    credential: &gateway_admin::model::provider_credentials::PreparedCredentialCreate,
+) -> provider_openai::credential::CodexRuntimeCredential {
+    let raw = gateway_core::account::PlaintextCredential::new(
+        credential
+            .provider_material
+            .expose_to_provider()
+            .expose_to_provider()
+            .clone(),
+    );
+    CodexCredentialCodec::decode(&raw).expect("valid prepared credential")
+}
+
+fn assert_valid_v4_installation_id(value: &str) {
+    let parsed = Uuid::parse_str(value).expect("UUID installation_id");
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+    assert_eq!(value, parsed.hyphenated().to_string());
+}
+
+#[tokio::test]
+async fn reimport_preserves_existing_installation_id_and_transport_by_upstream_identity() {
+    use gateway_admin::model::credential_file::CREDENTIAL_SCHEMA_VERSION;
+    use gateway_core::account::{NewProviderAccount, PlaintextCredential};
+    use provider_openai::credential::{
+        ApiKeyCredentialData, ApiKeyProtocol, CodexCredentialData, ResponsesTransport,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    // 1. 启用状态账号（含自定义 Http 传输）
+    let enabled_profile = profile("chatgpt-reimport-enabled");
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_existing_enabled".to_owned(),
+            name: "existing enabled".to_owned(),
+            secret: secret("existing-enabled-at"),
+            verified_account: enabled_profile.clone(),
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    store.set_oauth_transport("acct_existing_enabled", ResponsesTransport::Http);
+    let enabled_existing = store
+        .load_current_credential(&ProviderAccountId::new("acct_existing_enabled").unwrap())
+        .await
+        .unwrap();
+    let enabled_installation_id = CodexCredentialCodec::decode(&enabled_existing.credential)
+        .unwrap()
+        .installation_id;
+
+    // 2. 已停用账号，且 upstream_account_id 为 None（导入携带空字符串 "" 应按 coalesce 语义命中）
+    let disabled_installation_id = Uuid::new_v4().to_string();
+    let disabled_cred = CodexCredentialCodec::encode_complete(CodexCredentialData::OAuth(
+        provider_openai::credential::CodexOAuthCredentialData {
+            transport: ResponsesTransport::Http,
+            schema_version: CREDENTIAL_SCHEMA_VERSION,
+            principal: None,
+            installation_id: disabled_installation_id.clone(),
+            access_token: "disabled-at".to_owned(),
+            refresh_token: Some("disabled-rt".to_owned()),
+            id_token: None,
+            client_id: None,
+            scopes: None,
+            cookies: Vec::new(),
+        },
+    ))
+    .unwrap();
+    let disabled_account = ProviderAccount::new(
+        ProviderAccountId::new("acct_existing_disabled").unwrap(),
+        ProviderKind::new("openai").unwrap(),
+        "existing disabled".to_owned(),
+        Some("user-disabled-coalesce".to_owned()),
+        "oauth".to_owned(),
+        CredentialRevision::new(1).unwrap(),
+        None,
+    )
+    .with_profile(None, None, None)
+    .with_account_facts(
+        false,
+        CredentialState::Ready,
+        QuotaState::unknown(),
+        None,
+        None,
+    );
+    store
+        .create_account(NewProviderAccount {
+            account: disabled_account,
+            credential: disabled_cred,
+            model_access: None,
+        })
+        .await
+        .unwrap();
+
+    // 3. 认证类型不匹配的既有记录（ApiKey 与 OAuth 共享同一 upstream_user_id 时跳过保留，不阻断导入）
+    let mismatched_installation_id = Uuid::new_v4().to_string();
+    let api_key_cred =
+        CodexCredentialCodec::encode_complete(CodexCredentialData::ApiKey(ApiKeyCredentialData {
+            schema_version: CREDENTIAL_SCHEMA_VERSION,
+            installation_id: mismatched_installation_id.clone(),
+            api_key: "sk-existing-mismatch".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            protocol: ApiKeyProtocol::Responses,
+            transport: ResponsesTransport::Http,
+        }))
+        .unwrap();
+    let mismatched_account = ProviderAccount::new(
+        ProviderAccountId::new("acct_existing_apikey_mismatch").unwrap(),
+        ProviderKind::new("openai").unwrap(),
+        "mismatched api key".to_owned(),
+        Some("user-kind-mismatch".to_owned()),
+        "api_key".to_owned(),
+        CredentialRevision::new(1).unwrap(),
+        None,
+    )
+    .with_profile(None, Some("ws-kind-mismatch".to_owned()), None);
+    store
+        .create_account(NewProviderAccount {
+            account: mismatched_account,
+            credential: api_key_cred,
+            model_access: None,
+        })
+        .await
+        .unwrap();
+
+    let config = valid_config();
+    let bundle = provider_openai::initialize(
+        config.config.clone(),
+        provider_ports_with(Arc::clone(&store), Arc::new(TestOAuthPending::default())),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("OpenAI bundle");
+    let admin = bundle.admin.clone();
+
+    let enabled_jwt = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": enabled_profile.chatgpt_user_id,
+            "chatgpt_account_id": enabled_profile.chatgpt_account_id
+        }
+    }));
+    let disabled_jwt = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-disabled-coalesce",
+            "chatgpt_account_id": ""
+        }
+    }));
+    let mismatch_jwt = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-kind-mismatch",
+            "chatgpt_account_id": "ws-kind-mismatch"
+        }
+    }));
+
+    // 含同批次重复身份（两条 enabled_jwt）与停用/空 workspace/类型不匹配记录
+    let prepared = admin
+        .prepare_import(PrepareCredentialImport {
+            default_outbound_proxy: None,
+            document: ProviderDocument::new(OpaqueProviderData::new(
+                json!({
+                    "accounts": [
+                        {"accessToken": enabled_jwt, "refreshToken": "rt-new-1"},
+                        {"accessToken": enabled_jwt, "refreshToken": "rt-new-2"},
+                        {"accessToken": disabled_jwt, "refreshToken": "rt-disabled-new"},
+                        {"accessToken": mismatch_jwt, "refreshToken": "rt-mismatch-new"}
+                    ]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )),
+        })
+        .await
+        .expect("re-import succeeds");
+
+    assert_eq!(prepared.credentials.len(), 4);
+    for duplicate in &prepared.credentials[..2] {
+        assert_ne!(duplicate.account_id.as_str(), "acct_existing_enabled");
+        let runtime = decode_prepared_oauth_credential(duplicate);
+        assert_eq!(runtime.installation_id, enabled_installation_id);
+        assert_eq!(runtime.transport, ResponsesTransport::Http);
+    }
+
+    let disabled_runtime = decode_prepared_oauth_credential(&prepared.credentials[2]);
+    assert_eq!(disabled_runtime.installation_id, disabled_installation_id);
+    assert_eq!(disabled_runtime.transport, ResponsesTransport::Http);
+
+    let mismatch_runtime = decode_prepared_oauth_credential(&prepared.credentials[3]);
+    assert_valid_v4_installation_id(&mismatch_runtime.installation_id);
+    assert_ne!(mismatch_runtime.installation_id, mismatched_installation_id);
+    assert_eq!(
+        mismatch_runtime.transport,
+        ResponsesTransport::PreferWebsocket
+    );
+    // 确认未改动原始内存库里的 api_key 凭据
+    let still_raw = PlaintextCredential::new(
+        store
+            .load_current_credential(
+                &ProviderAccountId::new("acct_existing_apikey_mismatch").unwrap(),
+            )
+            .await
+            .unwrap()
+            .credential
+            .expose_to_provider()
+            .clone(),
+    );
+    assert_eq!(
+        CodexCredentialCodec::decode(&still_raw)
+            .unwrap()
+            .installation_id,
+        mismatched_installation_id
+    );
+}
+
+#[tokio::test]
+async fn import_derives_deterministic_v4_installation_id_per_deployment_secret_and_identity() {
+    let config_a = valid_config();
+    let config_b = valid_config();
+    let bundle_a1 = provider_openai::initialize(
+        config_a.config.clone(),
+        provider_ports(),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("bundle A1");
+    // 同部署目录复用同一 identity_hmac_secret（模拟删除后重启/重新导入）
+    let bundle_a2 = provider_openai::initialize(
+        config_a.config.clone(),
+        provider_ports(),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("bundle A2");
+    // 独立部署目录拥有不同的 identity_hmac_secret
+    let bundle_b = provider_openai::initialize(
+        config_b.config.clone(),
+        provider_ports(),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("bundle B");
+
+    let import_doc = |accounts: Value| PrepareCredentialImport {
+        default_outbound_proxy: None,
+        document: ProviderDocument::new(OpaqueProviderData::new(
+            json!({ "accounts": accounts }).as_object().unwrap().clone(),
+        )),
+    };
+
+    let jwt_user1_ws1 = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-alpha",
+            "chatgpt_account_id": "ws-1"
+        }
+    }));
+    let jwt_user1_ws2 = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-alpha",
+            "chatgpt_account_id": "ws-2"
+        }
+    }));
+    let jwt_user1_none = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-alpha"
+        }
+    }));
+    let jwt_user1_empty = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-alpha",
+            "chatgpt_account_id": ""
+        }
+    }));
+    let jwt_boundary_1 = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "ab",
+            "chatgpt_account_id": "c"
+        }
+    }));
+    let jwt_boundary_2 = unsigned_test_jwt(json!({
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "a",
+            "chatgpt_account_id": "bc"
+        }
+    }));
+
+    // 1. 同一部署下删除/重复导入与同批次重复项得到完全相同的确定性 UUIDv4
+    let first = bundle_a1
+        .admin
+        .prepare_import(import_doc(json!([
+            {"accessToken": jwt_user1_ws1, "refreshToken": "rt-1"},
+            {"accessToken": jwt_user1_ws1, "refreshToken": "rt-2"},
+            {"accessToken": jwt_user1_ws2, "refreshToken": "rt-3"},
+            {"accessToken": jwt_user1_none, "refreshToken": "rt-4"},
+            {"accessToken": jwt_user1_empty, "refreshToken": "rt-5"},
+            {"accessToken": jwt_boundary_1, "refreshToken": "rt-6"},
+            {"accessToken": jwt_boundary_2, "refreshToken": "rt-7"}
+        ])))
+        .await
+        .expect("first import");
+    let second = bundle_a2
+        .admin
+        .prepare_import(import_doc(json!([
+            {"accessToken": jwt_user1_ws1, "refreshToken": "rt-after-delete"}
+        ])))
+        .await
+        .expect("re-import after delete");
+    let other_secret = bundle_b
+        .admin
+        .prepare_import(import_doc(json!([
+            {"accessToken": jwt_user1_ws1, "refreshToken": "rt-other-deploy"}
+        ])))
+        .await
+        .expect("other deployment import");
+
+    let ids: Vec<String> = first
+        .credentials
+        .iter()
+        .map(|cred| decode_prepared_oauth_credential(cred).installation_id)
+        .collect();
+    for id in &ids {
+        assert_valid_v4_installation_id(id);
+    }
+    let after_delete_id = decode_prepared_oauth_credential(&second.credentials[0]).installation_id;
+    let other_secret_id =
+        decode_prepared_oauth_credential(&other_secret.credentials[0]).installation_id;
+    assert_valid_v4_installation_id(&after_delete_id);
+    assert_valid_v4_installation_id(&other_secret_id);
+
+    // 同身份批内重复与删除后重导入一致
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[0], after_delete_id);
+    // 不同部署密钥派生结果不同
+    assert_ne!(ids[0], other_secret_id);
+    // upstream_account_id None 与 "" 归一一致
+    assert_eq!(ids[3], ids[4]);
+    // 不同 workspace、缺失 workspace 与边界拼接对均互不相同
+    assert_ne!(ids[0], ids[2]);
+    assert_ne!(ids[0], ids[3]);
+    assert_ne!(ids[5], ids[6]);
+
+    // 2. 缺失 upstream_user_id 的不透明令牌与 API Key 每次保持全新随机 UUIDv4
+    let unkeyed = bundle_a1
+        .admin
+        .prepare_import(import_doc(json!([
+            {"accessToken": "opaque-no-jwt-1", "refreshToken": "rt-o1"},
+            {"accessToken": "opaque-no-jwt-2", "refreshToken": "rt-o2"},
+            {
+                "provider": "openai",
+                "authentication_kind": "api_key",
+                "name": "key-1",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-test-1"
+            },
+            {
+                "provider": "openai",
+                "authentication_kind": "api_key",
+                "name": "key-2",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-test-1"
+            }
+        ])))
+        .await
+        .expect("unkeyed import");
+    let opaque_1 = decode_prepared_oauth_credential(&unkeyed.credentials[0]).installation_id;
+    let opaque_2 = decode_prepared_oauth_credential(&unkeyed.credentials[1]).installation_id;
+    let apikey_1 = decode_prepared_oauth_credential(&unkeyed.credentials[2]).installation_id;
+    let apikey_2 = decode_prepared_oauth_credential(&unkeyed.credentials[3]).installation_id;
+    for id in [&opaque_1, &opaque_2, &apikey_1, &apikey_2] {
+        assert_valid_v4_installation_id(id);
+    }
+    assert_ne!(opaque_1, opaque_2);
+    assert_ne!(apikey_1, apikey_2);
+}
+
+#[tokio::test]
+async fn oauth_create_preserves_existing_installation_id_and_keeps_pending_id_for_new_account() {
+    use gateway_admin::model::provider_credentials::PreparedAuthorizationCredential;
+    use provider_openai::credential::ResponsesTransport;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let existing_profile = profile("chatgpt-oauth-create-existing");
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_oauth_create_existing".to_owned(),
+            name: "existing oauth".to_owned(),
+            secret: secret("existing-oauth-at"),
+            verified_account: existing_profile.clone(),
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    store.set_oauth_transport("acct_oauth_create_existing", ResponsesTransport::Http);
+    let existing_installation_id = CodexCredentialCodec::decode(
+        &store
+            .load_current_credential(&ProviderAccountId::new("acct_oauth_create_existing").unwrap())
+            .await
+            .unwrap()
+            .credential,
+    )
+    .unwrap()
+    .installation_id;
+
+    let server = MockServer::start().await;
+    let existing_id_token = unsigned_test_jwt(json!({
+        "email": "existing@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": existing_profile.chatgpt_user_id,
+            "chatgpt_account_id": existing_profile.chatgpt_account_id
+        }
+    }));
+    let fresh_id_token = unsigned_test_jwt(json!({
+        "email": "fresh@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": "user-oauth-brand-new",
+            "chatgpt_account_id": "ws-oauth-brand-new"
+        }
+    }));
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "code=code-existing",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "new-existing-at",
+            "refresh_token": "new-existing-rt",
+            "id_token": existing_id_token
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_string_contains("code=code-fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "fresh-at",
+            "refresh_token": "fresh-rt",
+            "id_token": fresh_id_token
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let pending = Arc::new(TestOAuthPending::default());
+    let mut config = valid_config();
+    config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", server.uri());
+    let bundle = provider_openai::initialize(
+        config.config.clone(),
+        provider_ports_with(Arc::clone(&store), Arc::clone(&pending)),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("OpenAI bundle");
+    let admin = bundle.admin.clone();
+    let context = MutationContext {
+        actor: MutationActor::AdminApiKey,
+        request_id: "req-oauth-create".to_owned(),
+    };
+
+    // 1. 已有身份走 OAuth Create：保留库内既有 installation_id 与 transport
+    let started_existing = admin
+        .start_authorization(PendingAuthorizationMutation::new(
+            ProviderKind::new("openai").unwrap(),
+            AuthorizationMutationTarget::Create {
+                name: "recreate existing".to_owned(),
+            },
+            AuthorizationOwnerBinding::from_context(&context),
+        ))
+        .await
+        .expect("start existing oauth");
+    let (existing_state, existing_pending_installation_id) = {
+        let values = pending.values.lock().unwrap();
+        let (_, payload, _, _) = values
+            .get(&("openai".to_owned(), started_existing.flow_id.clone()))
+            .unwrap();
+        let doc = payload.expose_to_provider();
+        (
+            doc["state"].as_str().unwrap().to_owned(),
+            doc["installation_id"].as_str().unwrap().to_owned(),
+        )
+    };
+    let committed_existing = admin
+        .complete_authorization(CompleteAuthorization {
+            settings: None,
+            context: context.clone(),
+            flow_id: started_existing.flow_id,
+            callback_url: format!(
+                "http://127.0.0.1:1455/auth/callback?code=code-existing&state={existing_state}"
+            ),
+        })
+        .await
+        .expect("complete existing oauth");
+    let PreparedAuthorizationCredential::Create(created_existing) = committed_existing.credential
+    else {
+        panic!("expected Create credential");
+    };
+    let runtime_existing = decode_prepared_oauth_credential(&created_existing);
+    assert_ne!(existing_pending_installation_id, existing_installation_id);
+    assert_eq!(runtime_existing.installation_id, existing_installation_id);
+    assert_eq!(runtime_existing.transport, ResponsesTransport::Http);
+
+    // 2. 全新账号走 OAuth Create：继续沿用登录 URL 绑定的 pending installation_id
+    let started_fresh = admin
+        .start_authorization(PendingAuthorizationMutation::new(
+            ProviderKind::new("openai").unwrap(),
+            AuthorizationMutationTarget::Create {
+                name: "brand new oauth".to_owned(),
+            },
+            AuthorizationOwnerBinding::from_context(&context),
+        ))
+        .await
+        .expect("start fresh oauth");
+    let (fresh_state, fresh_pending_installation_id) = {
+        let values = pending.values.lock().unwrap();
+        let (_, payload, _, _) = values
+            .get(&("openai".to_owned(), started_fresh.flow_id.clone()))
+            .unwrap();
+        let doc = payload.expose_to_provider();
+        (
+            doc["state"].as_str().unwrap().to_owned(),
+            doc["installation_id"].as_str().unwrap().to_owned(),
+        )
+    };
+    let committed_fresh = admin
+        .complete_authorization(CompleteAuthorization {
+            settings: None,
+            context,
+            flow_id: started_fresh.flow_id,
+            callback_url: format!(
+                "http://127.0.0.1:1455/auth/callback?code=code-fresh&state={fresh_state}"
+            ),
+        })
+        .await
+        .expect("complete fresh oauth");
+    let PreparedAuthorizationCredential::Create(created_fresh) = committed_fresh.credential else {
+        panic!("expected Create credential");
+    };
+    let runtime_fresh = decode_prepared_oauth_credential(&created_fresh);
+    assert_eq!(runtime_fresh.installation_id, fresh_pending_installation_id);
+    assert_eq!(runtime_fresh.transport, ResponsesTransport::PreferWebsocket);
+}
+
+#[tokio::test]
+async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_paths() {
+    use gateway_admin::model::credential_file::CREDENTIAL_SCHEMA_VERSION;
+    use gateway_core::account::{NewProviderAccount, OutboundProxy};
+    use provider_openai::credential::{
+        CodexCookie, CodexCredentialData, CodexOAuthCredentialData, ResponsesTransport,
+    };
+    use secrecy::ExposeSecret;
+
+    let seed_oauth = |store: Arc<MemoryAccountStore>,
+                      id: &'static str,
+                      user_id: &'static str,
+                      ws: &'static str,
+                      access_token: String,
+                      refresh_token: Option<&'static str>,
+                      expires_at: Option<DateTime<Utc>>,
+                      next_refresh_at: Option<DateTime<Utc>>,
+                      enabled: bool,
+                      state: CredentialState,
+                      with_cookie: bool| async move {
+        let installation_id = Uuid::new_v4().to_string();
+        let cookies = if with_cookie {
+            vec![CodexCookie {
+                name: "__oailb".to_owned(),
+                value: "sticky-route".to_owned(),
+                domain: "chatgpt.com".to_owned(),
+                path: "/".to_owned(),
+                host_only: false,
+                secure: true,
+                expires_at: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        let cred = CodexCredentialCodec::encode_complete(CodexCredentialData::OAuth(
+            CodexOAuthCredentialData {
+                transport: ResponsesTransport::Http,
+                schema_version: CREDENTIAL_SCHEMA_VERSION,
+                principal: None,
+                installation_id: installation_id.clone(),
+                access_token,
+                refresh_token: refresh_token.map(str::to_owned),
+                id_token: Some("stored-id-token".to_owned()),
+                client_id: None,
+                scopes: None,
+                cookies,
+            },
+        ))
+        .unwrap();
+        let account = ProviderAccount::new(
+            ProviderAccountId::new(id).unwrap(),
+            ProviderKind::new("openai").unwrap(),
+            id.to_owned(),
+            Some(user_id.to_owned()),
+            "oauth".to_owned(),
+            CredentialRevision::new(1).unwrap(),
+            expires_at.map(SystemTime::from),
+        )
+        .with_profile(None, Some(ws.to_owned()), None)
+        .with_account_facts(enabled, state, QuotaState::unknown(), None, None)
+        .with_refresh_schedule(
+            refresh_token.is_some(),
+            next_refresh_at.map(SystemTime::from),
+        );
+        store
+            .create_account(NewProviderAccount {
+                account,
+                credential: cred,
+                model_access: None,
+            })
+            .await
+            .unwrap();
+        installation_id
+    };
+
+    let jwt_with_times = |user_id: &str, ws: &str, iat: Option<i64>, exp: Option<i64>| {
+        let mut payload = json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_user_id": user_id,
+                "chatgpt_account_id": ws
+            }
+        });
+        if let Some(iat) = iat {
+            payload["iat"] = json!(iat);
+        }
+        if let Some(exp) = exp {
+            payload["exp"] = json!(exp);
+        }
+        unsigned_test_jwt(payload)
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let stored_exp = Utc.timestamp_opt(2_000_000_800, 0).single().unwrap();
+    let stored_next_refresh = Utc.timestamp_opt(2_000_000_400, 0).single().unwrap();
+
+    // 1. 健康启用账号（iat=2000，含 Http + cookie + stored_exp）
+    let stored_healthy_at = jwt_with_times(
+        "user-guard-healthy",
+        "ws-1",
+        Some(2000),
+        Some(stored_exp.timestamp()),
+    );
+    let healthy_install_id = seed_oauth(
+        Arc::clone(&store),
+        "acct_guard_healthy",
+        "user-guard-healthy",
+        "ws-1",
+        stored_healthy_at.clone(),
+        Some("rt-stored-newer"),
+        Some(stored_exp),
+        Some(stored_next_refresh),
+        true,
+        CredentialState::Ready,
+        true,
+    )
+    .await;
+
+    // 2. 仅有 exp（无 iat）的健康账号
+    let exp_only_install_id = seed_oauth(
+        Arc::clone(&store),
+        "acct_guard_exp_only",
+        "user-guard-exp-only",
+        "ws-1",
+        jwt_with_times("user-guard-exp-only", "ws-1", None, Some(2_000_000_500)),
+        Some("rt-exp-stored"),
+        Some(Utc.timestamp_opt(2_000_000_500, 0).single().unwrap()),
+        None,
+        true,
+        CredentialState::Ready,
+        false,
+    )
+    .await;
+
+    // 3. 已失效（Expired）、已停用（enabled=false）、无 RT（has_refresh_token=false）账号：均允许旧令牌恢复
+    let expired_install_id = seed_oauth(
+        Arc::clone(&store),
+        "acct_guard_expired",
+        "user-guard-expired",
+        "ws-1",
+        jwt_with_times(
+            "user-guard-expired",
+            "ws-1",
+            Some(2000),
+            Some(2_000_000_800),
+        ),
+        Some("rt-dead"),
+        None,
+        None,
+        true,
+        CredentialState::Expired,
+        false,
+    )
+    .await;
+    let disabled_install_id = seed_oauth(
+        Arc::clone(&store),
+        "acct_guard_disabled",
+        "user-guard-disabled",
+        "ws-1",
+        jwt_with_times(
+            "user-guard-disabled",
+            "ws-1",
+            Some(2000),
+            Some(2_000_000_800),
+        ),
+        Some("rt-disabled-stored"),
+        None,
+        None,
+        false,
+        CredentialState::Ready,
+        false,
+    )
+    .await;
+    let no_rt_install_id = seed_oauth(
+        Arc::clone(&store),
+        "acct_guard_no_rt",
+        "user-guard-no-rt",
+        "ws-1",
+        jwt_with_times("user-guard-no-rt", "ws-1", Some(2000), Some(2_000_000_800)),
+        None,
+        None,
+        None,
+        true,
+        CredentialState::Ready,
+        false,
+    )
+    .await;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/v1/user-auth-credential/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "email": "pat@example.com",
+            "chatgpt_user_id": "user-guard-healthy",
+            "chatgpt_account_id": "ws-1",
+            "chatgpt_plan_type": "team",
+            "chatgpt_account_is_fedramp": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut config = valid_config();
+    config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", server.uri());
+    let bundle = provider_openai::initialize(
+        config.config.clone(),
+        provider_ports_with(Arc::clone(&store), Arc::new(TestOAuthPending::default())),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("OpenAI bundle");
+    let admin = bundle.admin.clone();
+
+    let import_one = |doc: Value| PrepareCredentialImport {
+        default_outbound_proxy: None,
+        document: ProviderDocument::new(OpaqueProviderData::new(doc.as_object().unwrap().clone())),
+    };
+
+    // (a) 健康账号：incoming iat < stored iat 且 RT 不同 -> 拒绝 Conflict
+    let stale_err = admin
+        .prepare_import(import_one(json!({
+            "accessToken": jwt_with_times("user-guard-healthy", "ws-1", Some(1000), Some(2_000_000_100)),
+            "refreshToken": "rt-older"
+        })))
+        .await
+        .expect_err("stale import must be rejected");
+    assert_eq!(stale_err.kind(), ProviderAdminErrorKind::Conflict);
+    assert_eq!(
+        stale_err.public_message(),
+        Some(
+            "导入令牌早于 CPR 当前令牌，已拒绝覆盖以保护较新的 RT（如需强制恢复请先停用或重新授权）"
+        )
+    );
+
+    // (b) 健康账号：incoming RT == stored RT（即使入参 AT 更旧）-> 放行并完整保留库内令牌/Cookie/到期/刷新计划，同时应用新名称与代理
+    let proxy = OutboundProxy::parse("http://127.0.0.1:18080").unwrap();
+    let same_rt_prepared = admin
+        .prepare_import(PrepareCredentialImport {
+            default_outbound_proxy: Some(proxy.clone()),
+            document: ProviderDocument::new(OpaqueProviderData::new(
+                json!({
+                    "name": "updated-label",
+                    "accessToken": jwt_with_times("user-guard-healthy", "ws-1", Some(1000), Some(2_000_000_100)),
+                    "refreshToken": "rt-stored-newer"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )),
+        })
+        .await
+        .expect("same RT import keeps stored secret");
+    let same_rt_cred = &same_rt_prepared.credentials[0];
+    assert_eq!(same_rt_cred.name, "updated-label");
+    assert_eq!(same_rt_cred.outbound_proxy.as_ref(), Some(&proxy));
+    assert_eq!(same_rt_cred.access_token_expires_at, Some(stored_exp));
+    assert_eq!(same_rt_cred.next_refresh_at, Some(stored_next_refresh));
+    let same_rt_runtime = decode_prepared_oauth_credential(same_rt_cred);
+    assert_eq!(same_rt_runtime.installation_id, healthy_install_id);
+    assert_eq!(same_rt_runtime.transport, ResponsesTransport::Http);
+    assert_eq!(same_rt_runtime.cookies.len(), 1);
+    assert_eq!(same_rt_runtime.cookies[0].name, "__oailb");
+    let same_rt_oauth = same_rt_runtime.authentication.oauth().unwrap();
+    assert_eq!(
+        same_rt_oauth.access_token.expose_secret(),
+        stored_healthy_at
+    );
+    assert_eq!(
+        same_rt_oauth
+            .id_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("stored-id-token")
+    );
+
+    // (c) 健康账号：incoming iat == stored iat 与 iat > stored iat（不同 RT）均放行并保留 installation_id + transport
+    for (iat, rt) in [(2000, "rt-equal-iat"), (3000, "rt-newer-iat")] {
+        let allowed = admin
+            .prepare_import(import_one(json!({
+                "accessToken": jwt_with_times("user-guard-healthy", "ws-1", Some(iat), Some(2_000_001_000)),
+                "refreshToken": rt
+            })))
+            .await
+            .expect("equal or newer iat allowed");
+        let runtime = decode_prepared_oauth_credential(&allowed.credentials[0]);
+        assert_eq!(runtime.installation_id, healthy_install_id);
+        assert_eq!(runtime.transport, ResponsesTransport::Http);
+        assert_eq!(
+            runtime
+                .authentication
+                .oauth()
+                .unwrap()
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some(rt)
+        );
+    }
+
+    // (d) 缺少 iat 时成对回退比较 exp
+    let stale_exp_err = admin
+        .prepare_import(import_one(json!({
+            "accessToken": jwt_with_times("user-guard-exp-only", "ws-1", None, Some(2_000_000_100)),
+            "refreshToken": "rt-exp-older"
+        })))
+        .await
+        .expect_err("older exp must be rejected when iat is absent");
+    assert_eq!(stale_exp_err.kind(), ProviderAdminErrorKind::Conflict);
+    let newer_exp = admin
+        .prepare_import(import_one(json!({
+            "accessToken": jwt_with_times("user-guard-exp-only", "ws-1", None, Some(2_000_000_900)),
+            "refreshToken": "rt-exp-newer"
+        })))
+        .await
+        .expect("newer exp allowed");
+    assert_eq!(
+        decode_prepared_oauth_credential(&newer_exp.credentials[0]).installation_id,
+        exp_only_install_id
+    );
+
+    // (e) 双方既无成对 iat 又无成对 exp 时不误拦（打 warn 放行）
+    let uncomparable = admin
+        .prepare_import(import_one(json!({
+            "accessToken": jwt_with_times("user-guard-exp-only", "ws-1", Some(1000), None),
+            "refreshToken": "rt-uncomparable"
+        })))
+        .await
+        .expect("uncomparable claims must not cross-compare iat vs exp");
+    assert_eq!(
+        decode_prepared_oauth_credential(&uncomparable.credentials[0]).installation_id,
+        exp_only_install_id
+    );
+
+    // (f) Expired / 已停用 / 无 RT 账号允许较旧令牌覆盖恢复，并仍保留 installation_id 与 transport
+    for (user_id, expected_install_id) in [
+        ("user-guard-expired", expired_install_id),
+        ("user-guard-disabled", disabled_install_id),
+        ("user-guard-no-rt", no_rt_install_id),
+    ] {
+        let recovered = admin
+            .prepare_import(import_one(json!({
+                "accessToken": jwt_with_times(user_id, "ws-1", Some(1000), Some(2_000_000_100)),
+                "refreshToken": "rt-recovery"
+            })))
+            .await
+            .expect("non-ready, disabled, or no-RT account must allow recovery import");
+        let runtime = decode_prepared_oauth_credential(&recovered.credentials[0]);
+        assert_eq!(runtime.installation_id, expected_install_id);
+        assert_eq!(runtime.transport, ResponsesTransport::Http);
+    }
+
+    // (g) at- PAT 导入不受 OAuth RT 旧令牌保护拦截，且仍保留 installation_id 与 transport
+    let pat_imported = admin
+        .prepare_import(import_one(json!({
+            "accessToken": "at-guard-bypass-token"
+        })))
+        .await
+        .expect("PAT import bypasses OAuth stale-token guard");
+    let pat_runtime = decode_prepared_oauth_credential(&pat_imported.credentials[0]);
+    assert_eq!(pat_runtime.installation_id, healthy_install_id);
+    assert_eq!(pat_runtime.transport, ResponsesTransport::Http);
+}

@@ -1272,3 +1272,312 @@ async fn scheduled_refresh_rechecks_revision_after_acquiring_the_lease() {
         Some("rt-another-refresh")
     );
 }
+
+#[tokio::test]
+async fn scheduled_refresh_marks_account_expired_immediately_on_401_terminal_refresh_code() {
+    for code in [
+        "refresh_token_reused",
+        "refresh_token_invalidated",
+        "refresh_token_expired",
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": {
+                    "message": format!("upstream {code}"),
+                    "type": "invalid_request_error",
+                    "code": code
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let service = CodexCredentialRefreshService::new(
+            store.repository(),
+            Arc::new(OpenAiTokenClient::new(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("test HTTP client"),
+                TokenClientConfig {
+                    client_id: "test-public-client".to_owned(),
+                    token_endpoint: format!("{}/oauth/token", server.uri()),
+                },
+                provider_openai::profile::CodexWireProfileState::new(Default::default()),
+                crate::support::runtime_policy(),
+            )),
+            Arc::new(RefreshLeases::default()),
+            Arc::new(RefreshCredentialState),
+            policy,
+            Arc::new(crate::RecordingDiagnostics::default()),
+        );
+        let account_id = format!("acct_401_{code}");
+        // AT 尚在 2 小时恢复窗口内，明确 401 终态码仍应立即置 Expired 停止重试
+        let expires_at = SystemTime::now()
+            .checked_add(Duration::from_secs(60))
+            .expect("test expiry");
+        seed_refreshable_account(&store, &account_id, expires_at, None).await;
+
+        let outcomes = service.refresh_due().await.expect("refresh cycle");
+        assert!(matches!(
+            outcomes.as_slice(),
+            [CodexCredentialRefreshOutcome::Invalidated { account_id: id }] if id == &account_id
+        ));
+        let account = store.account(&account_id).expect("invalidated account");
+        assert_eq!(account.credential_state(), CredentialState::Expired);
+        assert!(
+            service
+                .refresh_due()
+                .await
+                .expect("follow-up cycle must not retry")
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduled_refresh_rescues_rotated_tokens_on_concurrent_revision_bump_with_same_rt() {
+    use provider_openai::credential::CodexCookie;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
+    let account_id = "acct_cas_rescue";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() + Duration::from_secs(60),
+        None,
+    )
+    .await;
+
+    // 模拟刷新在途期间并发写入（如 Set-Cookie）推进了 revision，但 RT 仍是刚被上游消耗的旧值
+    // count == 1 为取锁后的预校验，count == 2 为令牌轮换返回后的首次写回加载
+    store.on_credential_load(Arc::new(|store, id, count| {
+        let id = id.clone();
+        Box::pin(async move {
+            if count == 2 {
+                let current = store.load_current_credential(&id).await?;
+                let mut data = CodexCredentialCodec::decode_complete(&current.credential)
+                    .expect("decode current");
+                data.cookies_mut()
+                    .expect("oauth cookies")
+                    .push(CodexCookie {
+                        name: "__cf_bm".to_owned(),
+                        value: "fresh-cookie".to_owned(),
+                        domain: "chatgpt.com".to_owned(),
+                        path: "/".to_owned(),
+                        host_only: false,
+                        secure: true,
+                        expires_at: None,
+                    });
+                let encoded = CodexCredentialCodec::encode_complete(data).expect("encode");
+                let update = gateway_core::account::CredentialCasUpdate::new(
+                    id.clone(),
+                    current.account.revision(),
+                    gateway_core::account::ProviderAccountUpdate {
+                        account_id: id,
+                        name: current.account.name().to_owned(),
+                        email: current.account.email().map(str::to_owned),
+                        plan_type: current.account.plan_type().map(str::to_owned),
+                    },
+                    encoded,
+                    current.account.has_refresh_token(),
+                    current.account.access_token_expires_at(),
+                    current.account.next_refresh_at(),
+                )
+                .expect("cookie CAS update")
+                .preserving_profile();
+                assert!(matches!(
+                    store.compare_and_swap_credential(update).await?,
+                    gateway_core::account::CredentialCasOutcome::Updated(_)
+                ));
+            }
+            Ok(())
+        })
+    }));
+
+    let refresher = Arc::new(SingleUseRefresher {
+        calls: AtomicUsize::new(0),
+        response: Mutex::new(Some(TokenPair {
+            access_token: Some("rotated-at-rescued".to_owned()),
+            refresh_token: Some("rotated-rt-rescued".to_owned()),
+            id_token: None,
+        })),
+    });
+    let service = refresh_service(&store, Arc::clone(&refresher), policy);
+
+    let outcomes = service.refresh_due().await.expect("refresh cycle");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed {
+            account_id: id,
+            credential_revision: 3,
+        }] if id == account_id
+    ));
+    assert_eq!(refresher.calls(), 1);
+    let after = store.account(account_id).expect("rescued account");
+    let loaded = store
+        .load_current_credential(after.id())
+        .await
+        .expect("rescued credential");
+    let runtime = CodexCredentialCodec::decode(&loaded.credential).expect("runtime");
+    let oauth = runtime.authentication.oauth().expect("oauth");
+    assert_eq!(oauth.access_token.expose_secret(), "rotated-at-rescued");
+    assert_eq!(
+        oauth
+            .refresh_token
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("rotated-rt-rescued")
+    );
+    // 并发写入的 Cookie 必须保留，不被补写覆盖丢失
+    assert_eq!(runtime.cookies.len(), 1);
+    assert_eq!(runtime.cookies[0].name, "__cf_bm");
+}
+
+#[tokio::test]
+async fn scheduled_refresh_returns_stale_when_concurrent_write_already_replaced_rt() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
+    let account_id = "acct_cas_newer_rt";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() + Duration::from_secs(60),
+        None,
+    )
+    .await;
+
+    // 模拟并发重授权/新导入已将 RT 替换为全新令牌，补写必须放弃避免覆盖更新的 RT
+    store.on_credential_load(Arc::new(|store, id, count| {
+        let id = id.clone();
+        Box::pin(async move {
+            if count == 2 {
+                let current = store.load_current_credential(&id).await?;
+                let mut data = CodexCredentialCodec::decode_complete(&current.credential)
+                    .expect("decode current");
+                let oauth = data.oauth_mut().expect("oauth");
+                oauth.access_token = "already-newer-at".to_owned();
+                oauth.refresh_token = Some("already-newer-rt".to_owned());
+                let encoded = CodexCredentialCodec::encode_complete(data).expect("encode");
+                let update = gateway_core::account::CredentialCasUpdate::new(
+                    id.clone(),
+                    current.account.revision(),
+                    gateway_core::account::ProviderAccountUpdate {
+                        account_id: id,
+                        name: current.account.name().to_owned(),
+                        email: current.account.email().map(str::to_owned),
+                        plan_type: current.account.plan_type().map(str::to_owned),
+                    },
+                    encoded,
+                    true,
+                    current.account.access_token_expires_at(),
+                    current.account.next_refresh_at(),
+                )
+                .expect("concurrent RT replacement update")
+                .preserving_profile();
+                assert!(matches!(
+                    store.compare_and_swap_credential(update).await?,
+                    gateway_core::account::CredentialCasOutcome::Updated(_)
+                ));
+            }
+            Ok(())
+        })
+    }));
+
+    let refresher = Arc::new(SingleUseRefresher {
+        calls: AtomicUsize::new(0),
+        response: Mutex::new(Some(TokenPair {
+            access_token: Some("stale-refresh-at".to_owned()),
+            refresh_token: Some("stale-refresh-rt".to_owned()),
+            id_token: None,
+        })),
+    });
+    let service = refresh_service(&store, refresher, policy);
+
+    let outcomes = service.refresh_due().await.expect("refresh cycle");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Stale { account_id: id }] if id == account_id
+    ));
+    let loaded = store
+        .load_current_credential(&ProviderAccountId::new(account_id).unwrap())
+        .await
+        .expect("stored credential");
+    let runtime = CodexCredentialCodec::decode(&loaded.credential).expect("runtime");
+    let oauth = runtime.authentication.oauth().expect("oauth");
+    assert_eq!(oauth.access_token.expose_secret(), "already-newer-at");
+    assert_eq!(
+        oauth
+            .refresh_token
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("already-newer-rt")
+    );
+}
+
+#[tokio::test]
+async fn scheduled_refresh_stops_after_bounded_cas_rescue_retries() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let policy = MutableRuntimePolicy::new(Duration::from_secs(5 * 60));
+    let account_id = "acct_cas_exhausted";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() + Duration::from_secs(60),
+        None,
+    )
+    .await;
+
+    // 轮换返回后每次加载前都推进 revision（RT 不变），验证补写严格有界（1 初始 + 2 重试）后返回 Stale
+    store.on_credential_load(Arc::new(|store, id, count| {
+        let id = id.clone();
+        Box::pin(async move {
+            if count >= 2 {
+                let current = store.load_current_credential(&id).await?;
+                let update = gateway_core::account::CredentialCasUpdate::new(
+                    id.clone(),
+                    current.account.revision(),
+                    gateway_core::account::ProviderAccountUpdate {
+                        account_id: id,
+                        name: current.account.name().to_owned(),
+                        email: current.account.email().map(str::to_owned),
+                        plan_type: current.account.plan_type().map(str::to_owned),
+                    },
+                    current.credential,
+                    current.account.has_refresh_token(),
+                    current.account.access_token_expires_at(),
+                    current.account.next_refresh_at(),
+                )
+                .expect("bump revision update")
+                .preserving_profile();
+                assert!(matches!(
+                    store.compare_and_swap_credential(update).await?,
+                    gateway_core::account::CredentialCasOutcome::Updated(_)
+                ));
+            }
+            Ok(())
+        })
+    }));
+
+    let refresher = Arc::new(SingleUseRefresher {
+        calls: AtomicUsize::new(0),
+        response: Mutex::new(Some(TokenPair {
+            access_token: Some("lost-at".to_owned()),
+            refresh_token: Some("lost-rt".to_owned()),
+            id_token: None,
+        })),
+    });
+    let service = refresh_service(&store, refresher, policy);
+
+    let outcomes = service.refresh_due().await.expect("refresh cycle");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Stale { account_id: id }] if id == account_id
+    ));
+    // 1 次预校验 + 1 次初始尝试 + 2 次补写重试 = 4 次 load_credential
+    assert_eq!(store.credential_loads(), 4);
+}

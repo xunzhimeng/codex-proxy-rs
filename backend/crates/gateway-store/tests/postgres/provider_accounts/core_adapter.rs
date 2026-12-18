@@ -502,3 +502,85 @@ async fn cookie_cas_carries_confirmed_catalog_only_for_the_same_account_revision
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn find_account_by_upstream_identity_empty_user_does_not_use_database() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://test:test@localhost/test")
+        .expect("lazy database pool");
+    pool.close().await;
+    let repository = PgProviderAccountRepository::new(pool);
+    let provider = ProviderKind::new("openai").expect("provider kind");
+
+    assert!(
+        repository
+            .find_account_by_upstream_identity(&provider, "", None)
+            .await
+            .expect("empty upstream_user_id returns None without DB")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn find_account_by_upstream_identity_matches_disabled_and_coalesced_workspace() {
+    let Some(database) = TestDatabase::create("find_by_upstream_identity").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let mut disabled = account("acct_identity_disabled", "identity-disabled");
+    disabled.enabled = false;
+    disabled.upstream_user_id = Some("user-coalesce".to_owned());
+    disabled.upstream_account_id = None;
+
+    let mut with_workspace = account("acct_identity_ws", "identity-ws");
+    with_workspace.upstream_user_id = Some("user-coalesce".to_owned());
+    with_workspace.upstream_account_id = Some("ws-1".to_owned());
+
+    let mut other_provider = account("acct_identity_xai", "identity-xai");
+    other_provider.provider_kind = "xai".to_owned();
+    other_provider.upstream_user_id = Some("user-coalesce".to_owned());
+    other_provider.upstream_account_id = Some("ws-1".to_owned());
+
+    for fixture in [disabled, with_workspace, other_provider] {
+        repository
+            .insert_provider_account(fixture)
+            .await
+            .expect("seed upstream identity fixture");
+    }
+
+    let openai = ProviderKind::new("openai").expect("openai");
+    let xai = ProviderKind::new("xai").expect("xai");
+
+    // None 与 Some("") 按 coalesce(upstream_account_id, '') 语义等价，且命中已停用账号
+    for workspace in [None, Some("")] {
+        let found = repository
+            .find_account_by_upstream_identity(&openai, "user-coalesce", workspace)
+            .await
+            .expect("find disabled account")
+            .expect("matching disabled account");
+        assert_eq!(found.id().as_str(), "acct_identity_disabled");
+        assert!(!found.enabled());
+    }
+    let found_ws = repository
+        .find_account_by_upstream_identity(&openai, "user-coalesce", Some("ws-1"))
+        .await
+        .expect("find workspace account")
+        .expect("matching workspace account");
+    assert_eq!(found_ws.id().as_str(), "acct_identity_ws");
+
+    let found_xai = repository
+        .find_account_by_upstream_identity(&xai, "user-coalesce", Some("ws-1"))
+        .await
+        .expect("find xai account")
+        .expect("matching xai account");
+    assert_eq!(found_xai.id().as_str(), "acct_identity_xai");
+
+    assert!(
+        repository
+            .find_account_by_upstream_identity(&openai, "user-coalesce", Some("ws-missing"))
+            .await
+            .expect("missing workspace")
+            .is_none()
+    );
+    database.close().await;
+}

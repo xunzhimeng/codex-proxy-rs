@@ -106,6 +106,24 @@ pub trait ProviderAccountStore: Send + Sync {
         account: &ProviderAccountId,
     ) -> Result<Option<ProviderAccount>, StoreError>;
 
+    /// 按上游唯一身份查找既有账号（含已停用账号），语义对齐持久化唯一键
+    async fn find_account_by_upstream_identity(
+        &self,
+        provider: &ProviderKind,
+        upstream_user_id: &str,
+        upstream_account_id: Option<&str>,
+    ) -> Result<Option<ProviderAccount>, StoreError> {
+        if upstream_user_id.is_empty() {
+            return Ok(None);
+        }
+        let target_account_id = upstream_account_id.unwrap_or_default();
+        Ok(self.list_accounts().await?.into_iter().find(|account| {
+            account.provider() == provider
+                && account.upstream_user_id() == Some(upstream_user_id)
+                && account.upstream_account_id().unwrap_or_default() == target_account_id
+        }))
+    }
+
     async fn list_accounts(&self) -> Result<Vec<ProviderAccount>, StoreError>;
 
     /// 额度维护可包含停用账号，请求调度只读取已启用账号

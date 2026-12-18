@@ -30,7 +30,7 @@ pub(crate) use affinity::{
 };
 pub(crate) use eligibility::CodexSelectionModel;
 pub(crate) use oauth::oauth_owner_ref;
-pub(crate) use types::parse_access_token_expiration;
+pub(crate) use types::{parse_access_token_expiration, parse_access_token_issued_at};
 
 pub(crate) use crate::CODEX_AUTHENTICATION_KIND_API_KEY;
 

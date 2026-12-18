@@ -132,6 +132,16 @@ pub(crate) fn parse_access_token_expiration(jwt: &str) -> Option<DateTime<Utc>> 
         .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
 }
 
+/// 从 access token JWT payload 读取签发时刻 `iat`（不校验签名）
+///
+/// 仅用于重导入时比较新旧令牌时间顺序，避免旧令牌覆盖库内已轮换的较新凭据
+pub(crate) fn parse_access_token_issued_at(jwt: &str) -> Option<DateTime<Utc>> {
+    let claims = decode_jwt_payload::<StandardJwtClaims>(jwt).ok()?;
+    claims
+        .iat
+        .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
+}
+
 #[derive(Deserialize)]
 struct IdClaims {
     #[serde(default)]
@@ -144,6 +154,8 @@ struct IdClaims {
 
 #[derive(Deserialize)]
 struct StandardJwtClaims {
+    #[serde(default)]
+    iat: Option<i64>,
     #[serde(default)]
     exp: Option<i64>,
 }

@@ -28,6 +28,7 @@ use super::token_client::{
     OpenAiTokenClient, PersonalAccessTokenError, RefreshFailure, TokenRefresher,
 };
 use super::types::{CodexAccountProfile, CodexOAuthMetadata, CodexOAuthSecret};
+use crate::transport::session::CodexSessionIdentity;
 
 const PROVIDER_NAME: &str = "openai";
 
@@ -272,6 +273,7 @@ pub struct CodexCredentialAdmin;
 pub struct CodexCredentialAdminService {
     refresher: Arc<dyn TokenRefresher>,
     personal_access_token_client: Option<Arc<OpenAiTokenClient>>,
+    installation_identity: Option<CodexSessionIdentity>,
     leases: Arc<dyn ProviderLeasePort>,
     runtime_policy: Arc<dyn ProviderRuntimePolicyPort>,
     diagnostics: Arc<dyn gateway_core::diagnostics::OperationalDiagnostics>,
@@ -285,6 +287,10 @@ impl fmt::Debug for CodexCredentialAdminService {
             .field(
                 "personal_access_token_client",
                 &self.personal_access_token_client.is_some(),
+            )
+            .field(
+                "installation_identity",
+                &self.installation_identity.is_some(),
             )
             .field("leases", &"ProviderLeasePort")
             .field("runtime_policy", &"ProviderRuntimePolicyPort")
@@ -302,6 +308,7 @@ impl CodexCredentialAdminService {
         Self {
             refresher,
             personal_access_token_client: None,
+            installation_identity: None,
             leases,
             runtime_policy,
             diagnostics,
@@ -313,6 +320,30 @@ impl CodexCredentialAdminService {
     pub fn with_personal_access_token_client(mut self, client: Arc<OpenAiTokenClient>) -> Self {
         self.personal_access_token_client = Some(client);
         self
+    }
+
+    /// 在生产组装时注入部署级身份密钥，使文档导入按上游账号身份稳定派生安装标识
+    #[must_use]
+    pub(crate) fn with_installation_identity(mut self, identity: CodexSessionIdentity) -> Self {
+        self.installation_identity = Some(identity);
+        self
+    }
+
+    pub(super) fn installation_id_for_metadata(&self, metadata: &CodexOAuthMetadata) -> String {
+        match (
+            self.installation_identity.as_ref(),
+            metadata
+                .chatgpt_user_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty()),
+        ) {
+            (Some(identity), Some(upstream_user_id)) => identity.derive_account_installation_id(
+                PROVIDER_NAME,
+                upstream_user_id,
+                metadata.chatgpt_account_id.as_deref(),
+            ),
+            _ => uuid::Uuid::new_v4().to_string(),
+        }
     }
 
     fn record_recovery_log(
