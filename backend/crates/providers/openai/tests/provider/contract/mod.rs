@@ -8429,11 +8429,17 @@ async fn failed_child_after_migration_does_not_restore_the_old_session_account()
         drop(stream);
     }
     create_account(&store, "acct_subagent_b").await;
+    // 停用原账号触发真实永久根迁移（临时 Busy 按 P0-2 仅作临时溢出而不改绑根会话）
+    let primary_id = ProviderAccountId::new("acct_subagent_a").expect("account ID");
+    store
+        .set_enabled(&primary_id, false)
+        .await
+        .expect("disable primary");
     leases
         .busy_accounts
         .lock()
         .expect("busy accounts")
-        .insert(ProviderAccountId::new("acct_subagent_a").expect("account ID"));
+        .insert(primary_id.clone());
     drop(
         provider
             .clone()
@@ -8474,6 +8480,10 @@ async fn failed_child_after_migration_does_not_restore_the_old_session_account()
     };
     assert_eq!(error.upstream_status(), Some(500));
     drop(child);
+    store
+        .set_enabled(&primary_id, true)
+        .await
+        .expect("re-enable primary");
     leases.busy_accounts.lock().expect("busy accounts").clear();
     for thread in [None, Some("child")] {
         let stream = Arc::clone(&provider)

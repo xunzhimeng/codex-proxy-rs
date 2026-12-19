@@ -1098,6 +1098,11 @@ async fn descendant_live_creation_waits_and_follows_root_account_migration() {
             .is_err()
     );
     assert!(upstream.received_requests().await.unwrap().is_empty());
+    // 停用原账号触发真实永久根迁移（临时 Busy 按 P0-2 仅作临时溢出而不改绑根会话）
+    store
+        .set_enabled(&ProviderAccountId::new(ACCOUNT).unwrap(), false)
+        .await
+        .unwrap();
     drop(
         provider
             .clone()

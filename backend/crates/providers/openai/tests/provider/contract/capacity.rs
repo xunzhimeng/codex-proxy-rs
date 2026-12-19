@@ -80,6 +80,8 @@ async fn queued_root_and_new_child_both_observe_the_same_account_capacity() {
     drop(root);
 
     create_account(&store, "acct_subagent_b").await;
+    // 降权备选账号以保留 Strict 无同权替代时的根/子排队语义（避免被 P0-2 同权溢出接管）
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(50).unwrap());
     leases
         .busy_accounts
         .lock()

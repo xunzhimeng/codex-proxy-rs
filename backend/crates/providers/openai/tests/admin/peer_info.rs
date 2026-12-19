@@ -1044,6 +1044,7 @@ async fn peer_key_limits_set_default_capacity_and_lease_without_model_or_pool_di
             .capacity()
             .unwrap();
         assert_eq!(capacity.total_slots(), u64::from(expected));
+        // 未预热账号在冷启动首阶段（0–30s）的租约上限被软限压至 min(configured, 2)
         assert_eq!(
             bundle
                 .leases
@@ -1054,7 +1055,7 @@ async fn peer_key_limits_set_default_capacity_and_lease_without_model_or_pool_di
                 .unwrap()
                 .max_concurrent()
                 .get(),
-            expected
+            expected.min(2)
         );
         while let Some(event) = stream.next().await {
             event.unwrap();

@@ -313,6 +313,8 @@ async fn strict_cache_preference_waits_and_preserves_binding_on_rejected_waits()
             };
             drop(select().await.unwrap());
             create_account(&store, "acct_subagent_b").await;
+            // 降权备选账号以保留 Strict 无同权替代时的排队语义（避免被 P0-2 同权溢出接管）
+            store.set_scheduling("acct_subagent_b", None, AccountWeight::new(50).unwrap());
             let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
             leases.busy_accounts.lock().unwrap().insert(primary.clone());
 

@@ -154,7 +154,31 @@ async fn claude_sessions_keep_accounts_across_identity_formats_and_isolate_clien
 
 #[tokio::test]
 async fn messages_strict_affinity_does_not_send_to_an_idle_alternate_when_bound_account_is_busy() {
-    let (server, provider, affinity, leases) = fixture().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(MESSAGES_SSE, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_affinity_switch_a", "acct_affinity_switch_b"] {
+        store
+            .seed_api_key_for_protocol(
+                id,
+                server.uri(),
+                ResponsesTransport::Http,
+                ApiKeyProtocol::Messages,
+            )
+            .await;
+    }
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
     let request = || planned_request("openai", operation(Some(SESSION), json!("user")));
     let first = provider
         .clone()
@@ -163,6 +187,13 @@ async fn messages_strict_affinity_does_not_send_to_an_idle_alternate_when_bound_
         .unwrap();
     let bound = first.metadata().provider_account_id().clone();
     drop(first);
+    // 降权非绑定备选账号以保留 Strict 无同权替代时的排队语义（避免被 P0-2 同权溢出接管）
+    let other = if bound.as_str() == "acct_affinity_switch_a" {
+        "acct_affinity_switch_b"
+    } else {
+        "acct_affinity_switch_a"
+    };
+    store.set_scheduling(other, None, AccountWeight::new(50).unwrap());
     leases.busy_accounts.lock().unwrap().insert(bound.clone());
     let context = attempt("key_openai_contract");
     let cancellation = context.cancellation().clone();
