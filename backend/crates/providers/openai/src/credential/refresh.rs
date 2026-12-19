@@ -26,7 +26,9 @@ use thiserror::Error;
 use super::codec::{CodexRuntimeAuthentication, CodexRuntimeCredential};
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
-use super::token_client::{RefreshFailure, RefreshUpstreamFailure, TokenPair, TokenRefresher};
+use super::token_client::{
+    RefreshFailure, RefreshReason, RefreshUpstreamFailure, TokenPair, TokenRefresher,
+};
 use super::types::CodexOAuthSecret;
 
 const PROVIDER_NAME: &str = "openai";
@@ -324,6 +326,7 @@ impl CodexCredentialRefreshService {
                     secret,
                 },
                 policy,
+                RefreshReason::UnauthorizedRecovery,
             )
             .await?;
         Ok(Some(outcome))
@@ -347,11 +350,17 @@ impl CodexCredentialRefreshService {
         let candidates = due.into_iter().take_while(|_| !cancellation.is_cancelled());
         let refreshed = stream::iter(candidates.map(|credential| async move {
             let account_id = credential.account.id().to_string();
+            let reason = if credential.account.access_token_expires_at().is_some() {
+                RefreshReason::ProactiveExpiry
+            } else {
+                RefreshReason::Scheduled
+            };
             let snapshot =
                 gateway_core::account::AccountHistorySnapshot::from_account(&credential.account);
             (
                 account_id,
-                self.refresh_one_with_policy(credential, policy).await,
+                self.refresh_one_with_policy(credential, policy, reason)
+                    .await,
                 snapshot,
             )
         }))
@@ -389,6 +398,7 @@ impl CodexCredentialRefreshService {
         &self,
         due: DueCodexCredential,
         policy: ProviderRefreshPolicy,
+        reason: RefreshReason,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
         let account_id = due.account.id().to_string();
         let recovery_window_exhausted = refresh_recovery_window_exhausted(
@@ -435,7 +445,11 @@ impl CodexCredentialRefreshService {
         let observed_at = SystemTime::now();
         let refresh_result = self
             .refresher
-            .refresh_with_proxy(refresh_token.expose_secret(), due.account.outbound_proxy())
+            .refresh_with_proxy_and_reason(
+                refresh_token.expose_secret(),
+                due.account.outbound_proxy(),
+                reason,
+            )
             .await;
         if let Err(failure) = &refresh_result {
             super::diagnostics::record_refresh_failure(

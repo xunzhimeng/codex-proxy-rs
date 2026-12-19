@@ -901,7 +901,7 @@ mod errors {
             (
                 400,
                 "INVALID_GRANT",
-                Kind::BadGateway,
+                Kind::Invalid,
                 "刷新令牌无效，请重新授权",
             ),
             (
@@ -939,6 +939,10 @@ mod errors {
             assert_eq!(error.public_message(), Some(expected_message));
             assert!(!format!("{error:?} {error}").contains("raw-secret-marker"));
             assert_eq!(store.account("acct_refresh_error").unwrap(), before);
+            let requests = server.received_requests().await.expect("received requests");
+            let body: serde_json::Value =
+                serde_json::from_slice(&requests[0].body).expect("manual refresh JSON body");
+            assert_eq!(body["refresh_reason"], "forced");
         }
     }
 

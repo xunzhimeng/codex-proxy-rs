@@ -296,6 +296,27 @@ impl fmt::Debug for RefreshUpstreamFailure {
     }
 }
 
+/// 官方 Codex OAuth `/oauth/token` 刷新原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshReason {
+    ProactiveExpiry,
+    Scheduled,
+    UnauthorizedRecovery,
+    Forced,
+}
+
+impl RefreshReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProactiveExpiry => "proactive_expiry",
+            Self::Scheduled => "scheduled",
+            Self::UnauthorizedRecovery => "unauthorized_recovery",
+            Self::Forced => "forced",
+        }
+    }
+}
+
 /// Codex token 刷新端口
 #[async_trait]
 pub trait TokenRefresher: Send + Sync + 'static {
@@ -309,6 +330,14 @@ pub trait TokenRefresher: Send + Sync + 'static {
             return Err(proxy_refresh_failure());
         }
         self.refresh(refresh_token).await
+    }
+    async fn refresh_with_proxy_and_reason(
+        &self,
+        refresh_token: &str,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        _reason: RefreshReason,
+    ) -> Result<TokenPair, RefreshFailure> {
+        self.refresh_with_proxy(refresh_token, proxy).await
     }
 }
 
@@ -566,6 +595,8 @@ struct RefreshTokenRequest<'a> {
     client_id: &'a str,
     grant_type: &'static str,
     refresh_token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_reason: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -625,23 +656,12 @@ struct AuthorizationCodeResponse {
     expires_in: Option<u64>,
 }
 
-#[async_trait]
-impl TokenRefresher for OpenAiTokenClient {
-    async fn refresh_with_proxy(
+impl OpenAiTokenClient {
+    async fn refresh_with_reason(
         &self,
         refresh_token: &str,
-        proxy: Option<&gateway_core::account::OutboundProxy>,
+        reason: Option<RefreshReason>,
     ) -> Result<TokenPair, RefreshFailure> {
-        self.with_proxy(proxy)
-            .map_err(|source| RefreshFailure::RetryableTransport {
-                redacted: false,
-                message: "account OAuth egress unavailable".to_owned(),
-                source: Some(source.into()),
-            })?
-            .refresh(refresh_token)
-            .await
-    }
-    async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
         let profile = self
             .profile
             .resolve_global_request_profile(self.runtime_policy.as_ref())
@@ -666,6 +686,7 @@ impl TokenRefresher for OpenAiTokenClient {
                 client_id: self.config.client_id.as_str(),
                 grant_type: "refresh_token",
                 refresh_token,
+                refresh_reason: reason.map(RefreshReason::as_str),
             })
             .send()
             .await
@@ -682,6 +703,42 @@ impl TokenRefresher for OpenAiTokenClient {
             message: Some("OpenAI OAuth refresh returned an invalid success response".to_owned()),
             upstream: None,
         })
+    }
+}
+
+#[async_trait]
+impl TokenRefresher for OpenAiTokenClient {
+    async fn refresh_with_proxy(
+        &self,
+        refresh_token: &str,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+    ) -> Result<TokenPair, RefreshFailure> {
+        self.with_proxy(proxy)
+            .map_err(|source| RefreshFailure::RetryableTransport {
+                redacted: false,
+                message: "account OAuth egress unavailable".to_owned(),
+                source: Some(source.into()),
+            })?
+            .refresh(refresh_token)
+            .await
+    }
+    async fn refresh_with_proxy_and_reason(
+        &self,
+        refresh_token: &str,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        reason: RefreshReason,
+    ) -> Result<TokenPair, RefreshFailure> {
+        self.with_proxy(proxy)
+            .map_err(|source| RefreshFailure::RetryableTransport {
+                redacted: false,
+                message: "account OAuth egress unavailable".to_owned(),
+                source: Some(source.into()),
+            })?
+            .refresh_with_reason(refresh_token, Some(reason))
+            .await
+    }
+    async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
+        self.refresh_with_reason(refresh_token, None).await
     }
 }
 
@@ -849,10 +906,13 @@ fn classify_refresh_failure(status: StatusCode, body: &[u8]) -> RefreshFailure {
         .as_ref()
         .and_then(RefreshErrorResponse::code)
         .map(str::to_ascii_lowercase);
+    // 与官方 Codex 一致：除明确的 RT 失效码外，HTTP 400 + invalid_grant 也视为永久失效
     if matches!(
         normalized_code.as_deref(),
         Some("refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated")
-    ) {
+    ) || (status == StatusCode::BAD_REQUEST
+        && normalized_code.as_deref() == Some("invalid_grant"))
+    {
         return RefreshFailure::InvalidGrant {
             message,
             upstream: upstream(),

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::credential::codec::OAuthRegistration;
 use crate::credential::recovery_log::CodexOAuthRecoveryOperation;
-use crate::credential::token_client::PersonalAccessTokenError;
+use crate::credential::token_client::{PersonalAccessTokenError, RefreshReason};
 use crate::credential::types::{
     CodexOAuthSecret, parse_access_token_expiration, parse_chatgpt_jwt_claims,
 };
@@ -166,7 +166,7 @@ impl CodexCredentialAdminService {
         let observed_at = std::time::SystemTime::now();
         let tokens = self
             .refresher
-            .refresh_with_proxy(&refresh_token, proxy)
+            .refresh_with_proxy_and_reason(&refresh_token, proxy, RefreshReason::Forced)
             .await
             .map_err(map_refresh_failure)?;
         let access_token_expires_at = tokens

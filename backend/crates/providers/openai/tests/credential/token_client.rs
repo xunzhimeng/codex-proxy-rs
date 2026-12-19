@@ -2,7 +2,7 @@
 
 use provider_openai::credential::token_client::{
     AuthorizationCodeExchangeError, AuthorizationCodeExchanger, AuthorizationCodeGrant,
-    OpenAiTokenClient, RefreshFailure, TokenClientConfig, TokenRefresher,
+    OpenAiTokenClient, RefreshFailure, RefreshReason, TokenClientConfig, TokenRefresher,
 };
 use secrecy::{ExposeSecret, SecretString};
 use wiremock::matchers::{method, path};
@@ -513,22 +513,89 @@ async fn refresh_token_reuse_should_be_classified_as_invalid_grant() {
 }
 
 #[tokio::test]
-async fn generic_invalid_grant_should_remain_transient() {
+async fn refresh_with_proxy_and_reason_sends_exact_official_refresh_reason() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600
+        })))
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let client = client(&server);
+    let cases = [
+        (RefreshReason::ProactiveExpiry, "proactive_expiry"),
+        (RefreshReason::Scheduled, "scheduled"),
+        (RefreshReason::UnauthorizedRecovery, "unauthorized_recovery"),
+        (RefreshReason::Forced, "forced"),
+    ];
+    for (reason, expected) in cases {
+        client
+            .refresh_with_proxy_and_reason("refresh secret", None, reason)
+            .await
+            .expect("refresh with reason succeeds");
+        let requests = server.received_requests().await.expect("received request");
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests.last().expect("request").body)
+                .expect("JSON request body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "client_id": "test-public-client",
+                "grant_type": "refresh_token",
+                "refresh_token": "refresh secret",
+                "refresh_reason": expected
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_400_invalid_grant_is_classified_as_invalid_grant_case_insensitively() {
     let body = r#"{"error":"invalid_grant","error_description":"not the official refresh error message field"}"#;
     let failure = refresh_failure(400, body).await;
     let diagnostic = format!("{failure:?} {failure}");
 
-    let RefreshFailure::Transport {
-        message, upstream, ..
-    } = failure
-    else {
-        panic!("generic invalid_grant must remain transient");
+    let RefreshFailure::InvalidGrant { message, upstream } = failure else {
+        panic!("HTTP 400 invalid_grant must be terminal");
     };
     assert_eq!(message, None);
     let upstream = upstream.expect("complete upstream failure");
+    assert_eq!(upstream.status(), 400);
     assert_eq!(upstream.code(), Some("invalid_grant"));
     assert_eq!(upstream.body(), body);
     assert!(!diagnostic.contains("error_description"));
+
+    for (raw, expected_code, expected_message) in [
+        (
+            r#"{"error":{"code":"INVALID_GRANT","message":"Invalid grant."}}"#,
+            "INVALID_GRANT",
+            Some("Invalid grant."),
+        ),
+        (r#"{"code":"Invalid_Grant"}"#, "Invalid_Grant", None),
+    ] {
+        let failure = refresh_failure(400, raw).await;
+        let RefreshFailure::InvalidGrant { message, upstream } = failure else {
+            panic!("HTTP 400 {expected_code} must be terminal");
+        };
+        assert_eq!(message.as_deref(), expected_message);
+        let upstream = upstream.expect("complete upstream failure");
+        assert_eq!(upstream.status(), 400);
+        assert_eq!(upstream.code(), Some(expected_code));
+    }
+}
+
+#[tokio::test]
+async fn non_400_invalid_grant_remains_transient() {
+    let body = r#"{"error":"invalid_grant"}"#;
+    for status in [401, 429, 500, 502, 503] {
+        let failure = refresh_failure(status, body).await;
+        assert_transport_failure(&failure, status, None, body);
+    }
 }
 
 #[tokio::test]

@@ -1640,3 +1640,140 @@ async fn scheduled_refresh_falls_back_to_expires_in_when_access_token_is_not_jwt
         Some("rt-access-acct_expires_in_fallback")
     );
 }
+
+#[tokio::test]
+async fn refresh_due_and_refresh_account_now_send_matching_refresh_reasons() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "rotated-at",
+            "refresh_token": "rotated-rt",
+            "expires_in": 3600
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(OpenAiTokenClient::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("test HTTP client"),
+            TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", server.uri()),
+            },
+            provider_openai::profile::CodexWireProfileState::new(Default::default()),
+            crate::support::runtime_policy(),
+        )),
+        Arc::new(RefreshLeases::default()),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+
+    seed_refreshable_account(
+        &store,
+        "acct_reason_proactive",
+        SystemTime::now() + Duration::from_secs(60),
+        None,
+    )
+    .await;
+    let outcomes = service.refresh_due().await.expect("proactive refresh");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { account_id, .. }]
+            if account_id == "acct_reason_proactive"
+    ));
+
+    seed_refreshable_account(
+        &store,
+        "acct_reason_401",
+        SystemTime::now() - Duration::from_secs(60),
+        None,
+    )
+    .await;
+    let account_id = ProviderAccountId::new("acct_reason_401").expect("account id");
+    let outcome = service
+        .refresh_account_now(&account_id)
+        .await
+        .expect("immediate refresh");
+    assert!(matches!(
+        outcome,
+        Some(CodexCredentialRefreshOutcome::Refreshed { account_id: ref id, .. })
+            if id == "acct_reason_401"
+    ));
+
+    let requests = server.received_requests().await.expect("received requests");
+    assert_eq!(requests.len(), 2);
+    let proactive: serde_json::Value =
+        serde_json::from_slice(&requests[0].body).expect("proactive JSON");
+    let recovery: serde_json::Value =
+        serde_json::from_slice(&requests[1].body).expect("recovery JSON");
+    assert_eq!(proactive["refresh_reason"], "proactive_expiry");
+    assert_eq!(recovery["refresh_reason"], "unauthorized_recovery");
+}
+
+#[tokio::test]
+async fn scheduled_refresh_marks_account_expired_immediately_on_400_invalid_grant() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": {
+                "message": "Refresh grant revoked.",
+                "code": "INVALID_GRANT"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(OpenAiTokenClient::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("test HTTP client"),
+            TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", server.uri()),
+            },
+            provider_openai::profile::CodexWireProfileState::new(Default::default()),
+            crate::support::runtime_policy(),
+        )),
+        Arc::new(RefreshLeases::default()),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    let account_id = "acct_400_invalid_grant";
+    // AT 尚在 2 小时恢复窗口内，HTTP 400 invalid_grant 仍应立即置 Expired 停止重试
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() + Duration::from_secs(60),
+        None,
+    )
+    .await;
+
+    let outcomes = service.refresh_due().await.expect("refresh cycle");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Invalidated { account_id: id }] if id == account_id
+    ));
+    let account = store.account(account_id).expect("invalidated account");
+    assert_eq!(account.credential_state(), CredentialState::Expired);
+    assert_eq!(account.last_error_message(), Some("Refresh grant revoked."));
+    assert!(
+        service
+            .refresh_due()
+            .await
+            .expect("follow-up cycle must not retry")
+            .is_empty()
+    );
+}
