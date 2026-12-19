@@ -4541,7 +4541,7 @@ async fn cross_group_global_egress_spread_avoids_other_group_active_and_recent_p
             ),
             NonZeroU32::new(1).unwrap(),
             SystemTime::now() + Duration::from_secs(5),
-            policy.clone(),
+            policy,
             AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
             None,
             CancellationToken::new(),
@@ -4699,7 +4699,7 @@ async fn unavailable_migration_avoids_cross_group_busy_shared_proxy() {
                 ),
                 NonZeroU32::new(1).unwrap(),
                 SystemTime::now() + Duration::from_secs(5),
-                policy.clone(),
+                policy,
                 AccountAttemptContext::new(
                     BTreeSet::new(),
                     required.map(|id| ProviderAccountId::new(id).unwrap()),
