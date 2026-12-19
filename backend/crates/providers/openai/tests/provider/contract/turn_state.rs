@@ -677,3 +677,316 @@ async fn foreign_account_turn_state_is_blocked_across_different_client_api_keys(
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn same_account_pinned_continuation_strips_foreign_turn_state_and_allows_replay() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_scope_same").await;
+    let server = MockServer::start().await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |_: &wiremock::Request| {
+            let token = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                "acct-a-turn-state"
+            } else {
+                "acct-b-turn-state"
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", token)
+                .set_body_string(CAPTURE_COMPLETED_SSE)
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+    let build_request = |token: Option<&str>, previous_response_id: Option<&str>| {
+        let mut body = full_body();
+        body["client_metadata"]["thread_id"] = body["client_metadata"]["session_id"].clone();
+        body["client_metadata"]["sentry-trace"] = json!("client-trace");
+        if let Some(token) = token {
+            body["client_metadata"]["x-codex-turn-state"] = json!(token);
+        }
+        if let Some(previous_response_id) = previous_response_id {
+            body["previous_response_id"] = json!(previous_response_id);
+        }
+        let mut headers = vec![
+            json!([
+                "traceparent",
+                STANDARD.encode("00-11111111111111111111111111111111-2222222222222222-01")
+            ]),
+            json!(["sentry-trace", STANDARD.encode("client-trace")]),
+            json!(["baggage", STANDARD.encode("sentry-environment=prod")]),
+        ];
+        let mut protocol_context = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            (
+                "session_id".to_owned(),
+                body["client_metadata"]["session_id"].clone(),
+            ),
+            (
+                "thread_id".to_owned(),
+                body["client_metadata"]["thread_id"].clone(),
+            ),
+            (
+                "turn_metadata".to_owned(),
+                json!(body["client_metadata"].to_string()),
+            ),
+        ]);
+        if let Some(token) = token {
+            protocol_context.insert("turn_state".to_owned(), json!(token));
+            headers.push(json!(["x-codex-turn-state", STANDARD.encode(token)]));
+        }
+        headers.push(json!([
+            "x-codex-turn-metadata",
+            STANDARD.encode(body["client_metadata"].to_string())
+        ]));
+        protocol_context.insert("opaque_request_headers".to_owned(), json!(headers));
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(protocol_context),
+        ))
+    };
+
+    // 第 1 轮在账号 A 签发 acct-a-turn-state
+    collect_response(
+        &provider,
+        build_request(None, None),
+        context("req_pin_a1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // 停用账号 A，切换到账号 B
+    store
+        .set_enabled(&ProviderAccountId::new("acct_scope_same").unwrap(), false)
+        .await
+        .unwrap();
+    create_account(&store, "acct_scope_new").await;
+
+    // 第 2 轮切到账号 B 建立亲和
+    collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state"), None),
+        context("req_pin_b1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // 第 3 轮带着明确归属账号 B 的 previous_response_id 与旧账号 A 的 OnceLock 票据
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let owner_b = ProviderAccountStateOwner::new(
+        provider_kind.clone(),
+        ProviderAccountId::new("acct_scope_new").unwrap(),
+    );
+    let pin_b = NativeContinuationPin::new(
+        PreviousResponseId::new("resp_b_client"),
+        PreviousResponseId::new("resp_b_upstream"),
+        ClientApiKeyId::new("key_openai_contract").unwrap(),
+        provider_kind,
+        ProviderAccountId::new("acct_scope_new").unwrap(),
+    );
+    let ctx_b = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_pin_b2_foreign_ts").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_request_location(Some(global_request_location())),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, Some(owner_b))
+            .with_account_scope(contract_account_scope()),
+        Some(ContinuationBinding::Pinned(pin_b)),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native);
+
+    collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state"), Some("resp_b_client")),
+        ctx_b,
+    )
+    .await
+    .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let req = &requests[2];
+    assert_eq!(req.headers["chatgpt-account-id"], "chatgpt-acct_scope_new");
+    assert!(!req.headers.contains_key("x-codex-turn-state"));
+    assert!(!req.headers.contains_key("traceparent"));
+    assert!(!req.headers.contains_key("sentry-trace"));
+    assert!(!req.headers.contains_key("baggage"));
+    let body = captured_request_body(req);
+    assert_eq!(body["previous_response_id"], "resp_b_upstream");
+    assert!(body["client_metadata"].get("x-codex-turn-state").is_none());
+    assert!(body["client_metadata"].get("sentry-trace").is_none());
+    let metadata: Value =
+        serde_json::from_str(req.headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
+    assert!(metadata.get("x-codex-turn-state").is_none());
+    assert!(metadata.get("sentry-trace").is_none());
+}
+
+#[tokio::test]
+async fn cross_account_or_external_continuation_with_foreign_turn_state_stays_blocked() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_scope_same").await;
+    let server = MockServer::start().await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |_: &wiremock::Request| {
+            let token = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                "acct-a-turn-state"
+            } else {
+                "acct-b-turn-state"
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", token)
+                .set_body_string(CAPTURE_COMPLETED_SSE)
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity_and_base_url(&store, affinity, server.uri());
+    let build_request = |token: Option<&str>, previous_response_id: Option<&str>| {
+        let mut body = full_body();
+        body["client_metadata"]["thread_id"] = body["client_metadata"]["session_id"].clone();
+        if let Some(token) = token {
+            body["client_metadata"]["x-codex-turn-state"] = json!(token);
+        }
+        if let Some(previous_response_id) = previous_response_id {
+            body["previous_response_id"] = json!(previous_response_id);
+        }
+        let mut protocol_context = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            (
+                "session_id".to_owned(),
+                body["client_metadata"]["session_id"].clone(),
+            ),
+            (
+                "thread_id".to_owned(),
+                body["client_metadata"]["thread_id"].clone(),
+            ),
+            (
+                "turn_metadata".to_owned(),
+                json!(body["client_metadata"].to_string()),
+            ),
+        ]);
+        if let Some(token) = token {
+            protocol_context.insert("turn_state".to_owned(), json!(token));
+            protocol_context.insert(
+                "opaque_request_headers".to_owned(),
+                json!([["x-codex-turn-state", STANDARD.encode(token)]]),
+            );
+        }
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(protocol_context),
+        ))
+    };
+
+    // 第 1 轮在账号 A 签发 acct-a-turn-state，随后切到账号 B
+    collect_response(
+        &provider,
+        build_request(None, None),
+        context("req_blk_a1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    store
+        .set_enabled(&ProviderAccountId::new("acct_scope_same").unwrap(), false)
+        .await
+        .unwrap();
+    create_account(&store, "acct_scope_new").await;
+    collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state"), None),
+        context("req_blk_b1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // (a) 明确跨号（previous_response_id 属于 A）+ foreign_turn_state -> 仍拒 400 scope_unavailable
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let owner_a = ProviderAccountStateOwner::new(
+        provider_kind.clone(),
+        ProviderAccountId::new("acct_scope_same").unwrap(),
+    );
+    let pin_a = NativeContinuationPin::new(
+        PreviousResponseId::new("resp_a_client"),
+        PreviousResponseId::new("resp_a_upstream"),
+        ClientApiKeyId::new("key_openai_contract").unwrap(),
+        provider_kind.clone(),
+        ProviderAccountId::new("acct_scope_same").unwrap(),
+    );
+    let ctx_cross = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_blk_cross").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_request_location(Some(global_request_location())),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, Some(owner_a))
+            .with_account_scope(contract_account_scope()),
+        Some(ContinuationBinding::Pinned(pin_a)),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native);
+    let err_cross = collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state"), Some("resp_a_client")),
+        ctx_cross,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_cross.kind(),
+        gateway_core::error::ProviderErrorKind::ContinuationRecoveryRequired
+    );
+
+    // (b) 未确权的 External previous_response_id + foreign_turn_state（即便 account_state_owner 为 B）-> 仍拒
+    let owner_b = ProviderAccountStateOwner::new(
+        provider_kind,
+        ProviderAccountId::new("acct_scope_new").unwrap(),
+    );
+    let ctx_ext = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_blk_ext").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_request_location(Some(global_request_location())),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, Some(owner_b))
+            .with_account_scope(contract_account_scope()),
+        Some(ContinuationBinding::External(PreviousResponseId::new(
+            "resp_ext",
+        ))),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::ReplayAny);
+    let err_ext = collect_response(
+        &provider,
+        build_request(Some("acct-a-turn-state"), Some("resp_ext")),
+        ctx_ext,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_ext.kind(),
+        gateway_core::error::ProviderErrorKind::ContinuationRecoveryRequired
+    );
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}

@@ -131,8 +131,25 @@ impl CodexProvider {
             .verify(&incoming_turn_states, lease.account_id());
         let foreign_turn_state =
             turn_state_verification == turn_state::TurnStateVerification::ForeignAccount;
+        let requested_previous_response_id = upstream_request.previous_response_id().is_some()
+            || (context.continuation_attempt() != ContinuationAttempt::None
+                && context.continuation().is_some());
+        // 当续接绑定已正向确权归属当前账号且非本次切号时，仅残留客户端 OnceLock 的旧账号票据
+        // 不应把合法同号 previous_response_id 拒成 400；后续仍会剥离跨号票据与追踪头。
+        let owner_verified_for_continuation = !requested_previous_response_id
+            || native_owner.is_some()
+            || (context.account_state_owner().is_some()
+                && !matches!(
+                    context.continuation(),
+                    Some(ContinuationBinding::External(_))
+                ));
+        let same_account_despite_foreign_turn_state = foreign_turn_state
+            && has_explicit_state_owner
+            && !state_owner_cross_account
+            && !lease.account_switch()
+            && owner_verified_for_continuation;
         let account_scope = if state_owner_cross_account
-            || foreign_turn_state
+            || (foreign_turn_state && !same_account_despite_foreign_turn_state)
             || (!has_explicit_state_owner && lease.account_switch())
         {
             RequestAccountScope::Different
@@ -216,6 +233,10 @@ impl CodexProvider {
         );
         if turn_state_verification == turn_state::TurnStateVerification::Unverified {
             crate::transport::request::clear_request_turn_state(&mut upstream_request);
+        } else if foreign_turn_state {
+            crate::transport::request::clear_cross_account_trace_and_turn_state(
+                &mut upstream_request,
+            );
         }
         scope_request_to_account(
             &mut upstream_request,

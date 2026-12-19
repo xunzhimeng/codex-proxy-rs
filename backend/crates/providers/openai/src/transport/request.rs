@@ -606,6 +606,30 @@ pub(crate) fn clear_request_turn_state(request: &mut CodexResponsesRequest) {
     }
 }
 
+/// 清除跨账号的轮次路由票据以及追踪/合规副本（包括头、透传 turn metadata 和 client_metadata）
+pub(crate) fn clear_cross_account_trace_and_turn_state(request: &mut CodexResponsesRequest) {
+    clear_request_turn_state(request);
+    for name in CROSS_ACCOUNT_CLIENT_HEADERS {
+        request.passthrough_headers.remove(*name);
+    }
+    for (name, value) in &mut request.passthrough_headers {
+        if name == "x-codex-turn-metadata"
+            && let Ok(raw) = value.to_str()
+        {
+            let mut stripped = raw.to_owned();
+            if clear_cross_account_turn_metadata(&mut stripped)
+                && let Ok(encoded) = HeaderValue::from_str(&stripped)
+            {
+                *value = encoded;
+            }
+        }
+    }
+    clear_cross_account_client_metadata(request.body_mut());
+    if let Some(raw) = &mut request.turn_metadata {
+        clear_cross_account_turn_metadata(raw);
+    }
+}
+
 /// 把客户端正文收敛到当前 lease 的账号身份边界
 ///
 /// 真实 account ID 由随后构造的 `CodexRequestContext` 注入请求头；installation ID
@@ -621,15 +645,7 @@ pub(crate) fn scope_request_to_account(
 ) {
     // 轮次 token 归属已由 Provider 的 TurnStateOwnershipCache 校验；明确换号时一并清理所有追踪与合规副本
     if account_scope == RequestAccountScope::Different {
-        clear_request_turn_state(request);
-        // 明确换号时同步清理各 wire 副本，避免把原账号的追踪与合规上下文带给新账号
-        for name in CROSS_ACCOUNT_CLIENT_HEADERS {
-            request.passthrough_headers.remove(*name);
-        }
-        clear_cross_account_client_metadata(request.body_mut());
-        if let Some(raw) = &mut request.turn_metadata {
-            clear_cross_account_turn_metadata(raw);
-        }
+        clear_cross_account_trace_and_turn_state(request);
     }
     let reset_account_state = !account_scope.can_reuse_account_state();
     let turn_metadata = request
