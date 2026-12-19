@@ -8063,7 +8063,12 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
             .get("ws_request_header_oai_client_session")
             .is_none()
     );
-    assert_eq!(body["prompt_cache_key"], first_body["prompt_cache_key"]);
+    // 本分支保留 (Client Key, account installation_id) 隔离，切号到 B 后 prompt_cache_key 必须重新映射且与 A 不同
+    let second_cache_key = body["prompt_cache_key"]
+        .as_str()
+        .expect("switched prompt_cache_key");
+    assert_scoped_id(second_cache_key, session_id);
+    assert_ne!(body["prompt_cache_key"], first_body["prompt_cache_key"]);
     assert!(body.get("session_id").is_none());
     assert!(!second_request.headers.contains_key("session-id"));
     assert_ne!(
@@ -8075,10 +8080,12 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
     for request in &requests[1..] {
         assert_eq!(request.headers["chatgpt-account-id"], expected_account_id);
     }
-    // 下一次仍由 B 处理，客户端重发的标识和缓存键恢复正常映射
+    // 下一次仍由 B 处理，客户端重发的标识和缓存键恢复为 B 账号域内的稳定映射（与 A 保持隔离）
     let third_body = captured_request_body(&requests[2]);
-    assert_eq!(third_body["session_id"], first_body["session_id"]);
-    assert_eq!(
+    assert_eq!(third_body["session_id"], body["prompt_cache_key"]);
+    assert_eq!(third_body["prompt_cache_key"], body["prompt_cache_key"]);
+    assert_ne!(third_body["session_id"], first_body["session_id"]);
+    assert_ne!(
         third_body["prompt_cache_key"],
         first_body["prompt_cache_key"]
     );

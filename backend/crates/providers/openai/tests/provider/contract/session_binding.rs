@@ -2487,10 +2487,32 @@ async fn strict_session_observes_multi_account_hops_without_blocking_failover() 
         ("req_hop_3", "turn-3", "acct_scope_new", None, Some(3)),
     ] {
         let trace = gateway_core::diagnostics::TraceContext::new(req_id);
+        let request = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                json!({
+                    "model": "gpt-5.4",
+                    "input": "hello",
+                    "prompt_cache_key": "session-multi-hop",
+                    "client_metadata": {
+                        "x-codex-turn-metadata": json!({
+                            "session_id": "session-multi-hop",
+                            "thread_id": "session-multi-hop",
+                            "turn_id": turn,
+                        }).to_string()
+                    }
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([("use_websocket".into(), json!(false))])),
+        ));
         let mut stream = provider
             .clone()
             .execute(
-                planned_request("openai", turn_request("session-multi-hop", turn)),
+                planned_request("openai", request),
                 traced_context(req_id, trace.clone()),
             )
             .await
@@ -2520,14 +2542,23 @@ async fn strict_session_observes_multi_account_hops_without_blocking_failover() 
                 .unwrap();
         }
     }
-    // 3 个账号切号全部放行，且各自生成完全独立的 session_id / prompt_cache_key
+    // 3 个账号切号全部放行；首跳保留 session-id，后续切号按 omit_session_ids 省略 session-id，
+    // 且各自生成完全独立的 prompt_cache_key
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3);
-    let session_ids: BTreeSet<_> = requests
+    assert!(requests[0].headers.contains_key("session-id"));
+    assert!(!requests[1].headers.contains_key("session-id"));
+    assert!(!requests[2].headers.contains_key("session-id"));
+    let cache_keys: BTreeSet<_> = requests
         .iter()
-        .map(|req| req.headers["session-id"].to_str().unwrap().to_owned())
+        .map(|req| {
+            captured_request_body(req)["prompt_cache_key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
-    assert_eq!(session_ids.len(), 3);
+    assert_eq!(cache_keys.len(), 3);
     server.verify().await;
 }
 
