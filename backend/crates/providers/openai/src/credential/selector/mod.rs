@@ -40,6 +40,10 @@ const CYBER_POLICY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ACCOUNT_SNAPSHOT_RETRIES: u32 = 3;
 const SESSION_ACCOUNT_HISTORY_CAPACITY: usize = 32_768;
 const COLD_START_TRACKER_CAPACITY: usize = 8_192;
+const EGRESS_ACTIVITY_CAPACITY: usize = 1_024;
+const MAX_ACCOUNTS_PER_EGRESS: usize = 64;
+/// 跨分组共享出站代理的近期活跃避让窗口（仅用于软性分散，不阻断唯一可用候选）
+pub(super) const EGRESS_ACTIVITY_RECENT_WINDOW: Duration = Duration::from_secs(60);
 /// 单会话观测集合的账号 ID 上限（仅用于日志与 trace 观测，不影响正常选号与切号）
 const MAX_SESSION_ACCOUNT_HISTORY_ACCOUNTS: usize = 64;
 /// 401 后账号正在等待 OAuth 刷新恢复时建议客户端的短暂重试间隔
@@ -51,6 +55,48 @@ pub(super) const SESSION_AUTH_FAILURE_TTL: Duration = Duration::from_secs(60 * 6
 pub(super) struct AccountWarmupState {
     pub(super) wake_started_at: Instant,
     pub(super) last_active_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct EgressActivityState {
+    pub(super) active: HashMap<ProviderAccountId, usize>,
+    pub(super) recent: HashMap<ProviderAccountId, Instant>,
+}
+
+impl EgressActivityState {
+    pub(super) fn prune_recent(&mut self, now: Instant) {
+        self.recent
+            .retain(|_, ts| now.saturating_duration_since(*ts) < EGRESS_ACTIVITY_RECENT_WINDOW);
+    }
+
+    pub(super) fn record_recent(&mut self, account_id: ProviderAccountId, now: Instant) {
+        self.prune_recent(now);
+        self.recent.insert(account_id, now);
+        while self.recent.len() > MAX_ACCOUNTS_PER_EGRESS {
+            let Some(oldest) = self
+                .recent
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.recent.remove(&oldest);
+        }
+    }
+
+    pub(super) fn has_other_active_or_recent(
+        &self,
+        excluded: &ProviderAccountId,
+        now: Instant,
+    ) -> bool {
+        self.active
+            .iter()
+            .any(|(id, count)| *count > 0 && id != excluded)
+            || self.recent.iter().any(|(id, ts)| {
+                id != excluded && now.saturating_duration_since(*ts) < EGRESS_ACTIVITY_RECENT_WINDOW
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -96,6 +142,8 @@ pub struct CodexCredentialSelector {
     session_last_model: Mutex<lru::LruCache<ProviderSessionAffinityKey, String>>,
     cold_start: Mutex<lru::LruCache<ProviderAccountId, AccountWarmupState>>,
     active_sessions: Arc<Mutex<HashMap<(ProviderSessionAffinityKey, ProviderAccountId), usize>>>,
+    // 跨分组共享出站代理的进程内活跃/近期活动表（按 (host, port) 记录，避免不同分组互相盲选同一 IP）
+    active_egress: Arc<Mutex<lru::LruCache<(String, u16), EgressActivityState>>>,
     session_auth_failures: Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAuthFailure>>,
     next_session_auth_failure_generation: AtomicU64,
     oauth_refresh: Option<Arc<CodexCredentialRefreshService>>,
@@ -154,6 +202,9 @@ impl CodexCredentialSelector {
                     .expect("positive capacity"),
             )),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_egress: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(EGRESS_ACTIVITY_CAPACITY).expect("positive capacity"),
+            ))),
             session_auth_failures: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
                     .expect("positive capacity"),

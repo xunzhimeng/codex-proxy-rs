@@ -4497,3 +4497,291 @@ async fn unbound_smart_selection_still_skips_cold_capped_account_beyond_score_ga
         Some(2)
     );
 }
+
+fn scope_for(ids: &[&str]) -> Arc<FrozenAccountScope> {
+    let provider = ProviderKind::new("openai").expect("provider");
+    let accounts = ids
+        .iter()
+        .map(|id| {
+            (
+                ProviderAccountId::new(*id).expect("account"),
+                RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(accounts)),
+        ClientRoutingScope::all_accounts(),
+    ))
+}
+
+#[tokio::test]
+async fn cross_group_global_egress_spread_avoids_other_group_active_and_recent_proxy() {
+    let proxy_shared =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.30:8080").unwrap();
+    let proxy_idle =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.31:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_grp1_plus", "tok-g1");
+    create_account(&store, "acct_grp2_shared", "tok-g2a");
+    create_account(&store, "acct_grp2_idle", "tok-g2b");
+    store.set_egress("acct_grp1_plus", Some(proxy_shared.clone()), None);
+    store.set_egress("acct_grp2_shared", Some(proxy_shared), None);
+    store.set_egress("acct_grp2_idle", Some(proxy_idle), None);
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let selector = selector(&store, leases);
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let policy = AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap());
+    let make_attempt = |req_id: &str, key_id: &str, scope: Arc<FrozenAccountScope>| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new(key_id).unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            policy.clone(),
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // Group 1 持有共享代理租约（不在 Group 2 候选集合内）
+    let g1_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_g1", "key_group_1", scope_for(&["acct_grp1_plus"])),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("group 1 select");
+    assert_eq!(g1_lease.account_id().as_str(), "acct_grp1_plus");
+
+    let g2_scope = scope_for(&["acct_grp2_shared", "acct_grp2_idle"]);
+    // 在途阶段：Group 2 必须跨分组避开共享代理
+    let g2_active = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_g2_active", "key_group_2", g2_scope.clone()),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("group 2 active select");
+    assert_eq!(g2_active.account_id().as_str(), "acct_grp2_idle");
+    drop(g2_active);
+
+    // 释放 Group 1 租约后仍在近期 60s 窗口内：Group 2 仍应避开共享代理
+    drop(g1_lease);
+    let g2_recent = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_g2_recent", "key_group_2", g2_scope),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("group 2 recent select");
+    assert_eq!(g2_recent.account_id().as_str(), "acct_grp2_idle");
+}
+
+#[tokio::test]
+async fn cross_group_global_egress_spread_does_not_block_self_account() {
+    let proxy_a = gateway_core::account::OutboundProxy::parse("http://198.51.100.40:8080").unwrap();
+    let proxy_b = gateway_core::account::OutboundProxy::parse("http://198.51.100.41:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_first", "tok-self-a");
+    create_account(&store, "acct_second", "tok-self-b");
+    store.set_egress("acct_first", Some(proxy_a), None);
+    store.set_egress("acct_second", Some(proxy_b), None);
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        let make = |quota| gateway_core::account::AccountRuntimeSignals {
+            in_flight: 0,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: Some(quota),
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        };
+        // acct_first 与 acct_second 分差为 0.08（> score_tolerance=0.05 但 <= max_gap=0.10）：
+        // 若 acct_first 的自身租约被误判为“撞 IP”则会跳至 acct_second，否则仍稳留 acct_first
+        signals.insert(ProviderAccountId::new("acct_first").unwrap(), make(10_000));
+        signals.insert(ProviderAccountId::new("acct_second").unwrap(), make(9_000));
+    }
+
+    let selector = selector(&store, leases);
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let scope = scope_for(&["acct_first", "acct_second"]);
+    let make_attempt = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_self").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let first = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_self_1"),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("first self select");
+    assert_eq!(first.account_id().as_str(), "acct_first");
+
+    let second = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_self_2"),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("second self select");
+    assert_eq!(second.account_id().as_str(), "acct_first");
+}
+
+#[tokio::test]
+async fn unavailable_migration_avoids_cross_group_busy_shared_proxy() {
+    let proxy_primary =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.50:8080").unwrap();
+    let proxy_shared =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.51:8080").unwrap();
+    let proxy_idle =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.52:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_plus_active", "tok-plus");
+    create_account(&store, "acct_team_primary", "tok-tp");
+    create_account(&store, "acct_team_shared", "tok-ts");
+    create_account(&store, "acct_team_idle", "tok-ti");
+    store.set_egress("acct_plus_active", Some(proxy_shared.clone()), None);
+    store.set_egress("acct_team_primary", Some(proxy_primary), None);
+    store.set_egress("acct_team_shared", Some(proxy_shared), None);
+    store.set_egress("acct_team_idle", Some(proxy_idle), None);
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let selector = selector_with_affinity(&store, leases, affinity);
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let session_key = ProviderSessionAffinityKey::try_new("sess-migration-egress").unwrap();
+    let policy = AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+        .with_account_affinity(AccountAffinity::Strict);
+    let make_attempt =
+        |req_id: &str, key_id: &str, scope: Arc<FrozenAccountScope>, required: Option<&str>| {
+            AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(req_id).unwrap(),
+                    ClientApiKeyId::new(key_id).unwrap(),
+                ),
+                NonZeroU32::new(1).unwrap(),
+                SystemTime::now() + Duration::from_secs(5),
+                policy.clone(),
+                AccountAttemptContext::new(
+                    BTreeSet::new(),
+                    required.map(|id| ProviderAccountId::new(id).unwrap()),
+                    None,
+                )
+                .with_account_scope(scope),
+                None,
+                CancellationToken::new(),
+            )
+        };
+
+    let team_scope = scope_for(&["acct_team_primary", "acct_team_shared", "acct_team_idle"]);
+    // 1. 先将 Strict 会话绑定至 acct_team_primary
+    let initial = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_mig_seed",
+                "key_team",
+                team_scope.clone(),
+                Some("acct_team_primary"),
+            ),
+            session_affinity_key: Some(&session_key),
+        })
+        .await
+        .expect("seed team session");
+    assert_eq!(initial.account_id().as_str(), "acct_team_primary");
+    drop(initial);
+
+    // 2. 另一分组的 acct_plus_active 正在使用共享代理
+    let plus_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_plus_hold",
+                "key_plus",
+                scope_for(&["acct_plus_active"]),
+                None,
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("plus hold");
+    assert_eq!(plus_lease.account_id().as_str(), "acct_plus_active");
+
+    // 3. 停用原主账号触发 UnavailableMigration -> 必须避开与 Plus 共享的 acct_team_shared，迁至 acct_team_idle
+    store
+        .set_enabled(&ProviderAccountId::new("acct_team_primary").unwrap(), false)
+        .await
+        .unwrap();
+    let migrated = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_mig_move", "key_team", team_scope.clone(), None),
+            session_affinity_key: Some(&session_key),
+        })
+        .await
+        .expect("migrated select");
+    assert_eq!(migrated.account_id().as_str(), "acct_team_idle");
+    drop(migrated);
+
+    // 4. 若仅剩共享代理账号可用，则仍正常回退迁至 acct_team_shared（不阻断请求）
+    store
+        .set_enabled(&ProviderAccountId::new("acct_team_idle").unwrap(), false)
+        .await
+        .unwrap();
+    let fallback = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_mig_fallback", "key_team", team_scope, None),
+            session_affinity_key: Some(&session_key),
+        })
+        .await
+        .expect("fallback to shared proxy");
+    assert_eq!(fallback.account_id().as_str(), "acct_team_shared");
+    drop(plus_lease);
+}

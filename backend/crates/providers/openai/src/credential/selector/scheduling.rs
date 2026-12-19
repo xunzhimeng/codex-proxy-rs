@@ -189,6 +189,48 @@ enum SelectionReason {
     PolicyChoice,
 }
 
+/// 进程内跨分组共享出站代理的活跃/近期活动计数守卫；
+/// 正常释放时记录近期活跃窗口，未实际派发（如碰撞重试/CAS 失败）时经 `cancel()` 跳过近期标记
+struct ActiveEgressLeaseGuard {
+    egress: Arc<std::sync::Mutex<lru::LruCache<(String, u16), super::EgressActivityState>>>,
+    egress_key: (String, u16),
+    account_id: ProviderAccountId,
+    record_recent: bool,
+}
+
+impl ActiveEgressLeaseGuard {
+    fn cancel(mut self) {
+        self.record_recent = false;
+    }
+}
+
+impl Drop for ActiveEgressLeaseGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = cache.get_mut(&self.egress_key) else {
+            return;
+        };
+        if let Some(count) = state.active.get_mut(&self.account_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active.remove(&self.account_id);
+            }
+        }
+        let now = Instant::now();
+        if self.record_recent {
+            state.record_recent(self.account_id.clone(), now);
+        } else {
+            state.prune_recent(now);
+        }
+        if state.active.is_empty() && state.recent.is_empty() {
+            cache.pop(&self.egress_key);
+        }
+    }
+}
+
 /// 进程内活跃 `(aff_hash, account_id)` 计数守卫（随租约释放自动归零，防止泄漏）
 struct ActiveSessionLeaseGuard {
     sessions:
@@ -649,6 +691,28 @@ impl CodexCredentialSelector {
             .get(&(key.clone(), account_id.clone()))
             .copied()
             .unwrap_or(0)
+    }
+
+    fn acquire_active_egress(
+        &self,
+        egress_key: (String, u16),
+        account_id: &ProviderAccountId,
+    ) -> ActiveEgressLeaseGuard {
+        let now = Instant::now();
+        let mut cache = self
+            .active_egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state =
+            cache.get_or_insert_mut(egress_key.clone(), super::EgressActivityState::default);
+        state.prune_recent(now);
+        *state.active.entry(account_id.clone()).or_insert(0) += 1;
+        ActiveEgressLeaseGuard {
+            egress: Arc::clone(&self.active_egress),
+            egress_key,
+            account_id: account_id.clone(),
+            record_recent: true,
+        }
     }
 
     fn try_claim_active_session(
@@ -1958,14 +2022,24 @@ impl CodexCredentialSelector {
                             )
                         )
                 });
-                let selection = spread_selected_egress(
-                    selection,
-                    &candidates,
-                    &context,
-                    diagnostic,
-                    pinned_account.is_some(),
-                    has_bound_session,
-                );
+                let selection = {
+                    let egress_now = Instant::now();
+                    let egress_guard = self
+                        .active_egress
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    spread_selected_egress(
+                        selection,
+                        selection_reason,
+                        &candidates,
+                        &context,
+                        diagnostic,
+                        pinned_account.is_some(),
+                        has_bound_session,
+                        &egress_guard,
+                        egress_now,
+                    )
+                };
                 let selection = guard_new_session_burst(
                     selection,
                     &candidates,
@@ -2163,10 +2237,21 @@ impl CodexCredentialSelector {
                     || collision_fallback_allowed
                     || using_child_binding
                     || bound_account != Some(account.id());
+                let active_egress_guard = if !diagnostic {
+                    account
+                        .outbound_proxy()
+                        .and_then(proxy_egress_key)
+                        .map(|egress_key| self.acquire_active_egress(egress_key, account.id()))
+                } else {
+                    None
+                };
                 let active_session_guard = if let Some(key) = active_session_key {
                     match self.try_claim_active_session(key, account.id(), allow_active_collision) {
                         Some(active_guard) => Some(active_guard),
                         None => {
+                            if let Some(egress_guard) = active_egress_guard {
+                                egress_guard.cancel();
+                            }
                             guard.release().await?;
                             collision_fallback_allowed = true;
                             if projection.is_some()
@@ -2238,6 +2323,9 @@ impl CodexCredentialSelector {
                         .await?
                 {
                     drop(active_session_guard);
+                    if let Some(egress_guard) = active_egress_guard {
+                        egress_guard.cancel();
+                    }
                     guard.release().await?;
                     if request.attempt.deadline().is_elapsed() {
                         return Err(CredentialSelectionError::AccountSnapshotChanged);
@@ -2360,6 +2448,7 @@ impl CodexCredentialSelector {
                     admitted_auth_failure_generation,
                     capacity: capacity.map(AccountCapacitySnapshot::with_acquired_request),
                     _active_session_guard: active_session_guard,
+                    _active_egress_guard: active_egress_guard,
                     guard,
                 });
             }
@@ -2818,6 +2907,7 @@ pub struct CodexCredentialLease {
     admitted_auth_failure_generation: Option<u64>,
     capacity: Option<AccountCapacitySnapshot>,
     _active_session_guard: Option<ActiveSessionLeaseGuard>,
+    _active_egress_guard: Option<ActiveEgressLeaseGuard>,
     guard: Box<dyn ProviderLeaseGuard>,
 }
 
@@ -3120,17 +3210,26 @@ fn select_equal_weight_alternate<'a>(
     within_smart_score_gap(primary, alt.candidate(), context).then_some(alt)
 }
 
-/// 新选号时对共享出站代理做软性分散：不突破权重、亲和、固定账号、插件选号或容量约束；
+/// 新选号及不可用迁移（如 429/禁用/失效）时对共享出站代理做跨分组软性分散：
+/// 不突破权重、健康绑定亲和、固定账号、插件选号或容量约束；
 /// 若同权重下没有空闲出口候选，则回退保留原选择
+#[expect(clippy::too_many_arguments)]
 fn spread_selected_egress<'a>(
     selection: Option<AccountSelection<'a>>,
+    selection_reason: SelectionReason,
     candidates: &'a [AccountCandidate],
     context: &AccountSelectionContext,
     diagnostic: bool,
     has_pinned: bool,
     has_bound_session: bool,
+    global_egress: &lru::LruCache<(String, u16), super::EgressActivityState>,
+    now: Instant,
 ) -> Option<AccountSelection<'a>> {
-    if !new_session_spreading_allowed(context, diagnostic, has_pinned, has_bound_session) {
+    let allow_spread = !diagnostic
+        && !has_pinned
+        && context.policy.strategy() != RotationStrategy::Sticky
+        && (!has_bound_session || selection_reason == SelectionReason::UnavailableMigration);
+    if !allow_spread {
         return selection;
     }
     let selected = selection?;
@@ -3146,19 +3245,23 @@ fn spread_selected_egress<'a>(
     else {
         return Some(selected);
     };
-    let busy_egress: HashSet<(String, u16)> = candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.signals.in_flight > 0 || candidate.signals.recent_requests > 0
-        })
-        .filter_map(|candidate| {
-            candidate
-                .account
-                .outbound_proxy()
-                .and_then(proxy_egress_key)
-        })
-        .collect();
-    if !busy_egress.contains(&selected_egress) {
+    let egress_busy_for_other = |egress: &(String, u16), account_id: &ProviderAccountId| -> bool {
+        let local_other_busy = candidates.iter().any(|candidate| {
+            candidate.account.id() != account_id
+                && (candidate.signals.in_flight > 0 || candidate.signals.recent_requests > 0)
+                && candidate
+                    .account
+                    .outbound_proxy()
+                    .and_then(proxy_egress_key)
+                    .as_ref()
+                    == Some(egress)
+        });
+        local_other_busy
+            || global_egress
+                .peek(egress)
+                .is_some_and(|state| state.has_other_active_or_recent(account_id, now))
+    };
+    if !egress_busy_for_other(&selected_egress, selected.candidate().account.id()) {
         return Some(selected);
     }
     if let Some(alt) =
@@ -3167,7 +3270,7 @@ fn spread_selected_egress<'a>(
                 .account
                 .outbound_proxy()
                 .and_then(proxy_egress_key)
-                .is_some_and(|key| busy_egress.contains(&key))
+                .is_some_and(|key| egress_busy_for_other(&key, candidate.account.id()))
         })
     {
         return Some(alt);
