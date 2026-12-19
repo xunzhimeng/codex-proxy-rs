@@ -17,6 +17,7 @@ use tungstenite::{Utf8Bytes, http};
 
 use super::{
     client::{CodexBackendClient, CodexClientError, CodexClientResult},
+    headers::{INTERNAL_CLIENT_TIER_HEADER, strip_reserved_internal_headers},
     protocol::{
         responses::CodexResponsesRequest, websocket::websocket_response_create_payload_text,
     },
@@ -57,9 +58,10 @@ impl CodexBackendClient {
     async fn prepare_http_outbound(
         &self,
         endpoint: String,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         body: Bytes,
     ) -> CodexClientResult<reqwest::Request> {
+        strip_reserved_internal_headers(&mut headers);
         let Some(pipeline) = &self.outbound_middleware else {
             // 未命中出站插件时沿用原生 RequestBuilder 的请求构造语义
             return self
@@ -89,9 +91,10 @@ impl CodexBackendClient {
             })
             .await
             .map_err(|error| CodexClientError::Outbound(Box::new(error)))?;
-        let headers = prepared
+        let mut headers = prepared
             .header_map()
             .map_err(|error| CodexClientError::Outbound(Box::new(error)))?;
+        strip_reserved_internal_headers(&mut headers);
         let Target::Http { method, uri } = prepared.target else {
             return Err(invalid_request());
         };
@@ -157,9 +160,10 @@ impl CodexBackendClient {
             .prepare(outbound)
             .await
             .map_err(|error| CodexClientError::Outbound(Box::new(error)))?;
-        let headers = prepared
+        let mut headers = prepared
             .header_map()
             .map_err(|error| CodexClientError::Outbound(Box::new(error)))?;
+        strip_reserved_internal_headers(&mut headers);
         let Target::WebSocket { uri: prepared_uri } = prepared.target else {
             return Err(invalid_request());
         };
@@ -172,6 +176,11 @@ impl CodexBackendClient {
         let headers = prepared
             .headers
             .into_iter()
+            .filter(|header| {
+                !header
+                    .name()
+                    .eq_ignore_ascii_case(INTERNAL_CLIENT_TIER_HEADER)
+            })
             .map(|header| {
                 let (name, value) = header.into_parts();
                 Ok((

@@ -29,6 +29,13 @@ impl CodexResponsesRequest {
     }
 }
 
+pub(super) const INTERNAL_CLIENT_TIER_HEADER: &str = "x-jx-client-tier";
+
+/// 清理仅用于网关内部协作、绝不可出站透传至上游 OpenAI 的保留请求头
+pub(super) fn strip_reserved_internal_headers(headers: &mut HeaderMap) {
+    headers.remove(INTERNAL_CLIENT_TIER_HEADER);
+}
+
 /// 地域和账号路由由 OpenAI 运行设置接管
 pub(super) fn is_managed_identity_header(name: &str) -> bool {
     gateway_protocol::request::is_client_identity_header(name)
@@ -162,6 +169,7 @@ impl CodexBackendClient {
     ) -> CodexClientResult<HeaderMap> {
         let mut headers = self.response_headers(profile, request, context)?;
         self.append_middleware_headers(&mut headers)?;
+        strip_reserved_internal_headers(&mut headers);
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         insert_optional_protocol_header(
@@ -182,6 +190,7 @@ impl CodexBackendClient {
         // WebSocket 逐帧回传轮次状态，握手不能把某一轮的 token 绑定到整条连接
         headers.remove("x-codex-turn-state");
         self.append_middleware_headers(&mut headers)?;
+        strip_reserved_internal_headers(&mut headers);
         headers.insert(
             HeaderName::from_static("openai-beta"),
             HeaderValue::from_static("responses_websockets=2026-02-06"),
@@ -297,6 +306,7 @@ pub(super) fn append_passthrough_headers(
                     | "content-type"
                     | "content-encoding"
                     | "x-codex-routing-hint"
+                    | INTERNAL_CLIENT_TIER_HEADER
                     | X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER
             )
         {

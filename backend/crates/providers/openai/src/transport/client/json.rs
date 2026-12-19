@@ -93,6 +93,7 @@ impl CodexBackendClient {
             context.turn_metadata,
         );
         self.append_middleware_headers(&mut headers)?;
+        super::super::headers::strip_reserved_internal_headers(&mut headers);
         super::super::correlation::scope_headers(
             &mut headers,
             CorrelationScope::for_request(context.client_api_key_id, context.installation_id),

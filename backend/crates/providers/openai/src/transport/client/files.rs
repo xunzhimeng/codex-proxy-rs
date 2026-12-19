@@ -18,8 +18,12 @@ use super::backend::{
     read_capped_response_body,
 };
 use crate::transport::{
-    CodexBackendTransport, CodexUpstreamSendPhase, endpoints::endpoint_url,
-    headers::is_managed_identity_header, response_meta,
+    CodexBackendTransport, CodexUpstreamSendPhase,
+    endpoints::endpoint_url,
+    headers::{
+        INTERNAL_CLIENT_TIER_HEADER, is_managed_identity_header, strip_reserved_internal_headers,
+    },
+    response_meta,
 };
 
 const MAX_FILES_API_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -62,6 +66,7 @@ impl CodexBackendClient {
             if is_managed_identity_header(name.as_str())
                 || is_transport_managed_request_header(name.as_str())
                 || is_non_codex_request_header(name.as_str())
+                || name == INTERNAL_CLIENT_TIER_HEADER
                 || name == CONTENT_TYPE
             {
                 continue;
@@ -71,6 +76,7 @@ impl CodexBackendClient {
         if let Some(content_type) = content_type {
             headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type)?);
         }
+        strip_reserved_internal_headers(&mut headers);
 
         let url = endpoint_url(&self.base_url, endpoint_path);
         let mut builder = self.client.request(method, url).headers(headers);

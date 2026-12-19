@@ -859,8 +859,33 @@ impl Provider for CodexProvider {
             } else {
                 (None, false)
             };
-        let (selection_session_affinity, selection_cyber_policy_key, requires_websocket) =
-            preselection.map_or(adapter_affinity.unwrap_or((None, None, false)), |prepared| {
+        let (
+            selection_session_affinity,
+            selection_cyber_policy_key,
+            requires_websocket,
+            continuation_requested,
+            turn_state_field_present,
+            turn_state_verified_owner,
+            client_tier,
+        ) = preselection.map_or_else(
+            || {
+                let (affinity, cyber, ws) = adapter_affinity.unwrap_or((None, None, false));
+                let headers = crate::transport::request::decode_passthrough_headers(
+                    generate.protocol_payload().context(),
+                );
+                let continuation = context.continuation_attempt() != ContinuationAttempt::None
+                    || generate.native_continuation_requested();
+                (
+                    affinity,
+                    cyber,
+                    ws,
+                    continuation,
+                    false,
+                    None,
+                    crate::credential::parse_client_tier(&headers),
+                )
+            },
+            |prepared| {
                 let requires_websocket = !require_oauth_for_video
                     && (transport_requirement(&prepared.upstream).requires_websocket()
                         || (context.continuation_attempt() == ContinuationAttempt::Native
@@ -869,12 +894,44 @@ impl Provider for CodexProvider {
                                     == OpenAiContinuationScope::ConnectionLocal
                             }) || matches!(context.continuation(), Some(ContinuationBinding::Pinned(binding))
                                     if binding.scope() == NativeContinuationScope::ConnectionLocal))));
+                // 与执行阶段复用同一套 token 提取（含 HTTP/WS 帧级覆盖），并区分“字段存在”与“已验签归属账号”
+                let turn_state_tokens =
+                    crate::transport::request::request_turn_state_tokens(&prepared.upstream);
+                let turn_state_field_present = !turn_state_tokens.is_empty();
+                let turn_state_verified_owner = match self
+                    .turn_state_owners
+                    .inspect(&turn_state_tokens)
+                {
+                    turn_state::TurnStateOwnerHint::Verified(owner) => Some(owner),
+                    turn_state::TurnStateOwnerHint::Absent
+                    | turn_state::TurnStateOwnerHint::Ambiguous
+                    | turn_state::TurnStateOwnerHint::Unverified => None,
+                };
+                if context.trace().is_enabled() && turn_state_field_present {
+                    context.trace().record(
+                        "account.turn_state_preselection",
+                        serde_json::json!({
+                            "fieldPresent": turn_state_field_present,
+                            "verifiedOwner": turn_state_verified_owner.as_ref().map(gateway_core::account::ProviderAccountId::as_str),
+                        }),
+                    );
+                }
+                let continuation = prepared.continuation_requested
+                    || prepared.upstream.previous_response_id().is_some()
+                    || context.continuation_attempt() != ContinuationAttempt::None;
+                let client_tier =
+                    crate::credential::parse_client_tier(&prepared.upstream.passthrough_headers);
                 (
                     prepared.session_affinity,
                     prepared.cyber_policy_session_key,
                     requires_websocket,
+                    continuation,
+                    turn_state_field_present,
+                    turn_state_verified_owner,
+                    client_tier,
                 )
-            });
+            },
+        );
         if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
                 || (trigger == ClientReplayTrigger::RetryAfterExceeded
@@ -926,6 +983,10 @@ impl Provider for CodexProvider {
                         daybreak: generate.daybreak(),
                         pinned_account_override: pinned_file_account.as_ref(),
                         require_oauth_only: require_oauth_for_video,
+                        continuation_requested,
+                        turn_state_field_present,
+                        turn_state_verified_owner: turn_state_verified_owner.as_ref(),
+                        client_tier,
                     },
                 )
                 .await

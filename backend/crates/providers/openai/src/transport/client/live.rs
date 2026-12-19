@@ -18,8 +18,13 @@ use super::backend::{
 };
 
 use super::super::{
-    correlation::CorrelationScope, diagnostics::CodexUpstreamDiagnostics, endpoints::endpoint_url,
-    headers::is_managed_model_header, response_meta,
+    correlation::CorrelationScope,
+    diagnostics::CodexUpstreamDiagnostics,
+    endpoints::endpoint_url,
+    headers::{
+        INTERNAL_CLIENT_TIER_HEADER, is_managed_model_header, strip_reserved_internal_headers,
+    },
+    response_meta,
 };
 
 impl CodexBackendClient {
@@ -37,6 +42,7 @@ impl CodexBackendClient {
             if is_managed_model_header(&name, self.fedramp_routing, &profile)
                 || is_transport_managed_request_header(name.as_str())
                 || is_non_codex_request_header(name.as_str())
+                || name == INTERNAL_CLIENT_TIER_HEADER
                 // Live 不继承 Responses 的路由或连接续接状态
                 || matches!(name.as_str(), "x-codex-routing-hint" | "x-codex-turn-state")
             {
@@ -70,6 +76,7 @@ impl CodexBackendClient {
             );
         }
         self.append_middleware_headers(&mut headers)?;
+        strip_reserved_internal_headers(&mut headers);
         super::super::correlation::scope_headers(
             &mut headers,
             context

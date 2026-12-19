@@ -3,7 +3,7 @@
 mod feedback;
 mod scheduling;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -30,18 +30,28 @@ use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use super::scheduling_projection::SchedulingProjectionCache;
 
 pub use feedback::CodexAccountFailure;
-pub use scheduling::{CodexCredentialLease, SelectCodexCredential};
+pub use scheduling::{
+    ClientTier, CodexCredentialLease, SelectCodexCredential, cold_start_concurrency_cap,
+    parse_client_tier,
+};
 pub(crate) use scheduling::{GenerationConstraints, SelectCodexProviderEndpointCredential};
 
 const CYBER_POLICY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ACCOUNT_SNAPSHOT_RETRIES: u32 = 3;
 const SESSION_ACCOUNT_HISTORY_CAPACITY: usize = 32_768;
+const COLD_START_TRACKER_CAPACITY: usize = 8_192;
 /// 单会话观测集合的账号 ID 上限（仅用于日志与 trace 观测，不影响正常选号与切号）
 const MAX_SESSION_ACCOUNT_HISTORY_ACCOUNTS: usize = 64;
 /// 401 后账号正在等待 OAuth 刷新恢复时建议客户端的短暂重试间隔
 pub(super) const SESSION_AUTH_REFRESH_RETRY_AFTER: Duration = Duration::from_secs(2);
 /// 高危 401 会话防切号锁的最大时长（与 `cyber_policy` 冷却对齐，避免将长会话锁死一整天）
 pub(super) const SESSION_AUTH_FAILURE_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AccountWarmupState {
+    pub(super) wake_started_at: Instant,
+    pub(super) last_active_at: Instant,
+}
 
 #[derive(Clone)]
 pub(super) struct SessionAccountHistory {
@@ -83,6 +93,9 @@ pub struct CodexCredentialSelector {
         Mutex<lru::LruCache<ProviderAccountId, (CredentialRevision, ApiKeyProtocol)>>,
     session_account_history:
         Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAccountHistory>>,
+    session_last_model: Mutex<lru::LruCache<ProviderSessionAffinityKey, String>>,
+    cold_start: Mutex<lru::LruCache<ProviderAccountId, AccountWarmupState>>,
+    active_sessions: Arc<Mutex<HashMap<(ProviderSessionAffinityKey, ProviderAccountId), usize>>>,
     session_auth_failures: Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAuthFailure>>,
     next_session_auth_failure_generation: AtomicU64,
     oauth_refresh: Option<Arc<CodexCredentialRefreshService>>,
@@ -132,6 +145,15 @@ impl CodexCredentialSelector {
                 std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
                     .expect("positive capacity"),
             )),
+            session_last_model: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
+                    .expect("positive capacity"),
+            )),
+            cold_start: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(COLD_START_TRACKER_CAPACITY)
+                    .expect("positive capacity"),
+            )),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
             session_auth_failures: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(SESSION_ACCOUNT_HISTORY_CAPACITY)
                     .expect("positive capacity"),

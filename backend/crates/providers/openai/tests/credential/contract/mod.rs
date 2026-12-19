@@ -623,7 +623,18 @@ fn selector_uses_the_account_concurrency_override_for_the_redis_lease() {
     .expect("select account");
 
     let requests = leases.requests.lock().expect("lease requests lock");
-    assert_eq!(requests[0].max_concurrent().get(), 7);
+    // 账号覆盖上限为 7，冷启动 0–30s 期间仍被钳位为 min(7, 2) = 2；满 120s 后恢复配置上限 7
+    assert_eq!(requests[0].max_concurrent().get(), 2);
+    let wake = std::time::Instant::now();
+    assert_eq!(
+        provider_openai::credential::cold_start_concurrency_cap(
+            Some(wake),
+            Some(wake),
+            Some(7),
+            wake + Duration::from_secs(120),
+        ),
+        (Some(7), false)
+    );
 }
 
 #[test]
@@ -3730,7 +3741,7 @@ async fn new_session_burst_guard_preserves_preferred_strict_pinned_and_sticky_hi
     leases.signals.lock().unwrap().insert(
         first_id.clone(),
         gateway_core::account::AccountRuntimeSignals {
-            in_flight: 2,
+            in_flight: 1,
             recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
@@ -3940,4 +3951,549 @@ async fn new_session_burst_guard_falls_back_when_all_bursting_or_score_gap_excee
             "calm_quota_rank={calm_quota_rank}"
         );
     }
+}
+
+#[test]
+fn cold_start_concurrency_cap_enforces_ramp_schedule() {
+    use provider_openai::credential::cold_start_concurrency_cap;
+
+    let base = std::time::Instant::now();
+    // 从未活跃：0–30s 上限 2（与配置上限取较小值）
+    assert_eq!(
+        cold_start_concurrency_cap(None, None, Some(4), base),
+        (Some(2), true)
+    );
+    assert_eq!(
+        cold_start_concurrency_cap(None, None, Some(3), base),
+        (Some(2), true)
+    );
+    assert_eq!(
+        cold_start_concurrency_cap(None, None, Some(1), base),
+        (Some(1), true)
+    );
+    assert_eq!(
+        cold_start_concurrency_cap(None, None, None, base),
+        (Some(2), true)
+    );
+
+    // 唤醒后 0–30s -> 上限 2
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(base),
+            Some(4),
+            base + Duration::from_secs(29)
+        ),
+        (Some(2), true)
+    );
+    // 唤醒后 30–120s -> 上限 3（min with max）
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(base),
+            Some(4),
+            base + Duration::from_secs(30)
+        ),
+        (Some(3), true)
+    );
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(base),
+            Some(3),
+            base + Duration::from_secs(30)
+        ),
+        (Some(3), true)
+    );
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(base),
+            Some(4),
+            base + Duration::from_secs(119)
+        ),
+        (Some(3), true)
+    );
+    // 唤醒后 >=120s -> 完整配置并发，退出冷启动
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(base),
+            Some(4),
+            base + Duration::from_secs(120)
+        ),
+        (Some(4), false)
+    );
+    // 空闲 29m59s 仍保持热态；满 30m 重置为冷启动上限 2
+    let last_active = base + Duration::from_secs(120);
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(last_active),
+            Some(4),
+            last_active + Duration::from_secs(30 * 60 - 1)
+        ),
+        (Some(4), false)
+    );
+    assert_eq!(
+        cold_start_concurrency_cap(
+            Some(base),
+            Some(last_active),
+            Some(4),
+            last_active + Duration::from_secs(30 * 60)
+        ),
+        (Some(2), true)
+    );
+}
+
+#[tokio::test]
+async fn cold_start_ramp_caps_fresh_account_at_two_and_falls_back_when_pool_cold() {
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+
+    // 1. 存在未达冷启动上限的替代账号 -> 分流至 acct_second，且租约上限钳位为 2
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        for id in ["acct_first", "acct_second"] {
+            store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+        }
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases.signals.lock().unwrap().insert(
+            first_id.clone(),
+            gateway_core::account::AccountRuntimeSignals {
+                in_flight: 2,
+                recent_requests: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                shift_usage: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: None,
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+        );
+        let selector = selector(&store, leases.clone());
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_cold_ramp_spill").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(4).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: None,
+            })
+            .await
+            .expect("select alternate account");
+        assert_eq!(lease.account_id().as_str(), "acct_second");
+        let acquired = leases.requests.lock().unwrap();
+        assert_eq!(acquired.len(), 1);
+        assert_eq!(
+            acquired[0].max_concurrent().limit().map(NonZeroU32::get),
+            Some(2)
+        );
+    }
+
+    // 2. 全池仅剩冷启动受限账号且未开排队 -> 回退至配置并发上限 4，避免无谓 503
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        store.set_scheduling(
+            "acct_first",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::DEFAULT,
+        );
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases.signals.lock().unwrap().insert(
+            first_id.clone(),
+            gateway_core::account::AccountRuntimeSignals {
+                in_flight: 2,
+                recent_requests: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                shift_usage: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: None,
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+        );
+        let selector = selector(&store, leases.clone());
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_cold_ramp_fallback").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(4).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: None,
+            })
+            .await
+            .expect("must fall back without spurious 503 when whole pool is cold");
+        assert_eq!(lease.account_id(), &first_id);
+        let acquired = leases.requests.lock().unwrap();
+        assert_eq!(acquired.len(), 1);
+        assert_eq!(
+            acquired[0].max_concurrent().limit().map(NonZeroU32::get),
+            Some(4)
+        );
+    }
+}
+
+#[test]
+fn parse_client_tier_picks_strictest_valid_value() {
+    use provider_openai::credential::{ClientTier, parse_client_tier};
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    let mut empty = HeaderMap::new();
+    assert_eq!(parse_client_tier(&empty), None);
+    empty.insert("x-jx-client-tier", HeaderValue::from_static("AUTO"));
+    assert_eq!(parse_client_tier(&empty), None);
+
+    let mut multi = HeaderMap::new();
+    multi.append("x-jx-client-tier", HeaderValue::from_static("interactive"));
+    multi.append("x-jx-client-tier", HeaderValue::from_static("bogus"));
+    multi.append("x-jx-client-tier", HeaderValue::from_static("orca"));
+    assert_eq!(parse_client_tier(&multi), Some(ClientTier::Orca));
+
+    multi.append("x-jx-client-tier", HeaderValue::from_static("auto"));
+    assert_eq!(parse_client_tier(&multi), Some(ClientTier::Auto));
+
+    let mut invalid_then_auto = HeaderMap::new();
+    invalid_then_auto.append("x-jx-client-tier", HeaderValue::from_static("unknown"));
+    invalid_then_auto.append("x-jx-client-tier", HeaderValue::from_static("auto"));
+    assert_eq!(
+        parse_client_tier(&invalid_then_auto),
+        Some(ClientTier::Auto)
+    );
+
+    // 逗号拼接多值：裁剪空白、仅接受精确小写、忽略未知/大写并取最严格层级
+    let mut comma_joined = HeaderMap::new();
+    comma_joined.append(
+        "x-jx-client-tier",
+        HeaderValue::from_static(" interactive , bogus , orca "),
+    );
+    assert_eq!(parse_client_tier(&comma_joined), Some(ClientTier::Orca));
+    comma_joined.append("x-jx-client-tier", HeaderValue::from_static("AUTO, auto"));
+    assert_eq!(parse_client_tier(&comma_joined), Some(ClientTier::Auto));
+    let mut only_upper = HeaderMap::new();
+    only_upper.insert("x-jx-client-tier", HeaderValue::from_static("AUTO, ORCA"));
+    assert_eq!(parse_client_tier(&only_upper), None);
+
+    // 非 UTF-8 未知字节段与合法值逗号拼接时，按字节拆分仍能识别 auto/orca
+    let mut non_utf8_and_auto = HeaderMap::new();
+    non_utf8_and_auto.insert(
+        "x-jx-client-tier",
+        HeaderValue::from_bytes(b"auto, \xff\xfe").unwrap(),
+    );
+    assert_eq!(
+        parse_client_tier(&non_utf8_and_auto),
+        Some(ClientTier::Auto)
+    );
+    let mut non_utf8_then_orca = HeaderMap::new();
+    non_utf8_then_orca.insert(
+        "x-jx-client-tier",
+        HeaderValue::from_bytes(b"\xff, orca ").unwrap(),
+    );
+    assert_eq!(
+        parse_client_tier(&non_utf8_then_orca),
+        Some(ClientTier::Orca)
+    );
+}
+
+#[tokio::test]
+async fn soft_cold_start_limit_matrix_queues_when_enabled_and_falls_back_when_disabled() {
+    use futures::FutureExt;
+
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let make_signal = |in_flight| gateway_core::account::AccountRuntimeSignals {
+        in_flight,
+        recent_requests: 0,
+        last_started_at: None,
+        quota_reset_at: None,
+        shift_usage: None,
+        quota_reset_windows: None,
+        quota_remaining_rank: None,
+        cooldown: None,
+        failure_rate_basis_points: None,
+        first_output_latency_ms: None,
+    };
+
+    // 1. 全池冷启动（未绑定）+ max_waiting > 0 -> 优先排队，不回退至配置上限 4
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        store.set_scheduling(
+            "acct_first",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::DEFAULT,
+        );
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(first_id.clone(), make_signal(2));
+        let selector = selector(&store, leases.clone());
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_cold_all_queue").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(4).unwrap())
+                .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                    max_waiting: 1,
+                    timeout: Duration::from_millis(80),
+                }),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let req = SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &attempt,
+            session_affinity_key: None,
+        };
+        let mut fut = Box::pin(selector.select(&req));
+        assert!(
+            fut.as_mut().now_or_never().is_none(),
+            "cold-capped pool with queue enabled must wait"
+        );
+        let err = fut.await.unwrap_err();
+        assert!(matches!(
+            err,
+            CredentialSelectionError::QueueRejected(
+                gateway_core::concurrency::QueueRejection::Timeout
+            )
+        ));
+        assert!(leases.requests.lock().unwrap().is_empty());
+    }
+
+    // 2. 绑定账号冷启动受限 + 无同权热备（仅存在高权重账号）+ max_waiting > 0 -> 优先排队，不选错权重
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        store.set_scheduling(
+            "acct_first",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::new(50).unwrap(),
+        );
+        store.set_scheduling(
+            "acct_second",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::new(100).unwrap(),
+        );
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let key = ProviderSessionAffinityKey::try_new("cold-bound-queue").unwrap();
+        affinity
+            .bind(
+                &ProviderKind::new("openai").unwrap(),
+                &key,
+                &first_id,
+                Duration::from_secs(3600),
+            )
+            .await
+            .unwrap();
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(first_id.clone(), make_signal(2));
+        let selector = selector_with_affinity(&store, leases.clone(), affinity);
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_cold_bound_queue").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(gateway_core::account::AccountAffinity::Strict)
+                .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                    max_waiting: 1,
+                    timeout: Duration::from_millis(80),
+                }),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let err = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: Some(&key),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CredentialSelectionError::QueueRejected(
+                gateway_core::concurrency::QueueRejection::Timeout
+            )
+        ));
+        assert!(leases.requests.lock().unwrap().is_empty());
+    }
+
+    // 3. 绑定账号冷启动受限 + max_waiting == 0（continuation_requested=true）-> 软回退至配置上限 4
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        store.set_scheduling(
+            "acct_first",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::DEFAULT,
+        );
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let key = ProviderSessionAffinityKey::try_new("cold-bound-no-queue").unwrap();
+        affinity
+            .bind(
+                &ProviderKind::new("openai").unwrap(),
+                &key,
+                &first_id,
+                Duration::from_secs(3600),
+            )
+            .await
+            .unwrap();
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(first_id.clone(), make_signal(2));
+        let selector = selector_with_affinity(&store, leases.clone(), affinity);
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_cold_bound_fallback").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(gateway_core::account::AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: Some(&key),
+            })
+            .await
+            .expect("bound cold account with max_waiting=0 falls back to configured limit");
+        assert_eq!(lease.account_id(), &first_id);
+        assert_eq!(
+            leases.requests.lock().unwrap()[0]
+                .max_concurrent()
+                .limit()
+                .map(NonZeroU32::get),
+            Some(4)
+        );
+    }
+}
+
+#[tokio::test]
+async fn unbound_smart_selection_still_skips_cold_capped_account_beyond_score_gap() {
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_first", "test-first");
+    create_account(&store, "acct_second", "test-second");
+    for id in ["acct_first", "acct_second"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        let make = |in_flight, quota| gateway_core::account::AccountRuntimeSignals {
+            in_flight,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: Some(quota),
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        };
+        // acct_first 分数更高（quota=100% vs 10%），但已达冷启动上限 2 -> 未绑定请求必须避开并分流至 acct_second
+        signals.insert(first_id, make(2, 10_000));
+        signals.insert(
+            ProviderAccountId::new("acct_second").unwrap(),
+            make(0, 1_000),
+        );
+    }
+    let selector = selector(&store, leases.clone());
+    let attempt = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_unbound_cold_skip").unwrap(),
+            ClientApiKeyId::new("key_codex_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap()),
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &attempt,
+            session_affinity_key: None,
+        })
+        .await
+        .expect("must skip cold-capped account even when smart score gap > 0.10");
+    assert_eq!(lease.account_id().as_str(), "acct_second");
+    let acquired = leases.requests.lock().unwrap();
+    assert_eq!(
+        acquired[0].max_concurrent().limit().map(NonZeroU32::get),
+        Some(2)
+    );
 }

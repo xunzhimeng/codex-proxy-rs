@@ -1458,3 +1458,62 @@ async fn mcp_session_recovers_after_404_with_fresh_rmcp_handshake() {
     assert_eq!(view.frame_urls, vec!["data:image/jpeg;base64,AAEC"]);
     assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn files_gateway_strips_internal_client_tier_header() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(json!({
+                    "id": "file-strip-tier",
+                    "object": "file",
+                    "bytes": 12,
+                    "filename": "clip.mp4",
+                    "purpose": "user_data"
+                })),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let store = Arc::new(StubAccountStore::default());
+    store.insert_api_key(
+        "acct_apikey_strip",
+        "sk-upstream-key",
+        &format!("{}/v1", upstream.uri()),
+    );
+    let registry = Arc::new(OpenAiFilesRegistry::default());
+    let repo = CodexCredentialRepository::new(Arc::clone(&store) as Arc<dyn ProviderAccountStore>);
+    let client = CodexBackendClient::new(
+        build_reqwest_client().unwrap(),
+        upstream.uri(),
+        CodexWireProfileState::new(CodexWireProfile::default()),
+    );
+    let gateway = CodexFilesGateway::new(registry, repo, client);
+    let scope = scope_for_accounts(&["acct_apikey_strip"]);
+    let alice = ClientApiKeyId::new("key_alice").unwrap();
+    let outcome = gateway
+        .upload(FileUploadRequest {
+            client_api_key_id: &alice,
+            account_scope: &scope,
+            content_type: "multipart/form-data; boundary=b1",
+            body: multipart_video_payload("b1", "clip.mp4", &sample_mp4_bytes()),
+            backend: FilesBackendPreference::Auto,
+            protocol_headers: vec![gateway_core::operation::ProviderHttpHeader::new(
+                "X-JX-Client-Tier",
+                Bytes::from_static(b"auto"),
+            )],
+        })
+        .await
+        .expect("files upload succeeds");
+    assert_eq!(outcome.status, 200);
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(
+        received[0].headers.get("x-jx-client-tier").is_none(),
+        "x-jx-client-tier must never leak on Files API outbound requests"
+    );
+}

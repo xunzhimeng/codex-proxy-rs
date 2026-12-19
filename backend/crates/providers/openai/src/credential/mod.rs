@@ -76,8 +76,8 @@ pub use refresh::{
 };
 pub use repository::{CodexCredentialRepository, CredentialRepositoryError};
 pub use selector::{
-    CodexAccountFailure, CodexCredentialLease, CodexCredentialSelector, CredentialSelectionError,
-    SelectCodexCredential,
+    ClientTier, CodexAccountFailure, CodexCredentialLease, CodexCredentialSelector,
+    CredentialSelectionError, SelectCodexCredential, cold_start_concurrency_cap, parse_client_tier,
 };
 pub(crate) use selector::{
     CodexCyberPolicyScope, GenerationConstraints, SelectCodexProviderEndpointCredential,

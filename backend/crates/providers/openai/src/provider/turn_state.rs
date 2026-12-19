@@ -52,7 +52,46 @@ impl Default for TurnStateOwnershipCache {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TurnStateOwnerHint {
+    Absent,
+    Verified(ProviderAccountId),
+    Ambiguous,
+    Unverified,
+}
+
 impl TurnStateOwnershipCache {
+    /// 只读探测票据归属提示（不修改 LRU 顺序），供选号阶段区分“字段存在”与“已验签归属账号”
+    pub(super) fn inspect(&self, tokens: &[String]) -> TurnStateOwnerHint {
+        if tokens.is_empty() {
+            return TurnStateOwnerHint::Absent;
+        }
+        let now = Instant::now();
+        let cache = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut verified_owner: Option<ProviderAccountId> = None;
+        for token in tokens {
+            let hash = token_hash(token);
+            let owner = cache
+                .peek(&hash)
+                .filter(|entry| {
+                    now.saturating_duration_since(entry.observed_at) <= TURN_STATE_OWNERSHIP_TTL
+                })
+                .map(|entry| &entry.account_id);
+            let Some(owner) = owner else {
+                return TurnStateOwnerHint::Unverified;
+            };
+            match &verified_owner {
+                None => verified_owner = Some(owner.clone()),
+                Some(existing) if existing != owner => return TurnStateOwnerHint::Ambiguous,
+                Some(_) => {}
+            }
+        }
+        verified_owner.map_or(TurnStateOwnerHint::Unverified, TurnStateOwnerHint::Verified)
+    }
+
     pub(super) fn record(&self, token: &str, account_id: &ProviderAccountId) {
         let token = token.trim();
         if token.is_empty() {

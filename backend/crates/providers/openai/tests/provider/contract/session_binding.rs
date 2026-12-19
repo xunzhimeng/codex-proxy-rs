@@ -506,11 +506,33 @@ async fn concurrent_root_and_child_requests_claim_one_session_account() {
     .expect("concurrent claims settle without waiting for a parent");
     let first = first.unwrap();
     let second = second.unwrap();
+    // 严格模式下并发根线程与 thread_spawn 子线程不得相互折叠；
+    // 校验两种首占顺序下的精确 root / child 绑定
+    let root_acct = first.metadata().provider_account_id().clone();
+    let child_acct = second.metadata().provider_account_id().clone();
     assert_eq!(
-        first.metadata().provider_account_id(),
-        second.metadata().provider_account_id()
+        BTreeSet::from([root_acct.as_str(), child_acct.as_str()]),
+        BTreeSet::from(["acct_subagent_a", "acct_subagent_b"])
     );
-    assert_eq!(affinity.binding_count(), 1);
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let root_key = test_root_affinity_key("req_root", "key_openai_contract");
+    let child_key = test_child_affinity_key("req_root", "req_child", "key_openai_contract");
+    let bound_root = affinity
+        .load(&provider_kind, &root_key)
+        .await
+        .unwrap()
+        .expect("root binding must exist");
+    let bound_child = affinity.load(&provider_kind, &child_key).await.unwrap();
+    if bound_root == root_acct {
+        // 根线程先首占：子线程必须建立独立 child_key -> child_acct
+        assert_eq!(bound_child.as_ref(), Some(&child_acct));
+        assert_eq!(affinity.binding_count(), 2);
+    } else {
+        // 子线程先首占：根线程纯临时溢出不建立 child_key、不改写 root 绑定
+        assert_eq!(bound_root, child_acct);
+        assert_eq!(bound_child, None);
+        assert_eq!(affinity.binding_count(), 1);
+    }
 }
 
 #[tokio::test]
@@ -900,6 +922,8 @@ async fn child_queue_timeout_does_not_rebind_or_allow_provider_fallback() {
             .unwrap(),
     );
     create_account(&store, "acct_subagent_b").await;
+    // 无同权替代账号时，严格后代线程仍须等待父会话账号且不得改写根绑定
+    store.set_scheduling("acct_subagent_b", None, AccountWeight::new(50).unwrap());
     leases
         .busy_accounts
         .lock()
@@ -939,6 +963,16 @@ async fn child_queue_timeout_does_not_rebind_or_allow_provider_fallback() {
     );
     assert!(error.retry_is_prohibited());
     assert_eq!(affinity.binding_count(), 1);
+    let root_key = test_root_affinity_key("root", "key_openai_contract");
+    assert_eq!(
+        affinity
+            .load(&ProviderKind::new("openai").unwrap(), &root_key)
+            .await
+            .unwrap()
+            .as_ref()
+            .map(ProviderAccountId::as_str),
+        Some("acct_subagent_a")
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -1046,6 +1080,10 @@ async fn scheduler_distinguishes_session_bindings_from_cache_preferences_and_kee
                 .unwrap(),
         );
         create_account(&store, "acct_subagent_b").await;
+        if choice == "delegate" && mode == AccountAffinity::Strict {
+            // 无同权替代账号时，严格模式委托内置调度仍须等待主账号
+            store.set_scheduling("acct_subagent_b", None, AccountWeight::new(50).unwrap());
+        }
         leases
             .busy_accounts
             .lock()
@@ -1302,11 +1340,9 @@ async fn old_native_continuation_cannot_restore_the_pre_migration_account() {
             .unwrap(),
     );
     create_account(&store, "acct_subagent_b").await;
-    leases
-        .busy_accounts
-        .lock()
-        .unwrap()
-        .insert(ProviderAccountId::new("acct_subagent_a").unwrap());
+    // 永久不可用触发真实根迁移 A -> B（临时租约 Busy 按 P0-2 语义保留根绑定 A）
+    let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+    store.set_enabled(&primary, false).await.unwrap();
     drop(
         provider
             .clone()
@@ -1317,7 +1353,7 @@ async fn old_native_continuation_cannot_restore_the_pre_migration_account() {
             .await
             .unwrap(),
     );
-    leases.busy_accounts.lock().unwrap().clear();
+    store.set_enabled(&primary, true).await.unwrap();
     let error = provider
         .clone()
         .execute(
@@ -4054,4 +4090,2714 @@ async fn non_high_risk_401_releases_lock_and_escalates_if_session_ended() {
     );
     server.verify().await;
     server2.verify().await;
+}
+
+#[tokio::test]
+async fn non_continuation_concurrent_same_aff_hash_overflows_and_strips_tier_header() {
+    use base64::Engine as _;
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = Arc::new(gateway_core::routing::FrozenAccountScope::new(
+        Arc::new(gateway_core::routing::RuntimeAccountDirectory::new(
+            ["acct_subagent_a", "acct_subagent_b"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        gateway_core::routing::RuntimeAccount::new(
+                            ProviderKind::new("openai").unwrap(),
+                            BTreeSet::new(),
+                        ),
+                    )
+                })
+                .collect(),
+        )),
+        gateway_core::routing::ClientRoutingScope::all_accounts(),
+    ));
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let server = MockServer::start().await;
+    // wiremock 按先挂载优先匹配（FIFO）：首个响应回传 x-codex-turn-state 以写入真实归属缓存
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-verified-root")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_overflow_seed\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_overflow_seed\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_overflow_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_overflow_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(5)
+        .mount(&server)
+        .await;
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+
+    let make_req = |session: &str, thread: &str, subagent: bool, tier: Option<&str>| {
+        let mut meta = json!({"session_id": session, "thread_id": thread});
+        if subagent {
+            meta["subagent_kind"] = json!("thread_spawn");
+        }
+        let mut ctx = Map::from_iter([("use_websocket".into(), json!(false))]);
+        if let Some(tier) = tier {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(tier.as_bytes());
+            ctx.insert(
+                "opaque_request_headers".into(),
+                json!([["x-jx-client-tier", encoded]]),
+            );
+        }
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": "hello",
+            "client_metadata": {
+                "x-codex-turn-metadata": meta.to_string(),
+            }
+        });
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                    .unwrap()
+                    .with_context(ctx),
+            )),
+        )
+    };
+
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. 首个请求将 session-collapse 绑定至 acct_subagent_a
+    let mut first = provider
+        .clone()
+        .execute(
+            make_req("session-collapse", "session-collapse", false, Some("auto")),
+            strict_ctx("req_collapse_1"),
+        )
+        .await
+        .unwrap();
+    let first_acct = first.metadata().provider_account_id().clone();
+    while let Some(event) = first.next().await {
+        event.expect("first stream event");
+    }
+    let other_acct = if first_acct.as_str() == "acct_subagent_a" {
+        "acct_subagent_b"
+    } else {
+        "acct_subagent_a"
+    };
+
+    // 2. 模拟原账号已有 in_flight=1；非续写 thread_spawn 并发撞号必须溢出至另一账号且不覆盖原绑定
+    leases.signals.lock().unwrap().insert(
+        first_acct.clone(),
+        gateway_core::account::AccountRuntimeSignals {
+            in_flight: 1,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: None,
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        },
+    );
+    let mut second = provider
+        .clone()
+        .execute(
+            make_req("session-collapse", "child-thread-2", true, Some("auto")),
+            strict_ctx("req_collapse_2"),
+        )
+        .await
+        .unwrap();
+    let second_acct = second.metadata().provider_account_id().clone();
+    while let Some(event) = second.next().await {
+        event.expect("second stream event");
+    }
+    assert_eq!(second_acct.as_str(), other_acct);
+
+    // 3. 顺序请求（in_flight=0）仍严格命中原绑定账号（验证未破坏原绑定）
+    leases.signals.lock().unwrap().clear();
+    let mut third = provider
+        .clone()
+        .execute(
+            make_req("session-collapse", "session-collapse", false, Some("auto")),
+            strict_ctx("req_collapse_3"),
+        )
+        .await
+        .unwrap();
+    let third_acct = third.metadata().provider_account_id().clone();
+    while let Some(event) = third.next().await {
+        event.expect("third stream event");
+    }
+    assert_eq!(third_acct, first_acct);
+
+    // 4a. 已验签归属 first_acct 的真实 turn_state（响应头已记录）即使 in_flight=1 仍严格亲和
+    leases.signals.lock().unwrap().insert(
+        first_acct.clone(),
+        gateway_core::account::AccountRuntimeSignals {
+            in_flight: 1,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: None,
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        },
+    );
+    let cont_body = json!({
+        "model": "gpt-5.4",
+        "input": "continue",
+        "client_metadata": {
+            "x-codex-turn-metadata": json!({"session_id": "session-collapse", "thread_id": "child-thread-3", "subagent_kind": "thread_spawn"}).to_string(),
+        }
+    });
+    let mut fourth = provider
+        .clone()
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object("openai", cont_body.as_object().unwrap().clone())
+                        .unwrap()
+                        .with_context(Map::from_iter([
+                            ("use_websocket".into(), json!(false)),
+                            ("turn_state".into(), json!("ts-verified-root")),
+                        ])),
+                )),
+            ),
+            strict_ctx("req_collapse_4a"),
+        )
+        .await
+        .unwrap();
+    let fourth_acct = fourth.metadata().provider_account_id().clone();
+    while let Some(event) = fourth.next().await {
+        event.expect("fourth stream event");
+    }
+    assert_eq!(fourth_acct, first_acct);
+
+    // 4b. 未验签 turn_state（执行层会剥离）不阻断非续写溢出 -> 溢出至 other_acct
+    let unverified_body = json!({
+        "model": "gpt-5.4",
+        "input": "unverified",
+        "client_metadata": {
+            "x-codex-turn-metadata": json!({"session_id": "session-collapse", "thread_id": "child-thread-4", "subagent_kind": "thread_spawn"}).to_string(),
+        }
+    });
+    let mut unverified = provider
+        .clone()
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object(
+                        "openai",
+                        unverified_body.as_object().unwrap().clone(),
+                    )
+                    .unwrap()
+                    .with_context(Map::from_iter([
+                        ("use_websocket".into(), json!(false)),
+                        ("turn_state".into(), json!("ts-unverified-bogus")),
+                    ])),
+                )),
+            ),
+            strict_ctx("req_collapse_4b"),
+        )
+        .await
+        .unwrap();
+    let unverified_acct = unverified.metadata().provider_account_id().clone();
+    while let Some(event) = unverified.next().await {
+        event.expect("unverified stream event");
+    }
+    assert_eq!(unverified_acct.as_str(), other_acct);
+
+    // 4c. 位于 x-codex-turn-metadata 内的已验签 turn_state 同样严格保持亲和
+    let meta_ts_body = json!({
+        "model": "gpt-5.4",
+        "input": "continue-meta",
+        "client_metadata": {
+            "x-codex-turn-metadata": json!({
+                "session_id": "session-collapse",
+                "thread_id": "child-thread-5",
+                "subagent_kind": "thread_spawn",
+                "x-codex-turn-state": "ts-verified-root"
+            }).to_string(),
+        }
+    });
+    let mut meta_ts = provider
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object(
+                        "openai",
+                        meta_ts_body.as_object().unwrap().clone(),
+                    )
+                    .unwrap()
+                    .with_context(Map::from_iter([("use_websocket".into(), json!(false))])),
+                )),
+            ),
+            strict_ctx("req_collapse_4c"),
+        )
+        .await
+        .unwrap();
+    let meta_ts_acct = meta_ts.metadata().provider_account_id().clone();
+    while let Some(event) = meta_ts.next().await {
+        event.expect("meta turn state stream event");
+    }
+    assert_eq!(meta_ts_acct, first_acct);
+
+    // 5. 内部协作头 x-jx-client-tier 绝不透传至上游 OpenAI
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 6);
+    for req in &received {
+        assert!(
+            req.headers.get("x-jx-client-tier").is_none(),
+            "internal x-jx-client-tier header must never leak upstream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auto_tier_bursting_same_aff_hash_overflows_while_interactive_stays_affine() {
+    use base64::Engine as _;
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = Arc::new(gateway_core::routing::FrozenAccountScope::new(
+        Arc::new(gateway_core::routing::RuntimeAccountDirectory::new(
+            ["acct_subagent_a", "acct_subagent_b"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        gateway_core::routing::RuntimeAccount::new(
+                            ProviderKind::new("openai").unwrap(),
+                            BTreeSet::new(),
+                        ),
+                    )
+                })
+                .collect(),
+        )),
+        gateway_core::routing::ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tier_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tier_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(13)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let make_req = |tiers: &[&str]| {
+        let headers: Vec<Value> = tiers
+            .iter()
+            .map(|tier| {
+                json!([
+                    "x-jx-client-tier",
+                    base64::engine::general_purpose::STANDARD.encode(tier.as_bytes())
+                ])
+            })
+            .collect();
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": "hello",
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({"session_id": "session-tier", "thread_id": "session-tier"}).to_string(),
+            }
+        });
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                    .unwrap()
+                    .with_context(Map::from_iter([
+                        ("use_websocket".into(), json!(false)),
+                        ("opaque_request_headers".into(), Value::Array(headers)),
+                    ])),
+            )),
+        )
+    };
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. 连续发送 10 次 interactive 请求（in_flight 均为 0），积累 recent_requests=10
+    let mut primary = None;
+    for i in 0..10 {
+        let mut s = provider
+            .clone()
+            .execute(
+                make_req(&["interactive"]),
+                strict_ctx(&format!("req_tier_warm_{i}")),
+            )
+            .await
+            .unwrap();
+        let acct = s.metadata().provider_account_id().clone();
+        while let Some(event) = s.next().await {
+            event.expect("warmup stream event");
+        }
+        match &primary {
+            None => primary = Some(acct),
+            Some(expected) => assert_eq!(&acct, expected, "i={i}"),
+        }
+    }
+    let primary = primary.unwrap();
+    let other = if primary.as_str() == "acct_subagent_a" {
+        "acct_subagent_b"
+    } else {
+        "acct_subagent_a"
+    };
+
+    // 2. 第 11 次仍为 interactive（in_flight=0, recent_requests=10）-> 保持原绑定账号亲和
+    let mut interactive = provider
+        .clone()
+        .execute(
+            make_req(&["interactive"]),
+            strict_ctx("req_tier_interactive_11"),
+        )
+        .await
+        .unwrap();
+    let interactive_acct = interactive.metadata().provider_account_id().clone();
+    while let Some(event) = interactive.next().await {
+        event.expect("interactive stream event");
+    }
+    assert_eq!(interactive_acct, primary);
+
+    // 3. 第 12 次携带 x-jx-client-tier: auto（in_flight=0, recent_requests=11）-> 触发溢出至另一账号
+    let mut auto = provider
+        .clone()
+        .execute(make_req(&["auto"]), strict_ctx("req_tier_auto_12"))
+        .await
+        .unwrap();
+    let auto_acct = auto.metadata().provider_account_id().clone();
+    while let Some(event) = auto.next().await {
+        event.expect("auto stream event");
+    }
+    assert_eq!(auto_acct.as_str(), other);
+
+    // 4. 多值头 ["interactive", "auto"] 按最严格层级 auto 解析 -> 同样溢出至另一账号
+    let mut multi = provider
+        .clone()
+        .execute(
+            make_req(&["interactive", "auto"]),
+            strict_ctx("req_tier_multi_13"),
+        )
+        .await
+        .unwrap();
+    let multi_acct = multi.metadata().provider_account_id().clone();
+    while let Some(event) = multi.next().await {
+        event.expect("multi stream event");
+    }
+    assert_eq!(multi_acct.as_str(), other);
+
+    // 5. 全部 13 次请求均不得将 x-jx-client-tier 透传至上游 OpenAI
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 13);
+    for req in &received {
+        assert!(
+            req.headers.get("x-jx-client-tier").is_none(),
+            "internal x-jx-client-tier header must never leak upstream"
+        );
+    }
+}
+
+fn test_root_affinity_key(
+    session_id: &str,
+    client_key: &str,
+) -> gateway_core::provider_ports::ProviderSessionAffinityKey {
+    use sha2::{Digest, Sha256};
+
+    let mut session_hasher = Sha256::new();
+    session_hasher.update(b"codex-session-affinity-v1\0root-session\0");
+    session_hasher.update(session_id.as_bytes());
+    let session_hex = hex::encode(session_hasher.finalize());
+
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(b"codex-session-affinity-v1\0client-session\0");
+    key_hasher.update(client_key.as_bytes());
+    key_hasher.update(b"\0");
+    key_hasher.update(session_hex.as_bytes());
+    gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(hex::encode(
+        key_hasher.finalize(),
+    ))
+    .unwrap()
+}
+
+fn test_child_affinity_key(
+    session_id: &str,
+    thread_id: &str,
+    client_key: &str,
+) -> gateway_core::provider_ports::ProviderSessionAffinityKey {
+    use sha2::{Digest, Sha256};
+
+    let root = test_root_affinity_key(session_id, client_key);
+    let mut hasher = Sha256::new();
+    hasher.update(b"codex-session-affinity-v1\0client-session-thread\0");
+    hasher.update(client_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(root.expose_to_store().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(thread_id.as_bytes());
+    gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(hex::encode(
+        hasher.finalize(),
+    ))
+    .unwrap()
+}
+
+fn two_account_scope(a: &str, b: &str) -> Arc<FrozenAccountScope> {
+    let provider = ProviderKind::new("openai").unwrap();
+    Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            [a, b]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ))
+}
+
+fn make_signals(
+    in_flight: u32,
+    recent_requests: u64,
+    quota: Option<u64>,
+) -> gateway_core::account::AccountRuntimeSignals {
+    gateway_core::account::AccountRuntimeSignals {
+        in_flight,
+        recent_requests,
+        last_started_at: None,
+        quota_reset_at: None,
+        shift_usage: None,
+        quota_reset_windows: None,
+        quota_remaining_rank: quota,
+        cooldown: None,
+        failure_rate_basis_points: None,
+        first_output_latency_ms: None,
+    }
+}
+
+fn make_codex_req(
+    session: &str,
+    thread: &str,
+    subagent: bool,
+    model: &str,
+    tiers: &[&str],
+) -> ProviderRequest {
+    use base64::Engine as _;
+
+    let mut meta = json!({"session_id": session, "thread_id": thread});
+    if subagent {
+        meta["subagent_kind"] = json!("thread_spawn");
+    }
+    let mut ctx = Map::from_iter([("use_websocket".into(), json!(false))]);
+    if !tiers.is_empty() {
+        let headers: Vec<Value> = tiers
+            .iter()
+            .map(|tier| {
+                json!([
+                    "x-jx-client-tier",
+                    base64::engine::general_purpose::STANDARD.encode(tier.as_bytes())
+                ])
+            })
+            .collect();
+        ctx.insert("opaque_request_headers".into(), Value::Array(headers));
+    }
+    let body = json!({
+        "model": model,
+        "input": "hello",
+        "client_metadata": {
+            "x-codex-turn-metadata": meta.to_string(),
+        }
+    });
+    planned_request_for_model(
+        "openai",
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(ctx),
+        )),
+        model,
+    )
+}
+
+#[tokio::test]
+async fn overflowed_child_keeps_independent_continuation_binding_and_root_stays_on_parent() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_child_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_child_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. parent 绑定至 A
+    let mut parent1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p01", "root-p01", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p01_parent_1"),
+        )
+        .await
+        .unwrap();
+    let parent_acct = parent1.metadata().provider_account_id().clone();
+    while let Some(event) = parent1.next().await {
+        event.expect("parent1 event");
+    }
+    let child_expected = if parent_acct.as_str() == "acct_subagent_a" {
+        "acct_subagent_b"
+    } else {
+        "acct_subagent_a"
+    };
+
+    // 2. child_1 在 parent 账号 in_flight=1 下非续写溢出至 B（建立独立子绑定，不动根绑定）
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(parent_acct.clone(), make_signals(1, 0, None));
+    let mut child1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p01", "child-p01", true, "gpt-5.4", &["auto"]),
+            strict_ctx("req_p01_child_1"),
+        )
+        .await
+        .unwrap();
+    let child_acct = child1.metadata().provider_account_id().clone();
+    while let Some(event) = child1.next().await {
+        event.expect("child1 event");
+    }
+    assert_eq!(child_acct.as_str(), child_expected);
+    assert_eq!(
+        affinity.binding_count(),
+        2,
+        "child overflow must store independent child binding"
+    );
+
+    // 3. 同一 child_1 发送 turn 2（Strict + Native continuation pinned 到 B）-> 必须成功续接在 B
+    leases.signals.lock().unwrap().clear();
+    let child_turn2_ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_p01_child_2").unwrap(),
+            ClientApiKeyId::new("key_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+            .with_account_affinity(AccountAffinity::Strict),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope.clone()),
+        Some(ContinuationBinding::Pinned(NativeContinuationPin::new(
+            PreviousResponseId::new("resp_child_ok"),
+            PreviousResponseId::new("resp_child_ok"),
+            ClientApiKeyId::new("key_contract").unwrap(),
+            ProviderKind::new("openai").unwrap(),
+            child_acct.clone(),
+        ))),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native);
+    let mut child2 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p01", "child-p01", true, "gpt-5.4", &["auto"]),
+            child_turn2_ctx,
+        )
+        .await
+        .expect("overflowed child turn 2 continuation must succeed on child account B");
+    assert_eq!(child2.metadata().provider_account_id(), &child_acct);
+    while let Some(event) = child2.next().await {
+        event.expect("child2 event");
+    }
+
+    // 4. 从未溢出过的 sibling child 携带陈旧跨号 pin(B) 仍必须拒绝 ContinuationRecoveryRequired
+    let stale_sibling_ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_p01_stale_sibling").unwrap(),
+            ClientApiKeyId::new("key_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+            .with_account_affinity(AccountAffinity::Strict),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope.clone()),
+        Some(ContinuationBinding::Pinned(NativeContinuationPin::new(
+            PreviousResponseId::new("resp_stale"),
+            PreviousResponseId::new("resp_stale"),
+            ClientApiKeyId::new("key_contract").unwrap(),
+            ProviderKind::new("openai").unwrap(),
+            child_acct.clone(),
+        ))),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native);
+    let err = provider
+        .clone()
+        .execute(
+            make_codex_req(
+                "root-p01",
+                "sibling-never-overflowed",
+                true,
+                "gpt-5.4",
+                &["auto"],
+            ),
+            stale_sibling_ctx,
+        )
+        .await
+        .err()
+        .expect("never-overflowed child with cross-account pin must still be rejected");
+    assert_eq!(err.kind(), ProviderErrorKind::ContinuationRecoveryRequired);
+
+    // 5. parent 再次请求仍严格回到 A
+    let mut parent2 = provider
+        .execute(
+            make_codex_req("root-p01", "root-p01", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p01_parent_2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent2.metadata().provider_account_id(), &parent_acct);
+    while let Some(event) = parent2.next().await {
+        event.expect("parent2 event");
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn overflow_filters_equal_weight_before_global_best_and_handles_concurrency_limit_and_lease_busy()
+ {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for (id, weight) in [
+        ("acct_subagent_a", 50),
+        ("acct_subagent_b", 50),
+        ("acct_provider_contract", 100),
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling(
+            id,
+            AccountConcurrencyLimit::new(3),
+            AccountWeight::new(weight).unwrap(),
+        );
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            [
+                "acct_subagent_a",
+                "acct_subagent_b",
+                "acct_provider_contract",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    ProviderAccountId::new(id).unwrap(),
+                    RuntimeAccount::new(ProviderKind::new("openai").unwrap(), BTreeSet::new()),
+                )
+            })
+            .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_p02_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_p02_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let alt_id = ProviderAccountId::new("acct_subagent_b").unwrap();
+    let key = test_root_affinity_key("root-p02", "key_contract");
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_queued_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict)
+                .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                    max_waiting: 4,
+                    timeout: Duration::from_millis(200),
+                }),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // (a) Hit 撞号：高权重 acct_provider_contract 不得遮蔽同权 acct_subagent_b
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        signals.insert(primary_id.clone(), make_signals(1, 0, Some(8_000)));
+        signals.insert(alt_id.clone(), make_signals(0, 0, Some(8_000)));
+        signals.insert(
+            ProviderAccountId::new("acct_provider_contract").unwrap(),
+            make_signals(0, 0, Some(10_000)),
+        );
+    }
+    let mut hit = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p02", "child-hit", true, "gpt-5.4", &["auto"]),
+            strict_queued_ctx("req_p02_hit"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hit.metadata().provider_account_id(), &alt_id);
+    while let Some(event) = hit.next().await {
+        event.expect("hit overflow event");
+    }
+
+    // (c) 正常 configured ConcurrencyLimit(3/3) + follow_only + max_waiting>0 -> 溢出至同权 B（不等待 30s）
+    leases.signals.lock().unwrap().clear();
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(primary_id.clone(), make_signals(3, 0, Some(8_000)));
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(alt_id.clone(), make_signals(0, 0, Some(8_000)));
+    let mut cap = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.clone().execute(
+            make_codex_req("root-p02", "child-cap", true, "gpt-5.4", &["interactive"]),
+            strict_queued_ctx("req_p02_cap"),
+        ),
+    )
+    .await
+    .expect("must overflow instead of blocking on strict wait")
+    .unwrap();
+    assert_eq!(cap.metadata().provider_account_id(), &alt_id);
+    while let Some(event) = cap.next().await {
+        event.expect("cap overflow event");
+    }
+
+    // (d) 租约 acquire Busy 重选 + follow_only + max_waiting>0 -> 溢出至同权 B 且不覆盖根绑定
+    leases.signals.lock().unwrap().clear();
+    leases
+        .busy_accounts
+        .lock()
+        .unwrap()
+        .insert(primary_id.clone());
+    let mut busy = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.clone().execute(
+            make_codex_req("root-p02", "child-busy", true, "gpt-5.4", &["interactive"]),
+            strict_queued_ctx("req_p02_busy"),
+        ),
+    )
+    .await
+    .expect("lease-busy must overflow to equal-weight alternate")
+    .unwrap();
+    assert_eq!(busy.metadata().provider_account_id(), &alt_id);
+    while let Some(event) = busy.next().await {
+        event.expect("busy overflow event");
+    }
+    assert_eq!(
+        affinity
+            .load(&ProviderKind::new("openai").unwrap(), &key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&primary_id),
+        "root binding must remain untouched across all TemporaryOverflow triggers"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn temporary_overflow_401_does_not_lock_parent_root_session() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header("authorization", "Bearer at-acct_subagent_a"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_b",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "account_deactivated", "message": "account deactivated"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let key = test_root_affinity_key("root-p13", "key_contract");
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity,
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. parent A 正常完成
+    let mut parent1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p13", "root-p13", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p13_parent_1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent1.metadata().provider_account_id(), &primary_id);
+    while let Some(event) = parent1.next().await {
+        event.expect("parent1 ok");
+    }
+
+    // 2. child 临时溢出至 B 并遭遇高危 401 -> 不得锁定 parent A 的根会话
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(primary_id.clone(), make_signals(1, 0, None));
+    let mut child = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p13", "child-p13", true, "gpt-5.4", &["auto"]),
+            strict_ctx("req_p13_child_401"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        child.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    let mut saw_401 = false;
+    while let Some(event) = child.next().await {
+        if let Err(err) = event {
+            assert_eq!(err.upstream_status(), Some(401));
+            saw_401 = true;
+            break;
+        }
+    }
+    assert!(saw_401, "B must surface 401");
+
+    // 3. parent A 仍正常通过，未被 B 的 401 锁成 SessionAuthSwitchBlocked
+    leases.signals.lock().unwrap().clear();
+    let mut parent2 = provider
+        .execute(
+            make_codex_req("root-p13", "root-p13", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p13_parent_2"),
+        )
+        .await
+        .expect("parent root session must not be locked by overflowed child 401");
+    assert_eq!(parent2.metadata().provider_account_id(), &primary_id);
+    while let Some(event) = parent2.next().await {
+        event.expect("parent2 ok");
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn serial_interactive_stays_affine_with_unrelated_in_flight_while_model_switch_uses_previous_bucket()
+ {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_p14_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_p14_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(12)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let alt_id = ProviderAccountId::new("acct_subagent_b").unwrap();
+    let key = test_root_affinity_key("root-p14", "key_contract");
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity,
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. 无关用户造成账号 in_flight=1 时，串行 interactive 主线程不得被误分流
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(primary_id.clone(), make_signals(1, 0, None));
+    let mut serial = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p14", "root-p14", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p14_serial"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(serial.metadata().provider_account_id(), &primary_id);
+    while let Some(event) = serial.next().await {
+        event.expect("serial event");
+    }
+
+    // 2. 在 gpt-5.4 上累积满 10 次请求后切换至 gpt-5.5（新模型 bucket 为 0）-> 读取旧模型 bucket 并溢出至 B
+    leases.signals.lock().unwrap().clear();
+    for i in 0..9 {
+        let mut warm = provider
+            .clone()
+            .execute(
+                make_codex_req("root-p14", "root-p14", false, "gpt-5.4", &["interactive"]),
+                strict_ctx(&format!("req_p14_warm_{i}")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.metadata().provider_account_id(), &primary_id);
+        while let Some(event) = warm.next().await {
+            event.expect("warm event");
+        }
+    }
+    let mut switched = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p14", "root-p14", false, "gpt-5.5", &["interactive"]),
+            strict_ctx("req_p14_switch"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.metadata().provider_account_id(), &alt_id);
+    while let Some(event) = switched.next().await {
+        event.expect("switched event");
+    }
+
+    // 3. Priority-2 校验：主账号 in_flight=0、recent=10，alt 在途=1（cold_ramping）-> 保持在主账号不往更忙账号溢出
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(alt_id.clone(), make_signals(1, 0, None));
+    let mut stay = provider
+        .execute(
+            make_codex_req("root-p14", "root-p14", false, "gpt-5.4", &["auto"]),
+            strict_ctx("req_p14_stay"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stay.metadata().provider_account_id(), &primary_id);
+    while let Some(event) = stay.next().await {
+        event.expect("stay event");
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn concurrent_same_aff_hash_barrier_splits_requests_across_accounts() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_barrier_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_barrier_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let key = test_root_affinity_key("root-barrier", "key_contract");
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases,
+    );
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for (idx, thread) in ["child-b1", "child-b2"].into_iter().enumerate() {
+        let provider = provider.clone();
+        let scope = scope.clone();
+        let barrier = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            let ctx = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(format!("req_barrier_{idx}")).unwrap(),
+                    ClientApiKeyId::new("key_contract").unwrap(),
+                ),
+                NonZeroU32::new(1).unwrap(),
+                SystemTime::now() + Duration::from_secs(5),
+                AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                    .with_account_affinity(AccountAffinity::Strict),
+                AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+                None,
+                CancellationToken::new(),
+            );
+            barrier.wait().await;
+            let mut stream = provider
+                .execute(
+                    make_codex_req("root-barrier", thread, true, "gpt-5.4", &["auto"]),
+                    ctx,
+                )
+                .await
+                .unwrap();
+            let acct = stream.metadata().provider_account_id().as_str().to_owned();
+            while let Some(event) = stream.next().await {
+                event.expect("barrier stream event");
+            }
+            acct
+        }));
+    }
+    let a = handles.pop().unwrap().await.unwrap();
+    let b = handles.pop().unwrap().await.unwrap();
+    let picked = BTreeSet::from([a, b]);
+    assert_eq!(
+        picked,
+        BTreeSet::from(["acct_subagent_a".to_owned(), "acct_subagent_b".to_owned()]),
+        "concurrent same-aff_hash children entering at in_flight=0 must split across A and B"
+    );
+    assert_eq!(
+        affinity
+            .load(&ProviderKind::new("openai").unwrap(), &key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&primary_id),
+        "root binding must remain on primary account"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn client_tier_header_is_stripped_on_live_and_post_middleware_http_and_ws_outbound_paths() {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    let http_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_strip_http\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_strip_http\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&http_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/realtime/calls"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .insert_header("location", "/v1/live/call_strip_tier")
+                .insert_header("content-type", "application/sdp")
+                .set_body_string("v=0\r\n"),
+        )
+        .expect(1)
+        .mount(&http_server)
+        .await;
+    let provider = provider_with_affinity_and_base_url(
+        &store,
+        Arc::new(MemorySessionAffinity::default()),
+        http_server.uri(),
+    );
+
+    // 1. Live 出站剥离（即使调用方或出站插件写入混合大小写 X-JX-Client-Tier）
+    let live_op = Operation::ProviderHttp(
+        gateway_core::operation::ProviderHttpRequest::new(
+            "realtime-calls",
+            gateway_core::operation::ProviderHttpMethod::Post,
+            None,
+            vec![gateway_core::operation::ProviderHttpHeader::new(
+                "X-JX-Client-Tier",
+                Bytes::from_static(b"auto"),
+            )],
+            gateway_core::operation::RawHttpPayload::new(
+                "openai",
+                Bytes::from(
+                    json!({"sdp":"v=0","session":{"model":"gpt-live-1-codex"}}).to_string(),
+                ),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let live_provider_kind = ProviderKind::new("openai").unwrap();
+    let live_snapshot = RuntimeSnapshot::new(
+        ConfigRevision::new(1).unwrap(),
+        SettingsValues::new(2, "smart", BTreeMap::new(), None, None),
+        vec![live_provider_kind.clone()],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    let live_plan = live_snapshot
+        .plan_provider_endpoint(
+            &live_provider_kind,
+            Some(&UpstreamModelId::new("gpt-live-1-codex").unwrap()),
+            &live_op,
+            contract_account_scope(),
+            &RoutingContext::default(),
+        )
+        .unwrap();
+    let live_request = ProviderRequest::new(live_op, live_plan.candidates()[0].clone());
+    let mut live_stream = provider
+        .clone()
+        .execute(
+            live_request,
+            super::outbound::outbound_context("req_strip_live", |req| {
+                req.headers.push(MiddlewareHeader::new(
+                    "X-JX-Client-Tier",
+                    Bytes::from_static(b"orca"),
+                ));
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = live_stream.next().await {
+        event.expect("live strip event");
+    }
+
+    // 2. Post-middleware HTTP 出站剥离
+    let mut http_stream = provider
+        .execute(
+            make_codex_req("strip-http", "strip-http", false, "gpt-5.4", &["auto"]),
+            super::outbound::outbound_context("req_strip_http", |req| {
+                req.headers.push(MiddlewareHeader::new(
+                    "X-JX-Client-Tier",
+                    Bytes::from_static(b"auto"),
+                ));
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = http_stream.next().await {
+        event.expect("http strip event");
+    }
+    let received = http_server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    for req in &received {
+        assert!(
+            req.headers.get("x-jx-client-tier").is_none(),
+            "x-jx-client-tier must be stripped after outbound middleware on {}",
+            req.url.path()
+        );
+    }
+    http_server.verify().await;
+
+    // 3. Post-middleware WebSocket 握手出站剥离
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = crate::transport::accept_codex_test_websocket_with(
+            tcp,
+            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, _response| {
+                assert!(
+                    request.headers().get("x-jx-client-tier").is_none(),
+                    "x-jx-client-tier must be stripped after outbound middleware on WebSocket handshake"
+                );
+            },
+        )
+        .await;
+        let _frame = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({"type":"response.completed","response":{"id":"resp_strip_ws","model":"gpt-5.4","status":"completed","output":[],"store":false}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    });
+    let ws_provider = provider_with_affinity_and_base_url(
+        &store,
+        Arc::new(MemorySessionAffinity::default()),
+        format!("http://{addr}"),
+    );
+    let ws_body = json!({"model": "gpt-5.4", "input": "hello"});
+    let mut ws_stream = ws_provider
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object("openai", ws_body.as_object().unwrap().clone())
+                        .unwrap()
+                        .with_context(Map::from_iter([("use_websocket".into(), json!(true))])),
+                )),
+            ),
+            super::outbound::outbound_context("req_strip_ws", |req| {
+                req.headers.push(MiddlewareHeader::new(
+                    "X-JX-Client-Tier",
+                    Bytes::from_static(b"auto"),
+                ));
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = ws_stream.next().await {
+        event.expect("ws strip event");
+    }
+    ws_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn overflowed_child_migrates_own_binding_when_child_account_dies_without_touching_root() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in [
+        "acct_subagent_a",
+        "acct_subagent_b",
+        "acct_provider_contract",
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            [
+                "acct_subagent_a",
+                "acct_subagent_b",
+                "acct_provider_contract",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    ProviderAccountId::new(id).unwrap(),
+                    RuntimeAccount::new(ProviderKind::new("openai").unwrap(), BTreeSet::new()),
+                )
+            })
+            .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_child_mig\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_child_mig\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let root_key = test_root_affinity_key("root-child-die", "key_contract");
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_queued_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict)
+                .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                    max_waiting: 1,
+                    timeout: Duration::from_millis(200),
+                }),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. parent 绑定至 A
+    let mut parent1 = provider
+        .clone()
+        .execute(
+            make_codex_req(
+                "root-child-die",
+                "root-child-die",
+                false,
+                "gpt-5.4",
+                &["interactive"],
+            ),
+            strict_queued_ctx("req_cdie_parent_1"),
+        )
+        .await
+        .unwrap();
+    let parent_acct = parent1.metadata().provider_account_id().clone();
+    while let Some(event) = parent1.next().await {
+        event.expect("parent1 ok");
+    }
+
+    // 2. child 溢出至 B 并持有独立 child_binding_key -> B
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(parent_acct.clone(), make_signals(1, 0, None));
+    let mut child1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-child-die", "child-die-1", true, "gpt-5.4", &["auto"]),
+            strict_queued_ctx("req_cdie_child_1"),
+        )
+        .await
+        .unwrap();
+    let child_acct = child1.metadata().provider_account_id().clone();
+    while let Some(event) = child1.next().await {
+        event.expect("child1 ok");
+    }
+    assert_ne!(child_acct, parent_acct);
+    assert_eq!(affinity.binding_count(), 2);
+
+    // 3. 停用 B（永久不可用）-> 非续接 child Turn 2 不得死等 30s，必须立即迁移至 C 且不动根绑定 A
+    leases.signals.lock().unwrap().clear();
+    store.set_enabled(&child_acct, false).await.unwrap();
+    let mut child2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.clone().execute(
+            make_codex_req("root-child-die", "child-die-1", true, "gpt-5.4", &["auto"]),
+            strict_queued_ctx("req_cdie_child_2"),
+        ),
+    )
+    .await
+    .expect("child with dead own binding must migrate instead of deadlocking")
+    .unwrap();
+    let migrated_child_acct = child2.metadata().provider_account_id().clone();
+    while let Some(event) = child2.next().await {
+        event.expect("child2 migrated ok");
+    }
+    assert_ne!(migrated_child_acct, child_acct);
+    assert_ne!(migrated_child_acct, parent_acct);
+    assert_eq!(
+        affinity
+            .load(&ProviderKind::new("openai").unwrap(), &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&parent_acct),
+        "root binding must remain on parent account A"
+    );
+
+    // 4. parent 再次请求仍严格回到 A
+    let mut parent2 = provider
+        .execute(
+            make_codex_req(
+                "root-child-die",
+                "root-child-die",
+                false,
+                "gpt-5.4",
+                &["interactive"],
+            ),
+            strict_queued_ctx("req_cdie_parent_2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent2.metadata().provider_account_id(), &parent_acct);
+    while let Some(event) = parent2.next().await {
+        event.expect("parent2 ok");
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn parent_root_401_does_not_block_already_overflowed_child_turn_2() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let server = MockServer::start().await;
+    // wiremock 按先挂载优先匹配：parent Turn 2 在 A 上返回高危 401，锁定 root 会话
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_a",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pa_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_pa_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_a",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "account_deactivated", "message": "account deactivated"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_b",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cb_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cb_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let root_key = test_root_affinity_key("root-p401", "key_contract");
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &root_key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity,
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. parent A 正常完成
+    let mut p1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p401", "root-p401", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p401_p1"),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = p1.next().await {
+        event.expect("p1 ok");
+    }
+
+    // 2. child 溢出至 B 建立独立子绑定
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(primary_id.clone(), make_signals(1, 0, None));
+    let mut c1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p401", "child-p401", true, "gpt-5.4", &["auto"]),
+            strict_ctx("req_p401_c1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        c1.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = c1.next().await {
+        event.expect("c1 ok");
+    }
+
+    // 3. parent A 在 root 上遭遇高危 401，锁定根会话
+    leases.signals.lock().unwrap().clear();
+    let mut p2 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p401", "root-p401", false, "gpt-5.4", &["interactive"]),
+            strict_ctx("req_p401_p2"),
+        )
+        .await
+        .unwrap();
+    let mut saw_401 = false;
+    while let Some(event) = p2.next().await {
+        if let Err(err) = event {
+            assert_eq!(err.upstream_status(), Some(401));
+            saw_401 = true;
+            break;
+        }
+    }
+    assert!(saw_401);
+
+    // 4. 已独立绑定 B 的 child Turn 2 仍须成功通过（不得被 validate_selected_affinity 误查根会话 401 拦截）
+    let child_turn2_ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_p401_c2").unwrap(),
+            ClientApiKeyId::new("key_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+            .with_account_affinity(AccountAffinity::Strict),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope.clone()),
+        Some(ContinuationBinding::Pinned(NativeContinuationPin::new(
+            PreviousResponseId::new("resp_cb_ok"),
+            PreviousResponseId::new("resp_cb_ok"),
+            ClientApiKeyId::new("key_contract").unwrap(),
+            ProviderKind::new("openai").unwrap(),
+            ProviderAccountId::new("acct_subagent_b").unwrap(),
+        ))),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native);
+    let mut c2 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-p401", "child-p401", true, "gpt-5.4", &["auto"]),
+            child_turn2_ctx,
+        )
+        .await
+        .expect("already overflowed child turn 2 on B must not be blocked by root 401 on A");
+    assert_eq!(
+        c2.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = c2.next().await {
+        event.expect("c2 ok");
+    }
+
+    // 5. 未曾溢出的新 sibling child 仍受 root 401 锁约束，不可切换至 B
+    store.set_enabled(&primary_id, false).await.unwrap();
+    let blocked = provider
+        .execute(
+            make_codex_req("root-p401", "sibling-blocked", true, "gpt-5.4", &["auto"]),
+            strict_ctx("req_p401_sib"),
+        )
+        .await
+        .err()
+        .expect("root 401 guard must stay active for un-overflowed sibling");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    assert_eq!(
+        blocked.client_visible_upstream_error().unwrap().code(),
+        Some("session_account_auth_failed")
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn temporary_overflow_strips_cross_account_trace_and_session_headers() {
+    use base64::Engine as _;
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_xacct_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_xacct_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let root_key = test_root_affinity_key("root-xacct", "key_contract");
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &root_key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(primary_id, make_signals(1, 0, None));
+    let provider =
+        provider_with_affinity_and_base_url_and_leases(&store, affinity, server.uri(), leases);
+    let encode = |v: &str| base64::engine::general_purpose::STANDARD.encode(v.as_bytes());
+    let body = json!({
+        "model": "gpt-5.4",
+        "input": "hello",
+        "client_metadata": {
+            "x-codex-turn-metadata": json!({
+                "session_id": "root-xacct",
+                "thread_id": "child-xacct",
+                "subagent_kind": "thread_spawn"
+            }).to_string(),
+        }
+    });
+    let ctx = Map::from_iter([
+        ("use_websocket".into(), json!(false)),
+        (
+            "opaque_request_headers".into(),
+            json!([
+                ["x-jx-client-tier", encode("auto")],
+                [
+                    "traceparent",
+                    encode("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
+                ],
+                ["tracestate", encode("vendor=alpha")],
+                [
+                    "sentry-trace",
+                    encode("0123456789abcdef0123456789abcdef-0123456789abcdef-1")
+                ],
+                ["baggage", encode("sentry-environment=prod")],
+            ]),
+        ),
+    ]);
+    let attempt = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_xacct_overflow").unwrap(),
+            ClientApiKeyId::new("key_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+            .with_account_affinity(AccountAffinity::Strict),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+        None,
+        CancellationToken::new(),
+    );
+    let mut stream = provider
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                        .unwrap()
+                        .with_context(ctx),
+                )),
+            ),
+            attempt,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    while let Some(event) = stream.next().await {
+        event.expect("xacct overflow ok");
+    }
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    for header in [
+        "traceparent",
+        "tracestate",
+        "sentry-trace",
+        "baggage",
+        "session-id",
+        "thread-id",
+        "x-jx-client-tier",
+    ] {
+        assert!(
+            received[0].headers.get(header).is_none(),
+            "temporary overflow from A to B must enter RequestAccountScope::Different and strip {header}"
+        );
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn ws_handshake_vs_frame_logical_thread_id_isolates_child_bindings() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in [
+        "acct_subagent_a",
+        "acct_subagent_b",
+        "acct_provider_contract",
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            [
+                "acct_subagent_a",
+                "acct_subagent_b",
+                "acct_provider_contract",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    ProviderAccountId::new(id).unwrap(),
+                    RuntimeAccount::new(ProviderKind::new("openai").unwrap(), BTreeSet::new()),
+                )
+            })
+            .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ws_logic\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws_logic\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let root_key = test_root_affinity_key("root-ws-logic", "key_contract");
+    affinity
+        .bind(
+            &provider_kind,
+            &root_key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(primary_id.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases,
+    );
+    let make_ws_frame_req = |handshake_thread: &str, meta_thread: &str| {
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": "hello",
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({
+                    "session_id": "root-ws-logic",
+                    "thread_id": meta_thread,
+                    "subagent_kind": "thread_spawn"
+                }).to_string(),
+            }
+        });
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                    .unwrap()
+                    .with_context(Map::from_iter([
+                        ("use_websocket".into(), json!(false)),
+                        ("thread_id".into(), json!(handshake_thread)),
+                    ])),
+            )),
+        )
+    };
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. 握手 thread_id=root，但帧 metadata 逻辑 thread_id=child-a -> 仍须按 child-a 建立独立子绑定
+    let mut c_a = provider
+        .clone()
+        .execute(
+            make_ws_frame_req("root-ws-logic", "child-a"),
+            strict_ctx("req_ws_logic_a"),
+        )
+        .await
+        .unwrap();
+    let acct_a = c_a.metadata().provider_account_id().clone();
+    while let Some(event) = c_a.next().await {
+        event.expect("child-a ok");
+    }
+    assert_ne!(acct_a, primary_id);
+
+    // 2. 两个子线程共享非 root 握手 thread_id="shared-ws"，但逻辑 metadata 分别为 child-1 / child-2 -> 独立建键
+    for (req_id, meta_thread) in [("req_ws_logic_1", "child-1"), ("req_ws_logic_2", "child-2")] {
+        let mut s = provider
+            .clone()
+            .execute(
+                make_ws_frame_req("shared-ws", meta_thread),
+                strict_ctx(req_id),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = s.next().await {
+            event.expect("shared-ws child ok");
+        }
+    }
+    for tid in ["child-a", "child-1", "child-2"] {
+        let ck = test_child_affinity_key("root-ws-logic", tid, "key_contract");
+        assert!(
+            affinity.load(&provider_kind, &ck).await.unwrap().is_some(),
+            "logical thread_id {tid} must own its independent binding"
+        );
+    }
+    let wrong_handshake_key = test_child_affinity_key("root-ws-logic", "shared-ws", "key_contract");
+    assert!(
+        affinity
+            .load(&provider_kind, &wrong_handshake_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "transport handshake thread_id must not be used as logical child binding key"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn strict_root_busy_counterexamples_stay_equal_weight_and_preserve_root() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for (id, weight) in [
+        ("acct_subagent_a", 50),
+        ("acct_subagent_b", 50),
+        ("acct_provider_contract", 100),
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling(
+            id,
+            AccountConcurrencyLimit::new(3),
+            AccountWeight::new(weight).unwrap(),
+        );
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            [
+                "acct_subagent_a",
+                "acct_subagent_b",
+                "acct_provider_contract",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    ProviderAccountId::new(id).unwrap(),
+                    RuntimeAccount::new(ProviderKind::new("openai").unwrap(), BTreeSet::new()),
+                )
+            })
+            .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_p02_ce\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_p02_ce\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let b = ProviderAccountId::new("acct_subagent_b").unwrap();
+    let root_key = test_root_affinity_key("root-busy-ce", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_no_queue = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 反例 (a)：Strict root、max_waiting=0、A/B 同权 50、C 高权 100、A 租约 Busy -> 必须选 B 且根仍为 A
+    leases.busy_accounts.lock().unwrap().insert(a.clone());
+    let mut ce_a = provider
+        .clone()
+        .execute(
+            make_codex_req(
+                "root-busy-ce",
+                "root-busy-ce",
+                false,
+                "gpt-5.4",
+                &["interactive"],
+            ),
+            strict_no_queue("req_busy_ce_a"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ce_a.metadata().provider_account_id(), &b);
+    while let Some(event) = ce_a.next().await {
+        event.expect("ce_a ok");
+    }
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a)
+    );
+
+    // 反例 (b)：A Hit 撞号选出 B -> B 租约 Busy -> 不得穿透至高权 C，回退 A 且根仍为 A
+    leases.busy_accounts.lock().unwrap().clear();
+    leases.busy_accounts.lock().unwrap().insert(b.clone());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let mut ce_b = provider
+        .execute(
+            make_codex_req("root-busy-ce", "root-busy-ce", false, "gpt-5.4", &["auto"]),
+            strict_no_queue("req_busy_ce_b"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ce_b.metadata().provider_account_id(), &a);
+    while let Some(event) = ce_b.next().await {
+        event.expect("ce_b ok");
+    }
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a)
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn cold_capped_strict_root_with_queue_waits_instead_of_migrating_to_different_weight() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_provider_contract").await;
+    store.set_scheduling(
+        "acct_subagent_a",
+        AccountConcurrencyLimit::new(4),
+        AccountWeight::new(50).unwrap(),
+    );
+    store.set_scheduling(
+        "acct_provider_contract",
+        AccountConcurrencyLimit::new(4),
+        AccountWeight::new(100).unwrap(),
+    );
+    let scope = two_account_scope("acct_subagent_a", "acct_provider_contract");
+    let server = MockServer::start().await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let root_key = test_root_affinity_key("root-cold-diff-w", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    // A 冷启动受限 2/4，仅存在不同权重的 C (100)
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(2, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_cold_diff_weight_wait").unwrap(),
+            ClientApiKeyId::new("key_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+            .with_account_affinity(AccountAffinity::Strict)
+            .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                max_waiting: 1,
+                timeout: Duration::from_millis(80),
+            }),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+        None,
+        CancellationToken::new(),
+    );
+    let err = provider
+        .execute(
+            make_codex_req(
+                "root-cold-diff-w",
+                "root-cold-diff-w",
+                false,
+                "gpt-5.4",
+                &["auto"],
+            ),
+            ctx,
+        )
+        .await
+        .err()
+        .expect("cold-capped strict root with only different-weight C must queue on A");
+    assert_eq!(err.kind(), ProviderErrorKind::ConcurrencyQueueTimeout);
+    assert!(leases.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a)
+    );
+}
+
+#[tokio::test]
+async fn normal_non_cold_saturation_and_bound_child_secondary_collision_invariant() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in [
+        "acct_subagent_a",
+        "acct_subagent_b",
+        "acct_provider_contract",
+    ] {
+        create_account(&store, id).await;
+        // configured=2 时 min(2,2)==2，即使 t=0 也不会被标记为 cold_capped，验证正常容量饱和路径
+        store.set_scheduling(id, AccountConcurrencyLimit::new(2), AccountWeight::DEFAULT);
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            [
+                "acct_subagent_a",
+                "acct_subagent_b",
+                "acct_provider_contract",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    ProviderAccountId::new(id).unwrap(),
+                    RuntimeAccount::new(ProviderKind::new("openai").unwrap(), BTreeSet::new()),
+                )
+            })
+            .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_norm_sat\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_norm_sat\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let root_key = test_root_affinity_key("root-norm-sat", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_no_queue = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. 正常饱和（2/2，非 cold_capped）-> child 溢出至 B 并建立独立子绑定
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(2, 0, None));
+    let mut c1 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-norm-sat", "child-bound", true, "gpt-5.4", &["auto"]),
+            strict_no_queue("req_norm_sat_c1"),
+        )
+        .await
+        .unwrap();
+    let b = c1.metadata().provider_account_id().clone();
+    assert_ne!(b, a);
+    while let Some(event) = c1.next().await {
+        event.expect("c1 ok");
+    }
+
+    // 2. 已绑定 child -> B 在 B 健康但 in_flight=1 时禁止二次临时溢出至 C（固定留在 B）
+    leases.signals.lock().unwrap().clear();
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(b.clone(), make_signals(1, 0, None));
+    let mut c2 = provider
+        .clone()
+        .execute(
+            make_codex_req("root-norm-sat", "child-bound", true, "gpt-5.4", &["auto"]),
+            strict_no_queue("req_norm_sat_c2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c2.metadata().provider_account_id(), &b);
+    while let Some(event) = c2.next().await {
+        event.expect("c2 stays on B");
+    }
+
+    // 3. 已绑定 child 遵守配置 max_waiting=0（P2-2）：B 满载 2/2 时立即返回容量不可用，不强制等待 30s
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(b, make_signals(2, 0, None));
+    let err = tokio::time::timeout(
+        Duration::from_millis(500),
+        provider.execute(
+            make_codex_req("root-norm-sat", "child-bound", true, "gpt-5.4", &["auto"]),
+            strict_no_queue("req_norm_sat_c3"),
+        ),
+    )
+    .await
+    .expect("already-bound child must honor max_waiting=0 without forcing 30s wait")
+    .err()
+    .expect("saturated bound child returns capacity error");
+    assert_eq!(err.kind(), ProviderErrorKind::AccountCapacityUnavailable);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn first_time_child_overflow_401_locks_child_binding_and_leaves_root_unlocked() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    create_account(&store, "acct_subagent_b").await;
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    let scope = two_account_scope("acct_subagent_a", "acct_subagent_b");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_b",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "account_deactivated", "message": "account deactivated"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_subagent_a",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_root_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_root_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let b = ProviderAccountId::new("acct_subagent_b").unwrap();
+    let root_key = test_root_affinity_key("root-first-child-401", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity,
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. child 首次溢出至 B 并立即遭遇高危 401 -> 须锁定 child_binding_key
+    let mut c1 = provider
+        .clone()
+        .execute(
+            make_codex_req(
+                "root-first-child-401",
+                "child-401",
+                true,
+                "gpt-5.4",
+                &["auto"],
+            ),
+            strict_ctx("req_fc401_c1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c1.metadata().provider_account_id(), &b);
+    let mut saw_401 = false;
+    while let Some(event) = c1.next().await {
+        if let Err(err) = event {
+            assert_eq!(err.upstream_status(), Some(401));
+            saw_401 = true;
+            break;
+        }
+    }
+    assert!(saw_401);
+
+    // 2. 停用 B 后，child Turn 2 不得迁移至 A（child_binding_key 已被首次 401 锁定）
+    leases.signals.lock().unwrap().clear();
+    store.set_enabled(&b, false).await.unwrap();
+    let blocked = provider
+        .clone()
+        .execute(
+            make_codex_req(
+                "root-first-child-401",
+                "child-401",
+                true,
+                "gpt-5.4",
+                &["auto"],
+            ),
+            strict_ctx("req_fc401_c2"),
+        )
+        .await
+        .err()
+        .expect("first-time child 401 must lock child_binding_key");
+    assert_eq!(blocked.kind(), ProviderErrorKind::SessionPolicyRestricted);
+    assert_eq!(
+        blocked.client_visible_upstream_error().unwrap().code(),
+        Some("session_account_auth_failed")
+    );
+
+    // 3. 父会话 root 在 A 上不受任何影响，仍正常完成 200
+    let mut p1 = provider
+        .execute(
+            make_codex_req(
+                "root-first-child-401",
+                "root-first-child-401",
+                false,
+                "gpt-5.4",
+                &["interactive"],
+            ),
+            strict_ctx("req_fc401_p1"),
+        )
+        .await
+        .expect("root A must stay unlocked after child first-time 401 on B");
+    assert_eq!(p1.metadata().provider_account_id(), &a);
+    while let Some(event) = p1.next().await {
+        event.expect("parent ok");
+    }
+    server.verify().await;
 }

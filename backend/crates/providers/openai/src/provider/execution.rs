@@ -64,6 +64,11 @@ impl CodexProvider {
             generate.protocol_payload().context(),
             &middleware_headers,
         );
+        upstream.client_account_thread_id = crate::request_identity::account_thread_with_headers(
+            generate.protocol_payload().body(),
+            generate.protocol_payload().context(),
+            &middleware_headers,
+        );
         let processed = self.prepare_generate_request(&generate, upstream, &context);
         let native_scope = processed.checked_native_continuation_scope(&context, direct_model)?;
         let mut upstream_request = processed.upstream;

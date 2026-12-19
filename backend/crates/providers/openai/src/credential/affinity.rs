@@ -23,6 +23,7 @@ const AFFINITY_KEY_HASH_LENGTH: usize = 12;
 /// 一次请求派生出的账号亲和键及其结构化日志上下文
 pub(crate) struct CodexSessionAffinity {
     key: ProviderSessionAffinityKey,
+    child_thread_key: Option<ProviderSessionAffinityKey>,
     turn_alias: Option<(ProviderSessionAffinityKey, ProviderSessionAlias)>,
     key_hash: String,
     anchor_source: &'static str,
@@ -41,11 +42,17 @@ impl CodexSessionAffinity {
         Self {
             key_hash: short_key_hash(&key),
             key,
+            child_thread_key: None,
             anchor_source: "turn-session",
             session_id: None,
             follow_only: root.is_some() || alias.follow_only,
             turn_alias: Some((turn, alias)),
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn child_key(&self) -> Option<&ProviderSessionAffinityKey> {
+        self.child_thread_key.as_ref()
     }
 
     pub(crate) fn turn_alias(&self) -> Option<&ProviderSessionAffinityKey> {
@@ -131,11 +138,22 @@ pub(crate) fn derive_codex_session_affinity(
     request: &CodexResponsesRequest,
     client_api_key_id: &ClientApiKeyId,
 ) -> Option<CodexSessionAffinity> {
-    root_session_affinity(
-        request.client_account_session_id.as_deref(),
-        client_api_key_id,
-    )
-    .map(|affinity| affinity.with_follow_only(request.client_account_follow_only))
+    let session_id = non_empty(request.client_account_session_id.as_deref())?;
+    let mut affinity = root_session_affinity(Some(session_id), client_api_key_id)?
+        .with_follow_only(request.client_account_follow_only);
+    if let Some(thread_id) = non_empty(request.client_account_thread_id.as_deref())
+        .filter(|thread| *thread != session_id)
+    {
+        affinity.child_thread_key = opaque_affinity_key(
+            "client-session-thread",
+            &format!(
+                "{}\0{}\0{thread_id}",
+                client_api_key_id.as_str(),
+                affinity.key.expose_to_store()
+            ),
+        );
+    }
+    Some(affinity)
 }
 
 pub(crate) fn root_session_affinity(
@@ -347,6 +365,7 @@ fn session_affinity(
     let key_hash = short_key_hash(&key);
     Some(CodexSessionAffinity {
         key,
+        child_thread_key: None,
         turn_alias: None,
         key_hash,
         anchor_source,

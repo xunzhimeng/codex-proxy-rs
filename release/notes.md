@@ -1,3 +1,19 @@
+# v3.67.6
+
+修复同 `session-id` 并发子代理塌缩到单账号问题，引入独立子线程续接绑定、统一容量碰撞分流、冷启动软限阶梯并发与内部请求头全出口剥离。
+
+## 问题修复与改进
+
+- 新增逻辑线程 ID 驱动的独立 `child_thread_key` 子绑定（`provider-openai`）：非续传子代理临时溢出至同权账号后保留根会话绑定与独立子续接归属，子账号永久失效时安全迁移自身子绑定而不影响根会话，401 防切号锁按租约归属键隔离
+- 统一 `Hit` 碰撞、冷启动受限、正常并发上限饱和与租约 `Busy` 重选走先按权重过滤的 `select_equal_weight_alternate`；消除跨轮提前 `escape()` 造成的越权与根绑定误迁；临时溢出保持跨号上下文清理（`RequestAccountScope::Different`）并排除根模型/账号历史写入
+- 新增冷启动阶梯并发软上限（空闲 ≥30m 或从未活跃：`0–30s: 2`、`30–120s: 3`、`≥120s: max`）：有队列优先排队，仅无可用替代且 `max_waiting == 0` 时回退配置上限并记录 `tracing::warn!`
+- 在 HTTP/WS/Files/Live/Messages 全出站链路（含后置中间件）统一剥离内部协作头 `x-jx-client-tier`；字节级拆分逗号多值并取最严格层级（`auto > orca > interactive`）
+- 包含已合入的 `ebcd0c859`：catalog HTTP 401 时立即唤醒 OAuth 刷新
+
+## 升级须知
+
+- 本版本无新增数据库迁移，兼容未下发 `X-JX-Client-Tier` 的旧版网关；`active_sessions`、`session_last_model` 与冷启动状态为进程内内存态。
+
 # v3.67.5
 
 修复在途成功响应覆盖 OpenAI 凭据终态导致已吊销账号复活并触发二次定时刷新的问题。

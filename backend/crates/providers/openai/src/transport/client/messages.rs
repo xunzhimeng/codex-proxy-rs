@@ -43,6 +43,7 @@ impl CodexBackendClient {
             HeaderValue::from_static("application/json, text/event-stream"),
         );
         self.append_middleware_headers(&mut headers)?;
+        super::super::headers::strip_reserved_internal_headers(&mut headers);
         let body = if self.privacy.is_some() {
             let mut value =
                 serde_json::from_slice(&body).map_err(CodexClientError::RequestBodyEncode)?;
