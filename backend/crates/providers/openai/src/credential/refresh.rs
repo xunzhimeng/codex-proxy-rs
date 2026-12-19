@@ -264,6 +264,13 @@ impl CodexCredentialRefreshService {
         }
     }
 
+    fn is_immediate_refresh_in_flight(&self, account_id: &ProviderAccountId) -> bool {
+        self.immediate_refresh_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(account_id)
+    }
+
     /// 非阻塞唤醒单账号即时 OAuth 刷新；跨数据面 401 与额度 401 共享在途去重集合，
     /// 并复用刷新租约、退避窗口与模型目录失效逻辑
     pub(crate) fn spawn_immediate_refresh(
@@ -511,10 +518,11 @@ impl CodexCredentialRefreshService {
         reason: RefreshReason,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
         let account_id = due.account.id().to_string();
-        let recovery_window_exhausted = refresh_recovery_window_exhausted(
-            due.account.access_token_expires_at(),
-            SystemTime::now(),
-        );
+        if reason != RefreshReason::UnauthorizedRecovery
+            && self.is_immediate_refresh_in_flight(due.account.id())
+        {
+            return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id });
+        }
         let capacity = self
             .leases
             .try_acquire(ProviderLeaseRequest::RefreshCapacity(
@@ -539,20 +547,60 @@ impl CodexCredentialRefreshService {
                 return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id });
             }
         };
-        // 候选快照在取锁前读取，其他刷新或 Cookie 写回可能已推进版本
-        match self.repository.load_complete_data(&due.account).await {
-            Ok(_) => {}
-            Err(CredentialRepositoryError::RevisionConflict(_)) => {
+        // 候选快照在取锁前读取；其他刷新（如 401 即时唤醒）或管理端写入可能推进版本、
+        // 变更 next_refresh_at，或在不递增 credential_revision 的情况下将账号置为终态
+        let loaded = match self
+            .repository
+            .store()
+            .load_credential(due.account.id(), due.account.revision())
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    gateway_core::error::StoreErrorKind::Conflict
+                        | gateway_core::error::StoreErrorKind::InvalidData
+                        | gateway_core::error::StoreErrorKind::InvalidState
+                ) =>
+            {
                 return Ok(CodexCredentialRefreshOutcome::Stale { account_id });
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(CredentialRepositoryError::from(error).into()),
+        };
+        if loaded.account.provider().as_str() != PROVIDER_NAME
+            || !loaded.account.has_refresh_token()
+            || !matches!(
+                loaded.account.credential_state(),
+                CredentialState::Unknown | CredentialState::Ready
+            )
+            || loaded.account.next_refresh_at() != due.account.next_refresh_at()
+            || loaded.account.access_token_expires_at() != due.account.access_token_expires_at()
+        {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id });
         }
+        let CodexRuntimeCredential {
+            authentication: CodexRuntimeAuthentication::OAuth(secret),
+            ..
+        } = self.repository.decode_runtime_credential(&loaded)?
+        else {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id });
+        };
+        if secret.refresh_token.is_none() {
+            return Ok(CodexCredentialRefreshOutcome::Stale { account_id });
+        }
+        let due = DueCodexCredential {
+            account: loaded.account,
+            secret,
+        };
         let refresh_token = due
             .secret
             .refresh_token
             .as_ref()
             .ok_or(CodexCredentialRefreshError::InvalidRefreshResponse)?;
         let observed_at = SystemTime::now();
+        let recovery_window_exhausted =
+            refresh_recovery_window_exhausted(due.account.access_token_expires_at(), observed_at);
         let refresh_result = self
             .refresher
             .refresh_with_proxy_and_reason(
@@ -562,10 +610,15 @@ impl CodexCredentialRefreshService {
             )
             .await;
         if let Err(failure) = &refresh_result {
+            let operation = match reason {
+                RefreshReason::UnauthorizedRecovery => "unauthorized_recovery",
+                RefreshReason::Scheduled | RefreshReason::ProactiveExpiry => "scheduled_refresh",
+                RefreshReason::Forced => "forced_refresh",
+            };
             super::diagnostics::record_refresh_failure(
                 self.diagnostics.as_ref(),
                 &due.account,
-                "scheduled_refresh",
+                operation,
                 failure,
             )
             .await;

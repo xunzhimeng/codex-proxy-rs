@@ -3396,3 +3396,323 @@ fn ip_spreading_respects_smart_score_gap_guard() {
         );
     }
 }
+
+#[tokio::test]
+async fn new_session_burst_guard_steers_away_from_high_rpm_and_high_in_flight() {
+    let provider = ProviderKind::new("openai").unwrap();
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    for (recent_count, in_flight, expected) in [
+        (10, 0, "acct_second"),
+        (0, 2, "acct_second"),
+        (0, 1, "acct_first"),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        store.set_scheduling(
+            "acct_first",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::DEFAULT,
+        );
+        store.set_scheduling(
+            "acct_second",
+            AccountConcurrencyLimit::new(4),
+            AccountWeight::DEFAULT,
+        );
+        let feedback = Arc::new(AccountFeedbackStats::default());
+        let now = std::time::Instant::now();
+        for _ in 0..recent_count {
+            feedback.record_request_at(&provider, &first_id, "gpt-5.4", now, now);
+        }
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases.signals.lock().unwrap().insert(
+            first_id.clone(),
+            gateway_core::account::AccountRuntimeSignals {
+                in_flight,
+                recent_requests: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                shift_usage: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: None,
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+        );
+        let selector = selector_with_runtime(
+            &store,
+            leases,
+            Arc::new(MemorySessionAffinity::default()),
+            feedback,
+            Arc::new(MemoryCooldownPort::new()),
+        );
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_burst_guard").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(4).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: None,
+            })
+            .await
+            .expect("select account");
+        assert_eq!(
+            lease.account_id().as_str(),
+            expected,
+            "recent_count={recent_count}, in_flight={in_flight}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_session_burst_guard_preserves_preferred_strict_pinned_and_sticky_hits() {
+    let provider = ProviderKind::new("openai").unwrap();
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_first", "test-first");
+    create_account(&store, "acct_second", "test-second");
+    store.set_scheduling(
+        "acct_first",
+        AccountConcurrencyLimit::new(4),
+        AccountWeight::DEFAULT,
+    );
+    store.set_scheduling(
+        "acct_second",
+        AccountConcurrencyLimit::new(4),
+        AccountWeight::DEFAULT,
+    );
+    let feedback = Arc::new(AccountFeedbackStats::default());
+    let now = std::time::Instant::now();
+    for _ in 0..12 {
+        feedback.record_request_at(&provider, &first_id, "gpt-5.4", now, now);
+    }
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases.signals.lock().unwrap().insert(
+        first_id.clone(),
+        gateway_core::account::AccountRuntimeSignals {
+            in_flight: 2,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: None,
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        },
+    );
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let session_key = ProviderSessionAffinityKey::try_new("sess_burst_affinity").unwrap();
+    affinity
+        .bind(&provider, &session_key, &first_id, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let selector = selector_with_runtime(
+        &store,
+        leases,
+        affinity,
+        feedback,
+        Arc::new(MemoryCooldownPort::new()),
+    );
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+
+    for (label, strategy, affinity_mode, required, key) in [
+        (
+            "pinned",
+            RotationStrategy::RoundRobin,
+            AccountAffinity::Preferred,
+            Some(first_id.clone()),
+            None,
+        ),
+        (
+            "preferred",
+            RotationStrategy::RoundRobin,
+            AccountAffinity::Preferred,
+            None,
+            Some(&session_key),
+        ),
+        (
+            "strict",
+            RotationStrategy::RoundRobin,
+            AccountAffinity::Strict,
+            None,
+            Some(&session_key),
+        ),
+        (
+            "sticky",
+            RotationStrategy::Sticky,
+            AccountAffinity::Preferred,
+            None,
+            None,
+        ),
+    ] {
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_burst_affinity").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(strategy, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(affinity_mode),
+            AccountAttemptContext::new(BTreeSet::new(), required, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: key,
+            })
+            .await
+            .expect("select account");
+        assert_eq!(lease.account_id(), &first_id, "label={label}");
+    }
+}
+
+#[tokio::test]
+async fn new_session_burst_guard_falls_back_when_all_bursting_or_score_gap_exceeded() {
+    let provider = ProviderKind::new("openai").unwrap();
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    let second_id = ProviderAccountId::new("acct_second").unwrap();
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+
+    // 1. 所有候选均处于突发窗口内 -> 平滑回退保留原选择，不失败
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        let feedback = Arc::new(AccountFeedbackStats::default());
+        let now = std::time::Instant::now();
+        for id in [&first_id, &second_id] {
+            for _ in 0..10 {
+                feedback.record_request_at(&provider, id, "gpt-5.4", now, now);
+            }
+        }
+        let selector = selector_with_runtime(
+            &store,
+            Arc::new(TestLeaseCoordinator::default()),
+            Arc::new(MemorySessionAffinity::default()),
+            feedback,
+            Arc::new(MemoryCooldownPort::new()),
+        );
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_burst_all_busy").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(4).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: None,
+            })
+            .await
+            .expect("must fall back cleanly when all accounts are bursting");
+        assert_eq!(lease.account_id(), &first_id);
+    }
+
+    // 2. Smart 自定义权重下 [0.2, 1.0, 1.0, 0.5, 0.0, 0.0]，score_tolerance=0.05，max_gap=0.10
+    //    - acct_first(recent=10, quota=100%): 0.2*0.5 + 1.0 + 1.5 = 2.60
+    //    - acct_second(recent=0, quota=82%):  0.2*1.0 + 0.82 + 1.5 = 2.52 (分差 0.08 <= 0.10) -> 分流到 acct_second
+    //    - acct_second(recent=0, quota=10%):  0.2*1.0 + 0.10 + 1.5 = 1.80 (分差 0.80 > 0.10) -> 保留 acct_first
+    for (calm_quota_rank, expected) in [(8_200, "acct_second"), (1_000, "acct_first")] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        let feedback = Arc::new(AccountFeedbackStats::default());
+        let now = std::time::Instant::now();
+        for _ in 0..10 {
+            feedback.record_request_at(&provider, &first_id, "gpt-5.4", now, now);
+        }
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        {
+            let mut signals = leases.signals.lock().unwrap();
+            let base_signal = |quota_remaining_rank| gateway_core::account::AccountRuntimeSignals {
+                in_flight: 0,
+                recent_requests: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                shift_usage: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: Some(quota_remaining_rank),
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            };
+            signals.insert(first_id.clone(), base_signal(10_000));
+            signals.insert(second_id.clone(), base_signal(calm_quota_rank));
+        }
+        let selector = selector_with_runtime(
+            &store,
+            leases,
+            Arc::new(MemorySessionAffinity::default()),
+            feedback,
+            Arc::new(MemoryCooldownPort::new()),
+        );
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_burst_smart_gap").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_smart_scheduling(
+                    gateway_core::account::SmartSchedulingConfig::new([
+                        0.2, 1.0, 1.0, 0.5, 0.0, 0.0,
+                    ])
+                    .unwrap(),
+                ),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let lease = selector
+            .select(&SelectCodexCredential {
+                protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+                upstream_model: "gpt-5.4",
+                request_url: &url,
+                attempt: &attempt,
+                session_affinity_key: None,
+            })
+            .await
+            .expect("select account");
+        assert_eq!(
+            lease.account_id().as_str(),
+            expected,
+            "calm_quota_rank={calm_quota_rank}"
+        );
+    }
+}

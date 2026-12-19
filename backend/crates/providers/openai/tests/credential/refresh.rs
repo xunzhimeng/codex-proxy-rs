@@ -1777,3 +1777,217 @@ async fn scheduled_refresh_marks_account_expired_immediately_on_400_invalid_gran
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn scheduled_refresh_skips_stale_batch_after_unauthorized_recovery_marks_expired() {
+    struct UnauthorizedRecoveryBeforeAcquire {
+        recovery_service: Arc<CodexCredentialRefreshService>,
+        triggered: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProviderLeasePort for UnauthorizedRecoveryBeforeAcquire {
+        fn load_state<'a>(
+            &'a self,
+            _: &'a ClientApiKeyId,
+            _: &'a ProviderKind,
+            _: &'a [ProviderAccountId],
+            _pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+        ) -> BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>> {
+            Box::pin(async { panic!("refresh does not load scheduling state") })
+        }
+
+        fn try_acquire(
+            &self,
+            request: ProviderLeaseRequest,
+        ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
+            Box::pin(async move {
+                if let ProviderLeaseRequest::Refresh(ref refresh_req) = request
+                    && !self.triggered.swap(true, Ordering::SeqCst)
+                {
+                    // 模拟定时批次快照读取后、获取租约前，401 即时唤醒先命中上游并置 Expired（不递增 revision）
+                    let outcome = self
+                        .recovery_service
+                        .refresh_account_now(refresh_req.account_id())
+                        .await
+                        .expect("unauthorized recovery run");
+                    assert!(matches!(
+                        outcome,
+                        Some(CodexCredentialRefreshOutcome::Invalidated { .. })
+                    ));
+                }
+                Ok(ProviderLeaseAcquisition::Acquired(Box::new(())))
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let diagnostics = Arc::new(crate::RecordingDiagnostics::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": {
+                "code": "refresh_token_invalidated",
+                "message": "Your refresh token has been invalidated."
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let token_client = Arc::new(OpenAiTokenClient::new(
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test HTTP client"),
+        TokenClientConfig {
+            client_id: "test-public-client".to_owned(),
+            token_endpoint: format!("{}/oauth/token", server.uri()),
+        },
+        provider_openai::profile::CodexWireProfileState::new(Default::default()),
+        crate::support::runtime_policy(),
+    ));
+    let account_id = "acct_0502_race";
+    seed_refreshable_account(
+        &store,
+        account_id,
+        SystemTime::now() - Duration::from_secs(60),
+        None,
+    )
+    .await;
+    let before_revision = store
+        .account(account_id)
+        .expect("seeded account")
+        .revision();
+
+    let recovery_service = Arc::new(CodexCredentialRefreshService::new(
+        store.repository(),
+        token_client.clone(),
+        Arc::new(RefreshLeases::default()),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        diagnostics.clone(),
+    ));
+    let scheduled_service = CodexCredentialRefreshService::new(
+        store.repository(),
+        token_client,
+        Arc::new(UnauthorizedRecoveryBeforeAcquire {
+            recovery_service,
+            triggered: std::sync::atomic::AtomicBool::new(false),
+        }),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        diagnostics.clone(),
+    );
+
+    let outcomes = scheduled_service
+        .refresh_due()
+        .await
+        .expect("scheduled refresh cycle");
+    assert_eq!(
+        outcomes,
+        vec![CodexCredentialRefreshOutcome::Stale {
+            account_id: account_id.to_owned(),
+        }]
+    );
+    let after = store.account(account_id).expect("account after race");
+    assert_eq!(after.revision(), before_revision);
+    assert_eq!(after.credential_state(), CredentialState::Expired);
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+    let failures = diagnostics.0.lock().expect("diagnostics lock");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].operation, "unauthorized_recovery");
+}
+
+#[tokio::test]
+async fn scheduled_refresh_skips_stale_batch_on_banned_or_rescheduled_account() {
+    struct MutateBeforeAcquire {
+        store: Arc<MemoryAccountStore>,
+        mode: &'static str,
+    }
+
+    impl ProviderLeasePort for MutateBeforeAcquire {
+        fn load_state<'a>(
+            &'a self,
+            _: &'a ClientApiKeyId,
+            _: &'a ProviderKind,
+            _: &'a [ProviderAccountId],
+            _pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+        ) -> BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>> {
+            Box::pin(async { panic!("refresh does not load scheduling state") })
+        }
+
+        fn try_acquire(
+            &self,
+            request: ProviderLeaseRequest,
+        ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
+            Box::pin(async move {
+                if let ProviderLeaseRequest::Refresh(ref refresh_req) = request {
+                    let current = self
+                        .store
+                        .account(refresh_req.account_id().as_str())
+                        .expect("account");
+                    match self.mode {
+                        "banned" => {
+                            self.store
+                                .apply_state_change(AccountStateChange {
+                                    account_id: current.id().clone(),
+                                    expected_revision: current.revision(),
+                                    credential_state: CredentialState::Banned,
+                                    observed_at: SystemTime::now(),
+                                    error_reason: Some(AccountErrorReason::AccountBanned),
+                                    message: Some("account banned".to_owned()),
+                                })
+                                .await
+                                .expect("mark banned without revision bump");
+                        }
+                        "deferred" => {
+                            self.store
+                                .repository()
+                                .defer_refresh(
+                                    &current,
+                                    SystemTime::now() + Duration::from_secs(600),
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .expect("defer refresh");
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(ProviderLeaseAcquisition::Acquired(Box::new(())))
+            })
+        }
+    }
+
+    for mode in ["banned", "deferred"] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let account_id = format!("acct_stale_{mode}");
+        seed_refreshable_account(
+            &store,
+            &account_id,
+            SystemTime::now() - Duration::from_secs(60),
+            None,
+        )
+        .await;
+        let refresher = SingleUseRefresher::new();
+        let service = CodexCredentialRefreshService::new(
+            store.repository(),
+            refresher.clone(),
+            Arc::new(MutateBeforeAcquire {
+                store: Arc::clone(&store),
+                mode,
+            }),
+            Arc::new(RefreshCredentialState),
+            MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        );
+        let outcomes = service.refresh_due().await.expect("refresh cycle");
+        assert_eq!(
+            outcomes,
+            vec![CodexCredentialRefreshOutcome::Stale { account_id }],
+            "mode={mode}"
+        );
+        assert_eq!(refresher.calls(), 0, "mode={mode}");
+    }
+}

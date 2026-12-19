@@ -1500,13 +1500,23 @@ impl CodexCredentialSelector {
                             )
                         )
                 });
+                let has_bound_session =
+                    binding.is_some() && affinity_mode != AccountAffinity::Relaxed;
                 let selection = spread_selected_egress(
                     selection,
                     &candidates,
                     &context,
                     diagnostic,
                     pinned_account.is_some(),
-                    binding.is_some() && affinity_mode != AccountAffinity::Relaxed,
+                    has_bound_session,
+                );
+                let selection = guard_new_session_burst(
+                    selection,
+                    &candidates,
+                    &context,
+                    diagnostic,
+                    pinned_account.is_some(),
+                    has_bound_session,
                 );
                 request.attempt.trace().account_selection(
                     &candidates,
@@ -2504,6 +2514,41 @@ fn proxy_egress_key(proxy: &gateway_core::account::OutboundProxy) -> Option<(Str
     Some((host, port))
 }
 
+const NEW_SESSION_BURST_IN_FLIGHT: u32 = 2;
+const NEW_SESSION_BURST_RECENT_REQUESTS: u64 = 10;
+
+fn new_session_spreading_allowed(
+    context: &AccountSelectionContext,
+    diagnostic: bool,
+    has_pinned: bool,
+    has_bound_session: bool,
+) -> bool {
+    !diagnostic
+        && !has_pinned
+        && !has_bound_session
+        && context.policy.strategy() != RotationStrategy::Sticky
+}
+
+fn within_smart_score_gap(
+    selected: &AccountCandidate,
+    alt: &AccountCandidate,
+    context: &AccountSelectionContext,
+) -> bool {
+    if context.policy.strategy() != RotationStrategy::Smart {
+        return true;
+    }
+    let selected_score = gateway_core::account::smart_score(selected, context);
+    let alt_score = gateway_core::account::smart_score(alt, context);
+    // 仅在分差容忍范围内分流，避免为避开短期繁忙而改选低额度或高失败率账号
+    let max_gap = 2.0 * context.policy.smart_scheduling().score_tolerance();
+    selected_score - alt_score <= max_gap
+}
+
+fn is_bursting_candidate(candidate: &AccountCandidate) -> bool {
+    candidate.signals.in_flight >= NEW_SESSION_BURST_IN_FLIGHT
+        || candidate.signals.recent_requests >= NEW_SESSION_BURST_RECENT_REQUESTS
+}
+
 /// 新选号时对共享出站代理做软性分散：不突破权重、亲和、固定账号、插件选号或容量约束；
 /// 若同权重下没有空闲出口候选，则回退保留原选择
 fn spread_selected_egress<'a>(
@@ -2514,11 +2559,7 @@ fn spread_selected_egress<'a>(
     has_pinned: bool,
     has_bound_session: bool,
 ) -> Option<AccountSelection<'a>> {
-    if diagnostic
-        || has_pinned
-        || has_bound_session
-        || context.policy.strategy() == RotationStrategy::Sticky
-    {
+    if !new_session_spreading_allowed(context, diagnostic, has_pinned, has_bound_session) {
         return selection;
     }
     let selected = selection?;
@@ -2564,16 +2605,45 @@ fn spread_selected_egress<'a>(
     );
     if let Some(alt) = AccountSelector.select(candidates, &spread_context)
         && alt.candidate().account.weight() == selected.candidate().account.weight()
+        && within_smart_score_gap(selected.candidate(), alt.candidate(), context)
     {
-        if context.policy.strategy() == RotationStrategy::Smart {
-            let selected_score = gateway_core::account::smart_score(selected.candidate(), context);
-            let alt_score = gateway_core::account::smart_score(alt.candidate(), context);
-            // 仅在分差容忍范围内分散出口，避免为避开繁忙共享 IP 而改选低额度或高失败率账号
-            let max_gap = 2.0 * context.policy.smart_scheduling().score_tolerance();
-            if selected_score - alt_score > max_gap {
-                return Some(selected);
-            }
-        }
+        return Some(alt);
+    }
+    Some(selected)
+}
+
+/// 新选号时避免将突发并发或高 60s RPM 的新会话继续堆叠到同一账号；
+/// 不降低正常并发上限，不突破权重、亲和、固定账号、插件选号或 Smart 分差约束，
+/// 无合适替代候选时回退保留原选择
+fn guard_new_session_burst<'a>(
+    selection: Option<AccountSelection<'a>>,
+    candidates: &'a [AccountCandidate],
+    context: &AccountSelectionContext,
+    diagnostic: bool,
+    has_pinned: bool,
+    has_bound_session: bool,
+) -> Option<AccountSelection<'a>> {
+    if !new_session_spreading_allowed(context, diagnostic, has_pinned, has_bound_session) {
+        return selection;
+    }
+    let selected = selection?;
+    if selected.is_policy_choice() || selected.preferred() == PreferredAccountSelection::Hit {
+        return Some(selected);
+    }
+    if !is_bursting_candidate(selected.candidate()) {
+        return Some(selected);
+    }
+    let mut calm_context = context.clone();
+    calm_context.excluded_accounts.extend(
+        candidates
+            .iter()
+            .filter(|candidate| is_bursting_candidate(candidate))
+            .map(|candidate| candidate.account.id().clone()),
+    );
+    if let Some(alt) = AccountSelector.select(candidates, &calm_context)
+        && alt.candidate().account.weight() == selected.candidate().account.weight()
+        && within_smart_score_gap(selected.candidate(), alt.candidate(), context)
+    {
         return Some(alt);
     }
     Some(selected)
