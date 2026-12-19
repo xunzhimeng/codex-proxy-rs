@@ -374,6 +374,7 @@ async fn backend_http_should_send_codex_context_without_browser_headers() {
         "content-type",
         "cookie",
         "accept",
+        "accept-encoding",
         "x-client-request-id",
         "session-id",
         "x-codex-window-id",
@@ -524,6 +525,15 @@ async fn backend_http_should_zstd_compress_codex_responses_request_body() {
     let head = std::str::from_utf8(head).expect("HTTP head is UTF-8");
     assert_eq!(read_header_value(head, "content-encoding"), Some("zstd"));
     assert_eq!(
+        read_header_value(head, "accept-encoding"),
+        Some("zstd,gzip")
+    );
+    assert_eq!(read_header_value(head, "x-codex-exclude"), None);
+    assert_eq!(
+        read_header_value(head, "x-codex-exclude-stream-fields"),
+        None
+    );
+    assert_eq!(
         read_header_value(head, "content-type"),
         Some("application/json")
     );
@@ -551,7 +561,18 @@ fn queued_compression_yields_to_cancellation_and_releases_capacity() {
             write_completed_sse_response(&mut stream).await;
             request
         });
-        let mut request = codex_request("gpt-test", "compress after cancellation", Vec::new());
+        let mut body = codex_request_body(
+            "gpt-test",
+            "compress after cancellation",
+            vec![json!({
+                "role":"user",
+                "content":[{"type":"input_text","prompt_cache_breakpoint":null,"text":"hello"}],
+                "extension":{"untouched":true}
+            })],
+        );
+        body.insert("tools".into(), json!([{"type":"function","name":"echo"}]));
+        let original = serde_json::to_vec(&body).unwrap();
+        let mut request = CodexResponsesRequest::from_body(body);
         request.force_http_sse = true;
         let client = CodexBackendClient::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -570,11 +591,16 @@ fn queued_compression_yields_to_cancellation_and_releases_capacity() {
         assert!(
             timeout(
                 Duration::from_millis(50),
-                client.create_response(&request, request_context("req_cancel_compression", None)),
+                client.create_response_stream_with_pool_account(
+                    &mut request,
+                    request_context("req_cancel_compression", None),
+                    None,
+                ),
             )
             .await
             .is_err()
         );
+        assert_eq!(serde_json::to_vec(request.body()).unwrap(), original);
         assert!(
             !server.is_finished(),
             "cancelled preparation must not send upstream"
@@ -582,23 +608,31 @@ fn queued_compression_yields_to_cancellation_and_releases_capacity() {
         drop(release);
         blocker.await.unwrap();
 
-        timeout(
+        let response = timeout(
             Duration::from_secs(5),
-            client.create_response(
-                &request,
+            client.create_response_stream_with_pool_account(
+                &mut request,
                 request_context("req_after_compression_cancel", None),
+                None,
             ),
         )
         .await
         .unwrap()
         .unwrap();
+        collect_backend_response(response, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_vec(request.body()).unwrap(), original);
         let raw = server.await.unwrap();
         let separator = raw.windows(4).position(|part| part == b"\r\n\r\n").unwrap();
         let body = zstd::stream::decode_all(&raw[separator + 4..]).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap()["instructions"],
-            "compress after cancellation"
-        );
+        let mut expected = request.body().clone();
+        expected.insert("stream".into(), json!(true));
+        expected["input"][0]["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("prompt_cache_breakpoint");
+        assert_eq!(body, serde_json::to_vec(&expected).unwrap());
     });
 }
 

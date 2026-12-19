@@ -252,7 +252,7 @@ Provider 执行按 continuation、stream、failure、observation 和 worker 等�
 | `api/modules/` | 页面 HTTP 合同，模块名对应 `views/` 一级目录；复杂模块在同名目录内按功能拆分，业务类型由所属模块定义 |
 | `api/types/` | 跨业务模块共享的接口类型，如时间展示与请求位置；不依赖请求实现或业务模块 |
 | `api/request/` | 请求入口与插件链；负责会话恢复、重试、错误提示、错误归一化和原始／流式响应处理，页面不重复解释响应信封 |
-| `providers/` | 内置 Provider 的标识与图标，以及 `providers/<id>/` 内各 Provider 专属的账号导入格式与身份编辑器；跨 Provider 的编辑协调归共享组件 |
+| `providers/` | 注册内置 Provider 的标识、图标与账号能力。`providers/<id>/` 负责平台专属的账号导入格式、身份编辑器和连接测试上游错误解释。共享组件负责跨平台编辑协调和通用错误提示 |
 | `stores/modules/`、`router/`、`plugins/` | 应用级登录与界面状态、路由和初始化；服务端数据的权威仍在后端 |
 | `views/<页面>/index.vue`、`views/<页面>/components/` | 页面入口与页面内组件；多文件组件通过自己的 `index.vue` 提供界面，私有实现放在组件目录内 |
 | `views/<页面>/composables/`、`views/<页面>/utils/` | 页面查询、协调及多个组件共享的流程；页面内共享的纯函数 |
@@ -364,8 +364,10 @@ Core 的 [retry](../backend/crates/gateway-core/src/engine/retry.rs) 分别判�
 | 发送与副作用 | Provider 单向推进 `not_sent`、`sent` 或 `ambiguous`，插件外部副作用并入同一请求。结果不明不能推定为未发送 |
 | 下游交付 | API 可先交付 HTTP 保活头或 SSE 注释。Core 单独记录业务交付屏障，只有 Provider 明确标记的可替换前导保留重试资格。实际输出、未知不可替换事件或终态关闭相应窗口，事件按顺序即时交付 |
 | 恢复意图 | Provider 区分终止拒绝、同账号退避及耗尽动作、可换账号和有界传输恢复。Core 结合原生续接、发送及交付状态、外部副作用、取消和剩余预算作决定。终止拒绝禁止自动重试及传输回退 |
-| 同账号重试 | Core 按请求冻结的上限为每个账号分别计数，同账号的瞬态错误共用次数。Provider 提供退避参数和耗尽动作，传输恢复独立计数 |
+| 同账号重试 | Provider 按失败场景提供退避参数、等待建议超限时允许的策略和耗尽动作。Core 统一判断是否超限，按请求冻结的配置选取间隔并为每个账号分别计数。同账号的瞬态错误共用次数，传输恢复独立计数 |
 | 账号与预算 | Core 按前一次失败原因和实际账号变化计算故障换号次数。账号或模型额度耗尽、Provider 明确判定当前账号不支持模型时可重选，只消耗总路由尝试次数。跨 Provider 仍需满足冻结范围、能力与安全重放条件，耗尽时保留最后一次上游失败 |
+
+等待建议超限时默认执行耗尽动作。只有 Provider 为本次失败声明 `RetryAfterLimitPolicy::UseOverloadAction`，Core 才按[过载设置](api.md#容量拒绝与重试)决定直接返回错误、尝试换号或在网关内部按间隔重试同账号。直接返回时也不为续接迁移账号绑定。错误分类本身不授予重放资格。原生续接需要保留的连接和历史由 Provider 核验
 
 建连恢复沿 Provider 确认的故障类型处理。明确未发送的瞬时失败可先在原账号重试，确认代理入口不可达并决定换号后，只在本请求的后续选号中排除该入口。有效输出前的 WS 传输故障可按 Provider 的明确意图在原账号有界恢复，发送事实和原生状态归属保持不变。恢复信号由 API 投影给客户端，分类、等待与重放条件见[容量拒绝与重试](api.md#容量拒绝与重试)
 
@@ -386,7 +388,7 @@ Core 按原始协议提取搜索能力要求，Chat 的 `web_search_options` 同
 | --- | --- |
 | 提示词改写 | 设置编译器按配置顺序生成规则，预览与执行共用匹配逻辑。attempt 改写完成后，协议层定位系统文本，Core 匹配规则。计数由 Provider 解开封套后应用同一规则。见[提示词改写](api.md#提示词改写) |
 | 请求位置 | 运行快照仅在全局开关启用时生成覆盖，随计划进入 attempt。Provider 在选号后按代理与全局的优先级生成出站位置。见[请求位置](api.md#请求位置) |
-| 隐私 | Core 提供编译端口，OpenAI 解释路径、正则、承载结构与账号化名，Admin 保存及预览复用该实现。规则作用于单次出站副本，换号重算身份，重试从原请求重新构造。改写后的握手影响连接复用，发送前拒绝禁止重试。见[隐私策略](api.md#隐私策略) |
+| 隐私 | OpenAI 注册隐私策略实现，负责解释路径、正则、承载结构与账号化名。Admin 用它校验和预览，组合根把同一实现的编译端口注入 Core 快照。规则作用于单次出站副本，换号重算身份，重试从原请求重新构造。改写后的握手影响连接复用，发送前拒绝禁止重试。见[隐私策略](api.md#隐私策略) |
 | Fast | Core 按所选账号、模型及实际授权分组解析。请求显式覆盖优先，换号从冻结范围重算，OpenAI 在 attempt 中间件前应用。档位变化不迁移原生续接连接 |
 | 生图与协作子代理 | 权限随 Key 范围冻结。Core 在路由前和 attempt 改写后校验生图语义，普通图片输入不视为生图。API 识别 Codex 协作请求，并按同一 Key 权限投影原生目录能力。分组冲突、默认值和字段见[账号分组](api.md#6-账号分组) |
 
@@ -418,7 +420,7 @@ xAI 的 [transport](../backend/crates/providers/xai/src/transport/upstream_error
 - `codex` 拥有客户端模型目录投影、Guardian、子代理与轮次身份解析，Responses 入口组合这些扩展；Responses 同时服务 OpenAI 与 xAI，不绑定某个 Provider
 - `antigravity` 识别桌面端和 CLI 的模型发现请求，按上游声明筛选聊天和生图模型并排序；Core 提供权限范围内的目录来源，GenAI 入口保留原生模型对象并分页
 - `openai` 聚合当前绑定 OpenAI Provider 的 Images、独立 Search、视频与 Live 入口，通过 Core 端口调用上游能力；账号认证和上游传输仍由 Provider 拥有
-- `headers` 拥有数据面入站业务头与响应头边界，各协议直接使用公共头处理；跨协议 HTTP 规则和重试时间解析归 `gateway-protocol/http`，OpenAI/Codex 私有响应头分类归 `gateway-protocol/openai/headers`，API 出口组合两者
+- `headers` 控制数据面入站业务头和响应头的透传范围。`gateway-protocol/http` 定义跨协议 HTTP 规则和重试时间解析。`gateway-protocol/openai/headers` 识别 OpenAI/Codex 私有请求头与响应头。`gateway-protocol/request` 汇总各协议的客户端凭据，供 API 入站和各 Provider 出站共用。入站上下文保留安装 ID，出站时由所选账号接管
 
 ### 生成协议与转换
 
@@ -457,6 +459,7 @@ API 持有下游 WebSocket 的心跳、套接字和连接级取消，Core 通过
 OpenAI Provider 的连接池持有上游 socket。精确续接接手原连接时转移归属，撤销旧控制句柄。回收先移出可复用集合，再在锁外有界关闭，物理容量随 socket 释放。心跳不延长业务空闲寿命，已失效的 reservation 不能归池。连接初始化依实际发送的首个请求确定，后续请求与已有搜索声明不兼容时按新链或原生续接分别处理
 
 OpenAI Responses、Images、Video 与 Search 的会话与缓存标识按 `(Client Key, 账号安装身份)` 组合作用域稳定映射，换号后彻底切换出站标识与缓存域，不再跨账号关联。
+Responses 明确换号时，仅本次出站省略会话、线程与窗口 ID，本地选号逻辑不变，详见[会话标识与请求隔离](api.md#会话标识与请求隔离)。
 账号安装身份由所选账号与 Key 画像决定；后台请求和 Live 的关联标识沿用账号安装身份。
 OAuth 连接与续接状态按本地账号、上游用户和工作区隔离。Guardian 可按 Client Key、OAuth 账号和父响应 ID 获取有界、短期的路由 Cookie 快照，transport 复核来源和路径，缺失时按普通路由执行。Cookie 不参与选号或凭据写回。协议合同见 [WebSocket 与上游传输](api.md#websocket-与上游传输)
 
@@ -476,7 +479,9 @@ API 与 `gateway-protocol/http` 分别持有入站业务头和通用 HTTP 规则
 - 影响传输选择或历史匹配的请求兼容规则在选号后、传输分流前执行。仅影响上游编码的规则由 HTTP 和 WebSocket 共用，在生成出站正文时执行。原生 WebSocket 先匹配历史，出站插件接收已兼容的完整帧，见[正文兼容](api.md#正文兼容)
 - WebSocket 生成期间的中断策略按所选协议和最终上游端点判断。传输层在请求写入后把策略和控制通道一起绑定到本次尝试，API 按已交付的响应 ID 与绑定快照转发中断或回送拒绝事件。换号后按新绑定处理，见[消息转发与中断](api.md#消息转发与中断)
 
-Provider 拥有请求画像的默认值、校验、官方资料和 UA 生成。PostgreSQL 保存管理员及 Key 的选择，Core 冻结不透明画像，执行会话复用首次解析结果。选择透传时，Provider 保留入站客户端身份头，缺失时不补发。账号凭据、安装身份和会话隔离沿用各自的处理规则。后台账号操作使用全局画像，全局透传时使用平台默认画像。同一请求的重试保留请求画像。官方资料的版本缓存可重建，后台更新不修改用户选择。字段及优先级见 [Provider 客户端身份](api.md#provider-客户端身份)
+Provider 拥有请求画像的默认值、校验、官方资料和 UA 生成。PostgreSQL 保存管理员及 Key 的选择，Core 冻结不透明画像，执行会话复用首次解析结果。批量更新 Key 时，Admin 把独立的 `installationSeed` 交给唯一声明该能力的 Provider（当前为 OpenAI），由它在行锁内逐把合并原有画像。
+
+选择透传时，Provider 保留入站客户端身份头，缺失时不补发。账号凭据、安装身份和会话隔离沿用各自的处理规则。后台账号操作使用全局画像，全局透传时使用平台默认画像。同一请求的重试保留请求画像。官方资料的版本缓存可重建，后台更新不修改用户选择。字段及优先级见 [Provider 客户端身份](api.md#provider-客户端身份)
 
 ### Codex 原生生图与认证
 

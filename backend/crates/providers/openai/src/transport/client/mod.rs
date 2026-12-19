@@ -2,6 +2,7 @@
 
 mod backend;
 mod catalog;
+mod encoding;
 mod files;
 mod json;
 mod live;

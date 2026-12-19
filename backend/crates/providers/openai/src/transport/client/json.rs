@@ -143,11 +143,11 @@ impl CodexBackendClient {
                 .unwrap_or_default(),
         );
         let headers_started_at = Instant::now();
-        let response = self
-            .client
-            .execute(outbound)
-            .await
-            .map_err(CodexClientError::HttpJson)?;
+        let response = match endpoint {
+            JsonEndpoint::Native(_) => super::encoding::execute(&self.client, outbound).await,
+            _ => self.client.execute(outbound).await,
+        }
+        .map_err(CodexClientError::HttpJson)?;
         let upstream_headers_ms = elapsed_duration_millis(headers_started_at.elapsed());
         let http_version = http_version_name(response.version()).to_owned();
         let status = response.status();
@@ -190,7 +190,7 @@ impl CodexBackendClient {
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(gateway_protocol::http::is_event_stream)
         {
-            EndpointBody::Sse(super::stream::http_sse_stream(response, trace))
+            EndpointBody::Sse(super::stream::http_sse_stream(response, trace, None))
         } else {
             let bytes = response.bytes().await.map_err(CodexClientError::HttpJson)?;
             trace.capture("upstream.response.body", &bytes);

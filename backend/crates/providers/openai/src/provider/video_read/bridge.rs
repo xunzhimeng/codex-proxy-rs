@@ -232,7 +232,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
 
             let turn_result = execute_bridge_turn(
                 &client,
-                &turn_request,
+                &mut turn_request,
                 &active_account,
                 &installation_id,
                 &authorization,
@@ -790,7 +790,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
 #[expect(clippy::too_many_arguments)]
 async fn execute_bridge_turn(
     client: &CodexBackendClient,
-    turn_request: &CodexResponsesRequest,
+    turn_request: &mut CodexResponsesRequest,
     active_account: &ProviderAccount,
     installation_id: &str,
     authorization: &secrecy::SecretString,

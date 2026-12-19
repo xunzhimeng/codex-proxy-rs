@@ -345,6 +345,10 @@ print(completion.choices[0].message.content)
 同语义字段的模型支持范围、取值范围与业务有效性由 Provider 和上游判断。
 只有结构无法解码或不能正确表达的语义在本地返回 `400`，错误中的 `param` 指向字段，不回显字段值
 
+Chat 转为 Responses 时，网关默认通过 `x-codex-exclude: tools,usage.attribution` 和
+`x-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content`
+请求上游省略转换时用不到的响应字段。调用方显式指定其中任一请求头时，该头沿用调用方的值
+
 | 字段 | 支持与映射 |
 | --- | --- |
 | `messages[].role` | `system`、`developer`、`user`、`assistant`、`tool`，保持顺序；assistant 文本历史转为 `output_text` |
@@ -564,6 +568,8 @@ Responses 不透传下游的逐跳头、反代元数据（如 `cf-*`、`x-forwar
 `cdn-loop`）以及 `Accept-Encoding` / `Content-Encoding`。链路元数据和编解码能力
 由各段传输层独立管理；其余业务扩展头继续透传，不使用固定业务头白名单。
 此规则同时适用于上游 HTTP 和 WebSocket，不影响上游响应的 `cf-ray` 等诊断信息。
+网关向 Responses HTTP 上游声明 `Accept-Encoding: zstd,gzip`，边接收边解压响应。WebSocket 单独协商帧压缩。
+原生 Responses 请求仅在调用方提供时转发 `x-codex-exclude` 和 `x-codex-exclude-stream-fields`。
 Responses API Key 与 OAuth 共用[客户端身份设置](#provider-客户端身份)（`User-Agent`、`originator`、`version`）和业务头透传规则，
 包括会话、线程、Lite 和其他业务扩展头。
 上游认证只来自选中的账号；API Key 不携带 OAuth Cookie、ChatGPT 账号身份或下游的
@@ -593,7 +599,8 @@ Responses 也不透传 `x-stainless-*`、`Origin`、`Referer`、`sec-ch-ua*` 和
 `thread-id`、turn metadata 等 Codex 协议字段及未知业务扩展不受下游环境头过滤规则影响；
 Responses 明确换号时清理 `traceparent`、`tracestate`、`sentry-trace`、`baggage` 和
 `x-openai-fedramp`，同时清理正文、`client_metadata`、turn metadata 中的同名字段及
-`ws_request_header_*` 副本。同账号及归属未知时保留原值，业务输入和工具结果保持原始内容
+`ws_request_header_*` 副本。这些位置中的客户端会话归因字段 `ws_request_header_oai_client_session`
+也一并清理。清理仅作用于本次出站请求，同账号及归属未知时保留原值，业务输入和工具结果保持原始内容
 
 ##### 会话标识与请求隔离
 
@@ -605,8 +612,15 @@ UUIDv7 输入保留版本与有效结构，并在当前作用域内对毫秒时�
 官方格式的窗口 ID 保留 `{映射后的 thread_id}:{原窗口序号}` 结构，`context_window_id` 作为独立标识处理；
 非官方格式的窗口 ID 按普通标识映射。
 同一 Client Key 且同一账号安装身份内的原始标识保持相同映射；不同 Client Key 或不同账号使用独立的会话域。
+
+Responses 明确换号时，仅本次出站省略 `session_id`、`thread_id`、`window_id` 及对应的
+`session-id`、`thread-id`、`x-codex-window-id` 请求头。清理覆盖正文、`client_metadata`、turn metadata、
+WS 副本和已识别的 Desktop 自动 Git 上下文中的 `sessionId`、`threadId`。
+如果 `x-client-request-id` 复用了上述标识，网关移除该副本，请求头回退到本次网关请求 ID 的映射值。
+独立的请求 ID、`context_window_id` 和父线程引用沿用原映射。后续同账号请求再次携带这些会话字段时，网关照常映射。
+
 账号安装身份由所选账号和 Key 安装种子生成，用于账号身份字段与关联作用域隔离。无 Client Key 的后台请求按账号安装身份映射会话标识。
-HTTP 请求头、正文顶层字段与 `context.session_id`/`context.thread_id`、正文 metadata、WS 副本及已识别的 Desktop 自动 Git 上下文使用一致映射。
+HTTP 请求头、正文顶层字段与 `context.session_id`/`context.thread_id`、正文 metadata、WS 副本及已识别的 Desktop 自动 Git 上下文使用一致映射，UUIDv7 的创建时间偏移按作用域确定。
 轮次及父子轮次引用保留客户端原值，包括输入项的 `internal_chat_message_metadata_passthrough.turn_id`、
 请求 metadata 中的 `turn_id`、`parent_turn_id`、`root_turn_id`、`prediction_source_turn_id`，以及 `x-client-turn-id`、
 Images 的 `x-codex-image-turn-id` 和 Desktop 自动 Git 上下文的 `clientUserMessageId`。
@@ -969,6 +983,8 @@ OpenAI 原生链路的 `turn_rate_limit_exceeded` 按账号与上游模型记录
 已有会话沿用亲和、固定归属与排队策略：允许重选时可换号，后代线程跟随主会话等待，固定账号的普通冷却请求返回剩余等待时间。
 本次错误保留原始错误和 `Retry-After`，不因记录冷却而透明重放，由客户端按自身重试预算等待
 
+OpenAI 上游返回结构化 `tool_rate_limit_exceeded`（如 `/v1/alpha/search` 触发 `web_search_image` 工具限流）时，网关将其视为工具级限流，保留原始错误并直接透传，不触发重试、换号、账号冷却、模型冷却或 WebSocket 连接池驱逐
+
 ##### 流式交付与重试边界
 
 `/v1/responses` 流式请求尚未发出数据或心跳时，若上游 WS `error` 明确返回 400，
@@ -1020,15 +1036,25 @@ WebSocket 已连接、尚未交付有效输出时断线或超时，可按 `strea
 重试受[请求总尝试次数](#账号亲和与换号)约束。
 
 `maxRetryAfterSeconds` 限制网关接受的单次服务器建议等待，默认 240 秒，取值 0～4,294,967,295。
-建议时间超过上限时跳过同账号等待，按上表的耗尽动作安全换号或返回错误；无可用账号时返回最后一次上游错误。
-具有会话绑定的 OpenAI 原生续接在有效输出前遇到可安全重放的容量拒绝时，先按换号预算排除原账号并迁移绑定，
-再返回 `previous_response_not_found`，由客户端携带完整历史在替代账号开启新链。
-等于上限仍可等待，0 表示不接受正数等待；未提供有效建议时继续使用本地退避。
-该设置不限制请求总时长，不改变已交付不可重放输出、指定账号和换号次数等限制；保存后对新请求生效。
+等于上限仍按建议等待。上限为 0 时，所有正数建议都算超限。未提供有效建议时继续使用原有退避。
+建议超限时，默认跳过同账号等待，按该错误的耗尽动作尝试换号或返回错误。
+
+通用设置中的以下两项仅对 Provider 明确支持的场景生效。当前 OpenAI 在上游明确过载或容量不足、建议等待超限且允许安全重试时使用这套策略。普通 `503`、本地排队失败和传输恢复沿用各自的规则。
+
+- `overloadWaitAction` 指定过载等待超限后的处理方式，支持以下三个值。
+  - `return_error`（返回错误）直接返回上游错误和原始等待建议，网关不等待、不重试、不换号。
+  - `switch_account`（尝试换号，默认）跳过同账号等待，允许换号时尝试其他账号，无法换号时返回错误。
+  - `retry_same_account`（同账号重试）由网关在当前请求内按手动间隔重试，次数用完或上游禁止同账号重试时执行耗尽动作。重试成功时只返回成功结果，不附加先前失败的等待建议。
+- `overloadRetryDelaysSeconds` 默认 `[30, 60, 120]`。按顺序填写非负整数秒，允许重复，标签数量不受重试次数限制。`0` 表示立即重试，空列表表示跳过同账号退避并执行耗尽动作。按当前账号已用的重试次数取值，超出列表时沿用最后一项。若允许重试 3 次且填写 `[2, 5]`，三次分别等 2、5、5 秒。多填的间隔不会增加次数。
+
+等待仍受取消、请求截止时间和总尝试次数限制。设置保存后对新请求生效。最终失败时保留上游原始等待建议。
+
+对于依赖原连接的 OpenAI 原生续接，只有在有效输出前、上游允许安全重试且能再次取得匹配上一轮响应的原连接时，才在原账号重发增量。
+需要换号时，网关按换号预算排除原账号并迁移绑定，再返回 `previous_response_not_found`，由客户端携带完整历史在替代账号开启新链。
 
 上游错误对象 headers 中的 `x-retry-metadata: NO_MORE_RETRY` 表示拒绝继续重试当前账号。
-此时无论 `Retry-After` 长短，都跳过同账号退避和同账号传输恢复，并立即执行上表的耗尽动作：
-允许换号的容量拒绝按调度换号，`server_error` 直接返回该次上游错误。
+此时无论 `Retry-After` 长短，都跳过同账号退避和同账号传输恢复。
+过载建议超限且选择「返回错误」时直接返回错误，其余情况按上表的耗尽动作处理。
 没有其他可重试账号、换号预算或安全重放条件时，同样返回该次上游错误。
 
 已发送的容量失败计入[智能调度健康分](architecture.md#智能调度)，可用账号的会话亲和优先。
@@ -2744,7 +2770,7 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 | [模型映射](#模型映射) | `modelMappings` |
 | 凭据刷新 | `refreshMarginSeconds`、`refreshConcurrency` |
 | [并发与排队](#并发与排队) | `maxConcurrentPerAccount`、`maxWaitingPerKey`、`maxWaitingPerAccount`、`openaiGuardianReservedConcurrency`、`keyQueueTimeoutSeconds`、`accountQueueTimeoutSeconds`、`switchAccountOnQueueFailure` |
-| [同账号重试与等待](#容量拒绝与重试) | `maxSameAccountRetries`、`maxRetryAfterSeconds` |
+| [同账号重试与等待](#容量拒绝与重试) | `maxSameAccountRetries`、`maxRetryAfterSeconds`、`overloadWaitAction`、`overloadRetryDelaysSeconds` |
 | [亲和与换号](#账号亲和与换号) | `accountAffinity`、`sessionAffinityTtlHours`、`maxAccountRotations` |
 | [调度策略](#智能调度) | `rotationStrategy`、`smartScheduling`、`quotaResetWindowWeights` |
 | [请求解压](#请求解压上限) | `responsesMaxDecompressedBodyBytes` |
@@ -2897,8 +2923,8 @@ WebSocket 请求头在握手时发送。隐私规则改变握手头时，普通�
 处理结果稳定时可继续复用，不因每次执行删除动作而重连。
 依赖原连接的精确续接在响应排除项等连接归属条件仍匹配时保留原连接，规则变更不能撤回已有握手发送的值
 
-WebSocket 请求的 `client_metadata` 若携带 `ws_request_header_oai_client_session`，
-可在 `request_body` 范围用 `$.client_metadata.ws_request_header_oai_client_session` 配合 `remove_field` 删除。
+Responses [明确换号](#请求头与身份)时自动清理 `ws_request_header_oai_client_session`，无需启用隐私策略。
+如需每次请求都删除该字段，在 `request_body` 范围用 `$.client_metadata.ws_request_header_oai_client_session` 配合 `remove_field`。
 若自定义 turn metadata 中也包含同名字段，需在 `turn_metadata` 范围单独匹配 `$.ws_request_header_oai_client_session`
 
 `turn_metadata` 范围的 `$.workspaces` 配合 `remove_field` 删除整个工作区映射，工作区类型 `$.workspace_kind` 需单独匹配；
@@ -3041,7 +3067,7 @@ Chat Completions 和 Responses 通过原生 OpenAI Provider 选号时，优先�
 首次选号、同账号重试和过滤不可用候选不计换号次数。单个请求最多尝试路由 32 次，包括同账号瞬态重试和额度耗尽后的重选。
 重选仍受授权范围、固定账号、原生续接归属和安全重放条件限制。没有替代账号时保留最后一次上游错误
 
-设置更新请求须包含账号亲和、亲和时长、最大换号次数与[同账号重试次数](#容量拒绝与重试)。保存后对新请求生效，执行中请求及其重试沿用冻结值
+设置更新请求须包含账号亲和、亲和时长、最大换号次数与[同账号重试次数、等待上限及过载处理设置](#容量拒绝与重试)。保存后对新请求生效，执行中请求及其重试沿用冻结值
 
 ### 请求解压上限
 
@@ -3844,10 +3870,21 @@ OpenAI Responses 的 `provider.request.input` 与 `provider.request.outbound` �
 出站关联头仅保存指纹，`provider.request.account_scope` 保存账号归属依据及状态处理前后的指纹。
 这些观测不重组转发正文，准备发送不等同于确认发送，指纹也不证明上游缓存仍存在
 
+各阶段的 `input.reasoningItems` 统计当前整个输入数组中 `type=reasoning` 的项数，
+`input.firstReasoningIndex` 是首个推理项从 0 开始的下标，无匹配时为 `null`。输入缺失或不是数组时两者均为 `null`。
+核对原生出站时看 `provider.request.outbound`。使用 `previous_response_id` 续接时，计数为 0 只说明本次增量没有推理项，
+无法据此判断完整历史。出站插件接管时，`provider.request.native` 只反映插件改写前的正文
+
 `provider.response.usage` 从已解析的上游终态单独提取已知数值字段，区分缺失、无效和明确的零，
 同时保存共享 parser 的解析结果；`request.usage` 保存最终提交持久化前的网关归集值。
 `provider.response.parse_gap` 标记 JSON 或 canonical 投影失败，原始 wire 继续透传。
 上述关键事实随请求终态保存；未采集的事实无法由导出补回
+
+`provider.response.usage` 的 `inputTransformations.state` 描述上游终态的 `response.input_transformations`。
+`missing` 表示未提供，`invalid` 表示值不是数组（含 `null`），`empty` 和 `non_empty` 分别表示空数组和非空数组。
+仅数组提供 `reasoningRemoved` 和 `byReason`，分别统计 `type=reasoning` 且 `action=removed` 的总数和各原因次数。
+原因只保留 `organization_mismatch`、`end_user_mismatch`、`model_mismatch`、`prefix_mismatch` 和 `turn_boundary`，
+其余及缺失原因归入 `other`。非空数组也可能没有推理项移除记录。移除报告本身无法确定缓存未命中的原因
 
 #### 脱敏与导出限制
 

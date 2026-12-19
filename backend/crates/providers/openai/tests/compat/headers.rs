@@ -48,6 +48,8 @@ const DOWNSTREAM_CLIENT_HEADERS: &[(&str, &str)] = &[
 
 const BUSINESS_EXTENSION_HEADERS: &[(&str, &str)] = &[
     ("Accept-Language", "zh-CN"),
+    ("x-codex-exclude", "tools"),
+    ("x-codex-exclude-stream-fields", "delta.sequence_number"),
     ("x-session-id", "external-session"),
     ("x-conversation-id", "external-conversation"),
     ("x-openai-fedramp", "true"),
@@ -111,6 +113,7 @@ fn request_with_opaque_headers(
                 ],
                 ["x-openai-project", STANDARD.encode(b"unclassified-project")],
                 ["authorization", STANDARD.encode(b"Bearer client-secret")],
+                ["X-Goog-Api-Key", STANDARD.encode(b"downstream-key")],
                 [
                     "X-OpenAI-Actor-Authorization",
                     STANDARD.encode(b"proxy-managed")
@@ -263,9 +266,11 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
         assert!(raw_header_values(&raw, name).is_empty(), "leaked {name}");
     }
     for &(name, _) in DOWNSTREAM_TRANSPORT_HEADERS {
-        // HTTP 正文由 transport 重编码为 zstd，不能沿用下游 Content-Encoding
+        // 请求与响应的压缩各自协商，两个头都不能沿用下游的值
         if name == "content-encoding" {
             assert_eq!(raw_header_values(&raw, name), vec![b"zstd".to_vec()]);
+        } else if name == "accept-encoding" {
+            assert_eq!(raw_header_values(&raw, name), vec![b"zstd,gzip".to_vec()]);
         } else {
             assert!(
                 raw_header_values(&raw, name).is_empty(),
@@ -324,6 +329,7 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
     );
     for dropped in [
         "openai-beta",
+        "x-goog-api-key",
         "x-openai-actor-authorization",
         "x-oai-attestation",
         "x-oai-is",
@@ -470,6 +476,7 @@ async fn check_websocket_business_headers(session_id: Option<&str>) {
     assert_eq!(values("version"), vec![b"1.2.3".to_vec()]);
     assert!(values("x-openai-internal-codex-residency").is_empty());
     for dropped in [
+        "x-goog-api-key",
         "x-openai-actor-authorization",
         "x-oai-attestation",
         "x-oai-is",

@@ -560,16 +560,6 @@ impl Provider for CodexProvider {
         Ok(binding.is_none_or(|binding| scope.allows(binding.account_id())))
     }
 
-    fn compile_privacy_policy(
-        &self,
-        policy: &gateway_core::settings::privacy::CodexPrivacyPolicy,
-    ) -> Result<
-        Arc<dyn gateway_core::settings::privacy::CompiledPrivacyPolicy>,
-        gateway_core::settings::privacy::PrivacyError,
-    > {
-        crate::transport::privacy::compile(policy)
-    }
-
     fn resolve_request_profile(
         &self,
         configuration: &gateway_core::account::OpaqueProviderData,
@@ -887,7 +877,7 @@ impl Provider for CodexProvider {
             });
         if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
-                || (trigger == ClientReplayTrigger::UpstreamCapacity
+                || (trigger == ClientReplayTrigger::RetryAfterExceeded
                     && context.account_selection_policy().account_affinity()
                         == AccountAffinity::Relaxed))
         {
