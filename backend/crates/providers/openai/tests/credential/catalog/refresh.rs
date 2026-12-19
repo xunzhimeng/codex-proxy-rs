@@ -494,3 +494,207 @@ async fn manual_refresh_tracks_body_progress_and_keeps_the_catalog_on_stall() {
         );
     }
 }
+
+struct CatalogNoopCredentialState;
+
+impl gateway_core::provider_ports::ProviderCredentialStatePort for CatalogNoopCredentialState {
+    fn replace(
+        &self,
+        _: gateway_core::provider_ports::ProviderCredentialState,
+    ) -> futures::future::BoxFuture<'_, Result<(), gateway_core::provider_ports::ProviderStoreError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _: &'a ProviderAccountId,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<
+            Option<gateway_core::provider_ports::ProviderCredentialState>,
+            gateway_core::provider_ports::ProviderStoreError,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn clear<'a>(
+        &'a self,
+        _: &'a ProviderAccountId,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<bool, gateway_core::provider_ports::ProviderStoreError>,
+    > {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn record_refresh_backoff<'a>(
+        &'a self,
+        _: &'a ProviderAccountId,
+        _: Duration,
+    ) -> futures::future::BoxFuture<'a, Result<u32, gateway_core::provider_ports::ProviderStoreError>>
+    {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn clear_refresh_backoff<'a>(
+        &'a self,
+        _: &'a ProviderAccountId,
+    ) -> futures::future::BoxFuture<'a, Result<(), gateway_core::provider_ports::ProviderStoreError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn catalog_401_expires_access_token_and_wakes_immediate_refresh_while_500_does_not() {
+    let models_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": {"code": "token_revoked"}
+        })))
+        .mount(&models_server)
+        .await;
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": {"code": "refresh_token_invalidated", "message": "revoked"}
+        })))
+        .mount(&oauth_server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_catalog_401_wakeup";
+    let mut verified_account = profile("chatgpt-catalog-401-wakeup");
+    verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("token-catalog-401-wakeup"),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+
+    let refresher = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", oauth_server.uri()),
+            },
+            CodexWireProfileState::new(CodexWireProfile::default()),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh = Arc::new(
+        provider_openai::credential::CodexCredentialRefreshService::new(
+            store.repository(),
+            refresher,
+            Arc::new(crate::support::TestLeaseCoordinator::default()),
+            Arc::new(CatalogNoopCredentialState),
+            crate::support::runtime_policy(),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        ),
+    );
+    let catalog = service_with_catalog_cache(&store, models_server.uri(), catalog_cache());
+    catalog.bind_oauth_refresh(refresh);
+
+    let err = catalog
+        .refresh_account_catalog(&ProviderAccountId::new(account_id).unwrap())
+        .await;
+    assert!(matches!(
+        err,
+        Err(CodexCredentialCatalogError::Upstream {
+            status: Some(401),
+            ..
+        })
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store.account(account_id).unwrap().credential_state()
+            == gateway_core::account::CredentialState::Expired
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "catalog 401 should wake immediate OAuth refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let requests = oauth_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        String::from_utf8_lossy(&requests[0].body).contains("unauthorized_recovery"),
+        "expected unauthorized_recovery refresh reason"
+    );
+
+    // Non-401 (500) must not expire AT or wake OAuth refresh
+    let server_500 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .mount(&server_500)
+        .await;
+    let oauth_500 = MockServer::start().await;
+    let store_500 = Arc::new(MemoryAccountStore::default());
+    let id_500 = "acct_catalog_500_no_wakeup";
+    let mut verified_500 = profile("chatgpt-catalog-500-no-wakeup");
+    verified_500.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    store_500
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: id_500.to_owned(),
+            name: id_500.to_owned(),
+            secret: secret("token-catalog-500-no-wakeup"),
+            verified_account: verified_500,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let refresher_500 = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", oauth_500.uri()),
+            },
+            CodexWireProfileState::new(CodexWireProfile::default()),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh_500 = Arc::new(
+        provider_openai::credential::CodexCredentialRefreshService::new(
+            store_500.repository(),
+            refresher_500,
+            Arc::new(crate::support::TestLeaseCoordinator::default()),
+            Arc::new(CatalogNoopCredentialState),
+            crate::support::runtime_policy(),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        ),
+    );
+    let catalog_500 = service_with_catalog_cache(&store_500, server_500.uri(), catalog_cache());
+    catalog_500.bind_oauth_refresh(refresh_500);
+    let err_500 = catalog_500
+        .refresh_account_catalog(&ProviderAccountId::new(id_500).unwrap())
+        .await;
+    assert!(matches!(
+        err_500,
+        Err(CodexCredentialCatalogError::Upstream {
+            status: Some(500),
+            ..
+        })
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(oauth_500.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        store_500.account(id_500).unwrap().credential_state(),
+        gateway_core::account::CredentialState::Ready
+    );
+}

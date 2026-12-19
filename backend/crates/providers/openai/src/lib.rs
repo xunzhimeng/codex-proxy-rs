@@ -202,6 +202,7 @@ pub async fn initialize(
     if config.oauth_refresh_enabled() {
         selector = selector.with_oauth_refresh(Arc::clone(&refresh));
         quota.bind_oauth_refresh(Arc::clone(&refresh), Some(Arc::clone(&catalog)));
+        catalog.bind_oauth_refresh(Arc::clone(&refresh));
     }
     let selector = Arc::new(selector);
     let core = Arc::new(

@@ -7,7 +7,7 @@ mod refresh;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -292,7 +292,7 @@ pub enum CodexCredentialCatalogError {
     #[error(transparent)]
     Credential(#[from] CredentialRepositoryError),
     #[error("Codex model catalog upstream query failed: {detail}")]
-    Upstream { detail: String },
+    Upstream { detail: String, status: Option<u16> },
     #[error("Codex model catalog storage is unavailable")]
     Store(#[from] StoreError),
     #[error("Codex model catalog cache is unavailable")]
@@ -356,6 +356,7 @@ pub struct CodexCredentialCatalogService {
     retry_changed: Arc<Notify>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     publication: Arc<std::sync::Mutex<()>>,
+    oauth_refresh: Arc<OnceLock<Arc<crate::credential::refresh::CodexCredentialRefreshService>>>,
 }
 
 impl CodexCredentialCatalogService {
@@ -379,6 +380,65 @@ impl CodexCredentialCatalogService {
             retry_changed: Arc::new(Notify::new()),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             publication: Default::default(),
+            oauth_refresh: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// 绑定目录查询命中 HTTP 401 后的即时非阻塞 OAuth 刷新唤醒服务
+    pub fn bind_oauth_refresh(
+        &self,
+        refresh: Arc<crate::credential::refresh::CodexCredentialRefreshService>,
+    ) {
+        let _ = self.oauth_refresh.set(refresh);
+    }
+
+    async fn handle_unauthorized(&self, scope: &CodexCatalogScope, observed_at: SystemTime) {
+        let Some(refresh) = self.oauth_refresh.get() else {
+            return;
+        };
+        let account = match self.repository.store().get_account(&scope.account_id).await {
+            Ok(Some(account)) => account,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %scope.account_id,
+                    %error,
+                    "OpenAI catalog 401 failed to reload account before refresh wake-up"
+                );
+                return;
+            }
+        };
+        if account.provider().as_str() != "openai"
+            || account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+            || !account.has_refresh_token()
+            || account.revision() != scope.revision
+            || !matches!(
+                account.credential_state(),
+                CredentialState::Ready | CredentialState::Unknown
+            )
+            || account
+                .next_refresh_at()
+                .is_some_and(|retry_at| retry_at > observed_at)
+        {
+            return;
+        }
+        match self
+            .repository
+            .store()
+            .expire_access_token(&account, observed_at)
+            .await
+        {
+            Ok(true) => {
+                refresh.spawn_immediate_refresh(account.id().clone(), Some(Arc::new(self.clone())));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %scope.account_id,
+                    %error,
+                    "OpenAI catalog 401 failed to expire access token before refresh wake-up"
+                );
+            }
         }
     }
 
@@ -520,7 +580,21 @@ impl CodexCredentialCatalogService {
     ) -> Result<(CodexAccountCatalog, CatalogWrite<'a>, AccountEntry), CodexCredentialCatalogError>
     {
         let observed_at = SystemTime::now();
-        let mut fetched = self.fetch_account_models(client, account, mode).await?;
+        let mut fetched = match self.fetch_account_models(client, account, mode).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                if matches!(
+                    error,
+                    CodexCredentialCatalogError::Upstream {
+                        status: Some(401),
+                        ..
+                    }
+                ) {
+                    self.handle_unauthorized(scope, observed_at).await;
+                }
+                return Err(error);
+            }
+        };
         let observed = AccountCatalogObservation {
             account_id: account.id().clone(),
             revision: account.revision(),
@@ -656,6 +730,7 @@ impl CodexCredentialCatalogService {
             .model_client_for_account(client, account)
             .map_err(|error| CodexCredentialCatalogError::Upstream {
                 detail: error.to_string(),
+                status: None,
             })?;
         if let super::CodexRuntimeAuthentication::ApiKey(auth) = &credential.authentication
             && auth.configuration.protocol == super::ApiKeyProtocol::Messages
@@ -677,11 +752,18 @@ impl CodexCredentialCatalogService {
                     .await
                     .map_err(|_| CodexCredentialCatalogError::Upstream {
                         detail: "model catalog timed out".to_owned(),
+                        status: None,
                     })?
             }
             CatalogFetchMode::Recovery => fetch.await,
         }
         .map_err(|error| CodexCredentialCatalogError::Upstream {
+            status: match &error {
+                crate::transport::CodexClientError::Upstream { status, .. } => {
+                    Some(status.as_u16())
+                }
+                _ => None,
+            },
             detail: error.to_string(),
         })
     }
