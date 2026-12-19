@@ -265,7 +265,12 @@ impl CodexBackendClient {
         Ok(CodexBackendStreamingResponse {
             routing_affinity: None,
             body: observe_http_sse_rate_limits(
-                http_sse_stream(response, trace, final_chunk.clone()),
+                http_sse_stream(
+                    response,
+                    trace,
+                    final_chunk.clone(),
+                    self.effective_http_stream_idle_timeout(),
+                ),
                 Arc::clone(&rate_limit_updates),
             ),
             final_chunk,
@@ -984,7 +989,13 @@ pub(super) fn http_sse_stream(
     response: ReqwestResponse,
     trace: TraceContext,
     final_chunk: Option<HttpFinalChunk>,
+    idle_timeout: Duration,
 ) -> CodexBackendSseStream {
+    let idle_timeout = if idle_timeout.is_zero() {
+        UPSTREAM_STREAM_IDLE_TIMEOUT
+    } else {
+        idle_timeout
+    };
     Box::pin(async_stream::stream! {
         let mut body = HttpSseBody {
             stream: Box::pin(response.bytes_stream().map_err(CodexClientError::Http)),
@@ -992,11 +1003,11 @@ pub(super) fn http_sse_stream(
         };
         let mut capture = StreamCapture::new(trace.clone());
         loop {
-            let chunk = match tokio::time::timeout(UPSTREAM_STREAM_IDLE_TIMEOUT, body.stream.next()).await {
+            let chunk = match tokio::time::timeout(idle_timeout, body.stream.next()).await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(_) => Err(CodexClientError::StreamIdleTimeout {
-                    timeout: UPSTREAM_STREAM_IDLE_TIMEOUT,
+                    timeout: idle_timeout,
                 }),
             };
             match &chunk {
