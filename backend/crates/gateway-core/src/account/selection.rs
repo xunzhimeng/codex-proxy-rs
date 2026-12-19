@@ -1254,7 +1254,8 @@ fn quota_score(remaining: Option<u64>) -> f64 {
     remaining.map_or(0.5, |quota| quota.min(10_000) as f64 / 10_000.0)
 }
 
-pub(crate) fn smart_score(candidate: &AccountCandidate, context: &AccountSelectionContext) -> f64 {
+#[must_use]
+pub fn smart_score(candidate: &AccountCandidate, context: &AccountSelectionContext) -> f64 {
     let config = context.policy.smart_scheduling();
     let now = context.now;
     let load = load_score(candidate, context);

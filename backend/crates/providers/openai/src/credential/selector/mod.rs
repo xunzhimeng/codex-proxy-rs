@@ -86,7 +86,6 @@ pub struct CodexCredentialSelector {
     session_auth_failures: Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAuthFailure>>,
     next_session_auth_failure_generation: AtomicU64,
     oauth_refresh: Option<Arc<CodexCredentialRefreshService>>,
-    oauth_refresh_in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
 }
 
 impl CodexCredentialSelector {
@@ -139,7 +138,6 @@ impl CodexCredentialSelector {
             )),
             next_session_auth_failure_generation: AtomicU64::new(1),
             oauth_refresh: None,
-            oauth_refresh_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 

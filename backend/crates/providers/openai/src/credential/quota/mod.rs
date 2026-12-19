@@ -28,7 +28,7 @@ pub use snapshot::{
     CodexQuotaWindowRole, parse_codex_quota_usage,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt as _;
@@ -191,6 +191,10 @@ pub struct CodexCredentialQuotaService {
     reset_consume_locks: ResetCreditLocks,
     /// 首查随机延迟采样器；测试注入固定值获得确定性节奏。
     initial_sync_delays: CodexInitialSyncDelays,
+    oauth_refresh: OnceLock<(
+        Arc<super::refresh::CodexCredentialRefreshService>,
+        Option<Arc<super::catalog::CodexCredentialCatalogService>>,
+    )>,
 }
 
 /// 首查随机延迟采样器：每次调用为一个账号返回独立随机延迟

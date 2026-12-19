@@ -101,6 +101,7 @@ pub(super) struct FakeProviderAdmin {
     profile_result: Mutex<Result<ProviderProfileStatistics, ProviderAdminErrorKind>>,
     subscription_result: Mutex<Result<Option<ProviderSubscription>, ProviderAdminErrorKind>>,
     personal_info_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    auth_rejections: Mutex<Vec<(ProviderAccountId, Revision, String, u16)>>,
 }
 
 impl FakeProviderAdmin {
@@ -138,6 +139,7 @@ impl FakeProviderAdmin {
             profile_result: Mutex::new(Ok(empty_profile_statistics())),
             subscription_result: Mutex::new(Ok(None)),
             personal_info_barrier: Mutex::new(None),
+            auth_rejections: Mutex::default(),
         })
     }
 
@@ -301,6 +303,22 @@ impl FakeProviderAdmin {
 
 #[async_trait]
 impl ProviderAdmin for FakeProviderAdmin {
+    async fn report_auth_rejection(
+        &self,
+        account_id: &ProviderAccountId,
+        expected_revision: Revision,
+        url: &str,
+        status: u16,
+    ) -> Result<bool, ProviderAdminError> {
+        self.auth_rejections.lock().unwrap().push((
+            account_id.clone(),
+            expected_revision,
+            url.to_owned(),
+            status,
+        ));
+        Ok(true)
+    }
+
     fn account_usage_lookback(
         &self,
     ) -> gateway_admin::model::provider_credentials::AccountUsageLookback {
@@ -4315,6 +4333,44 @@ async fn plugin_quota_refresh_uses_native_provider_without_changing_configuratio
         ]
     );
     assert!(!recorded(&events).contains(&"snapshot.publish_committed"));
+}
+
+#[tokio::test]
+async fn plugin_auth_rejection_checks_status_and_revision_before_forwarding() {
+    let events = events();
+    let provider = FakeProviderAdmin::new("openai", events.clone());
+    let store = FakeAccountStore::new("openai", events.clone());
+    let access = gateway_admin::initialize_plugin_accounts(
+        ProviderAdminRegistry::new([provider.clone() as Arc<dyn ProviderAdmin>]).unwrap(),
+        store,
+        Arc::new(RecordingAccountPublication(events)),
+        None,
+    );
+    let id = ProviderAccountId::new("acct_test").unwrap();
+    let url = "https://chatgpt.com/backend-api/codex/responses";
+    assert!(
+        !access
+            .report_auth_rejection(&id, revision(1), url, 200)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !access
+            .report_auth_rejection(&id, revision(2), url, 401)
+            .await
+            .unwrap()
+    );
+    assert!(provider.auth_rejections.lock().unwrap().is_empty());
+    assert!(
+        access
+            .report_auth_rejection(&id, revision(1), url, 401)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        *provider.auth_rejections.lock().unwrap(),
+        vec![(id, revision(1), url.to_owned(), 401)]
+    );
 }
 
 struct CapacityRuntime {

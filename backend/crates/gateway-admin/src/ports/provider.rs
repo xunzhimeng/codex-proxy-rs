@@ -476,6 +476,18 @@ pub trait ProviderAdmin: Send + Sync {
         false
     }
 
+    /// 插件受管账号 HTTP 观测到权威端点 401 时的窄通知入口；
+    /// 由 Provider 自行校验目标 URL、凭据版本并执行 AT 过期钳位及刷新唤醒
+    async fn report_auth_rejection(
+        &self,
+        _account_id: &ProviderAccountId,
+        _expected_revision: crate::model::Revision,
+        _url: &str,
+        _status: u16,
+    ) -> Result<bool, ProviderAdminError> {
+        Ok(false)
+    }
+
     /// 历史文档由 Provider 按稳定窗口键解释，不支持的 Provider 不扫描请求记录
     fn quota_history_parser(&self) -> Option<crate::model::quota_history::QuotaHistoryParser> {
         None

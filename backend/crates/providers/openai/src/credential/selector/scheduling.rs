@@ -1,6 +1,6 @@
 //! OpenAI 账号候选读取、亲和排队与调度租约准入
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1500,6 +1500,14 @@ impl CodexCredentialSelector {
                             )
                         )
                 });
+                let selection = spread_selected_egress(
+                    selection,
+                    &candidates,
+                    &context,
+                    diagnostic,
+                    pinned_account.is_some(),
+                    binding.is_some() && affinity_mode != AccountAffinity::Relaxed,
+                );
                 request.attempt.trace().account_selection(
                     &candidates,
                     &context,
@@ -2487,6 +2495,88 @@ fn retry_account_snapshot(
     } else {
         Err(CredentialSelectionError::AccountSnapshotChanged)
     }
+}
+
+fn proxy_egress_key(proxy: &gateway_core::account::OutboundProxy) -> Option<(String, u16)> {
+    let url = Url::parse(&proxy.endpoint()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
+}
+
+/// 新选号时对共享出站代理做软性分散：不突破权重、亲和、固定账号、插件选号或容量约束；
+/// 若同权重下没有空闲出口候选，则回退保留原选择
+fn spread_selected_egress<'a>(
+    selection: Option<AccountSelection<'a>>,
+    candidates: &'a [AccountCandidate],
+    context: &AccountSelectionContext,
+    diagnostic: bool,
+    has_pinned: bool,
+    has_bound_session: bool,
+) -> Option<AccountSelection<'a>> {
+    if diagnostic
+        || has_pinned
+        || has_bound_session
+        || context.policy.strategy() == RotationStrategy::Sticky
+    {
+        return selection;
+    }
+    let selected = selection?;
+    if selected.is_policy_choice() || selected.preferred() == PreferredAccountSelection::Hit {
+        return Some(selected);
+    }
+    // 直连账号（None）不与代理出口混为同一碰撞桶
+    let Some(selected_egress) = selected
+        .candidate()
+        .account
+        .outbound_proxy()
+        .and_then(proxy_egress_key)
+    else {
+        return Some(selected);
+    };
+    let busy_egress: HashSet<(String, u16)> = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.signals.in_flight > 0 || candidate.signals.recent_requests > 0
+        })
+        .filter_map(|candidate| {
+            candidate
+                .account
+                .outbound_proxy()
+                .and_then(proxy_egress_key)
+        })
+        .collect();
+    if !busy_egress.contains(&selected_egress) {
+        return Some(selected);
+    }
+    let mut spread_context = context.clone();
+    spread_context.excluded_accounts.extend(
+        candidates
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .account
+                    .outbound_proxy()
+                    .and_then(proxy_egress_key)
+                    .is_some_and(|key| busy_egress.contains(&key))
+            })
+            .map(|candidate| candidate.account.id().clone()),
+    );
+    if let Some(alt) = AccountSelector.select(candidates, &spread_context)
+        && alt.candidate().account.weight() == selected.candidate().account.weight()
+    {
+        if context.policy.strategy() == RotationStrategy::Smart {
+            let selected_score = gateway_core::account::smart_score(selected.candidate(), context);
+            let alt_score = gateway_core::account::smart_score(alt.candidate(), context);
+            // 仅在分差容忍范围内分散出口，避免为避开繁忙共享 IP 而改选低额度或高失败率账号
+            let max_gap = 2.0 * context.policy.smart_scheduling().score_tolerance();
+            if selected_score - alt_score > max_gap {
+                return Some(selected);
+            }
+        }
+        return Some(alt);
+    }
+    Some(selected)
 }
 
 fn minimum_duration(current: Option<Duration>, candidate: Option<Duration>) -> Option<Duration> {

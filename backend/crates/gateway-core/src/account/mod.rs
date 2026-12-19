@@ -36,7 +36,6 @@ pub use scheduling::{
     QuotaResetConfig, QuotaResetPeriod, ResetWindowWeights, SchedulingConfigError,
     SmartSchedulingConfig,
 };
-pub(crate) use selection::smart_score;
 pub use selection::*;
 pub use store::{
     AccountCatalogObservation, AccountCatalogOmissions, ProviderAccountStore, QuotaWarmupState,

@@ -461,6 +461,22 @@ impl ProviderAdmin for OpenAiAdminProvider {
         self.websocket_pool.evict_account(account_id.as_str()).await;
     }
 
+    async fn report_auth_rejection(
+        &self,
+        account_id: &ProviderAccountId,
+        expected_revision: gateway_admin::model::Revision,
+        url: &str,
+        status: u16,
+    ) -> Result<bool, ProviderAdminError> {
+        let Ok(revision) = CredentialRevision::new(expected_revision.get()) else {
+            return Ok(false);
+        };
+        self.quota
+            .report_auth_rejection(account_id, revision, url, status)
+            .await
+            .map_err(map_quota_error)
+    }
+
     async fn account_facts_changed(
         &self,
         change: gateway_admin::ports::provider::AccountFactsChange<'_>,

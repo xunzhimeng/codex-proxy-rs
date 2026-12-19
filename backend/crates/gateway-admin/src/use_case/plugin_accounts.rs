@@ -128,6 +128,27 @@ impl PluginAccountAccess for DefaultPluginAccountAccess {
         self.quota(account_id, false).await
     }
 
+    async fn report_auth_rejection(
+        &self,
+        account_id: &ProviderAccountId,
+        expected_revision: crate::model::Revision,
+        url: &str,
+        status: u16,
+    ) -> Result<bool, AdminError> {
+        if status != 401 {
+            return Ok(false);
+        }
+        let account = self.get_runtime(account_id).await?;
+        if account.credential_revision != expected_revision {
+            return Ok(false);
+        }
+        let provider = self.provider(&account.provider_kind)?;
+        provider
+            .report_auth_rejection(account_id, expected_revision, url, status)
+            .await
+            .map_err(|error| map_provider_error(error, "plugin auth rejection"))
+    }
+
     async fn quota_history(
         &self,
         account_id: &ProviderAccountId,

@@ -37,22 +37,32 @@ impl HttpCallbacks<'_> {
     ) -> Result<RpcReply, PluginFault> {
         let request: wire::AccountHttpRequest = decode(params)?;
         let maximum_body_bytes = self.body_limit(&payload)?;
+        let account_id = request.account_id;
+        let credential_revision = request.credential_revision;
+        let target_url = request.request.url;
         let proxy = accounts
-            .http_proxy(request.account_id, request.credential_revision)
+            .http_proxy(account_id.clone(), credential_revision)
             .await?;
-        self.send(
-            HttpRequest {
-                method: request.request.method,
-                url: request.request.url,
-                headers: request.request.headers,
-                body: payload,
-                maximum_body_bytes,
-            },
-            true,
-            None,
-            proxy.as_ref(),
-        )
-        .await
+        let (reply, status) = self
+            .send_with_status(
+                HttpRequest {
+                    method: request.request.method,
+                    url: target_url.clone(),
+                    headers: request.request.headers,
+                    body: payload,
+                    maximum_body_bytes,
+                },
+                true,
+                None,
+                proxy.as_ref(),
+            )
+            .await?;
+        if status == Some(401) {
+            accounts
+                .report_auth_rejection(&account_id, credential_revision, &target_url, 401)
+                .await;
+        }
+        Ok(reply)
     }
 
     pub(in crate::callback) async fn proxy(
@@ -86,6 +96,18 @@ impl HttpCallbacks<'_> {
         upstream_purpose: Option<gateway_plugin_sdk::call::upstream_adapter::UpstreamPathPurpose>,
         proxy: Option<&gateway_core::account::OutboundProxy>,
     ) -> Result<RpcReply, PluginFault> {
+        self.send_with_status(request, streaming, upstream_purpose, proxy)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    async fn send_with_status(
+        &self,
+        request: HttpRequest,
+        streaming: bool,
+        upstream_purpose: Option<gateway_plugin_sdk::call::upstream_adapter::UpstreamPathPurpose>,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+    ) -> Result<(RpcReply, Option<u16>), PluginFault> {
         let Self {
             client,
             network,
@@ -106,9 +128,10 @@ impl HttpCallbacks<'_> {
             response.as_ref().ok().map(|response| response.status),
         );
         let response = response.map_err(http_error)?;
+        let status = response.status;
         let mut body = response.body;
         let mut result = wire::HttpResponse {
-            status: response.status,
+            status,
             http_version: format!("{:?}", response.version),
             headers: response.headers,
             stream: None,
@@ -150,10 +173,13 @@ impl HttpCallbacks<'_> {
             }
             result.trailers = body.take_trailers();
         }
-        Ok(RpcReply {
-            result: serde_json::to_value(result).map_err(|_| invalid())?,
-            payload,
-        })
+        Ok((
+            RpcReply {
+                result: serde_json::to_value(result).map_err(|_| invalid())?,
+                payload,
+            },
+            Some(status),
+        ))
     }
 
     pub(in crate::callback) async fn dispatch(

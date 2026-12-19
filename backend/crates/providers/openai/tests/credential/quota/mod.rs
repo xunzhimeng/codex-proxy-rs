@@ -1217,3 +1217,203 @@ fn rate_limit_observations(
         )
         .collect()
 }
+
+struct QuotaNoopCredentialState;
+
+impl gateway_core::provider_ports::ProviderCredentialStatePort for QuotaNoopCredentialState {
+    fn replace(
+        &self,
+        _: gateway_core::provider_ports::ProviderCredentialState,
+    ) -> futures::future::BoxFuture<'_, Result<(), gateway_core::provider_ports::ProviderStoreError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _: &'a gateway_core::account::ProviderAccountId,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<
+            Option<gateway_core::provider_ports::ProviderCredentialState>,
+            gateway_core::provider_ports::ProviderStoreError,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn clear<'a>(
+        &'a self,
+        _: &'a gateway_core::account::ProviderAccountId,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<bool, gateway_core::provider_ports::ProviderStoreError>,
+    > {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn record_refresh_backoff<'a>(
+        &'a self,
+        _: &'a gateway_core::account::ProviderAccountId,
+        _: Duration,
+    ) -> futures::future::BoxFuture<'a, Result<u32, gateway_core::provider_ports::ProviderStoreError>>
+    {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn clear_refresh_backoff<'a>(
+        &'a self,
+        _: &'a gateway_core::account::ProviderAccountId,
+    ) -> futures::future::BoxFuture<'a, Result<(), gateway_core::provider_ports::ProviderStoreError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn quota_401_token_revoked_wakes_immediate_oauth_refresh_once() {
+    let usage_server = MockServer::start().await;
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "detail": { "code": "token_revoked" }
+        })))
+        .expect(1)
+        .mount(&usage_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "code": "refresh_token_invalidated",
+                "message": "Your session has ended. Please log in again."
+            }
+        })))
+        .expect(1)
+        .mount(&oauth_server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_quota_401_wakeup";
+    let mut verified_account = profile("chatgpt-quota-401-wakeup");
+    verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("token-quota-401-wakeup"),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+
+    let refresher = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", oauth_server.uri()),
+            },
+            wire_profile(),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh = Arc::new(
+        provider_openai::credential::CodexCredentialRefreshService::new(
+            store.repository(),
+            refresher,
+            Arc::new(crate::support::TestLeaseCoordinator::default()),
+            Arc::new(QuotaNoopCredentialState),
+            crate::support::runtime_policy(),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        ),
+    );
+    let quota = quota_service_with_base_url(
+        &store,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        usage_server.uri(),
+    );
+    quota.bind_oauth_refresh(refresh, None);
+
+    assert_eq!(quota.synchronize().await.unwrap().revoked, 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store.account(account_id).unwrap().credential_state() == CredentialState::Expired {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "quota 401 should wake immediate OAuth refresh before scheduled worker"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let oauth_requests = oauth_server.received_requests().await.unwrap();
+    assert_eq!(oauth_requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&oauth_requests[0].body).unwrap();
+    assert_eq!(body["refresh_reason"], "unauthorized_recovery");
+
+    // 再次同步已不再轮询 Expired 账号，也不得触发重复刷新风暴
+    assert_eq!(quota.synchronize().await.unwrap().revoked, 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(oauth_server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn quota_401_token_revoked_skips_immediate_refresh_while_in_backoff() {
+    let usage_server = MockServer::start().await;
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "detail": { "code": "token_revoked" }
+        })))
+        .expect(1)
+        .mount(&usage_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "should-not-happen"
+        })))
+        .expect(0)
+        .mount(&oauth_server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_quota_401_backoff").await;
+    let refresher = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", oauth_server.uri()),
+            },
+            wire_profile(),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh = Arc::new(
+        provider_openai::credential::CodexCredentialRefreshService::new(
+            store.repository(),
+            refresher,
+            Arc::new(crate::support::TestLeaseCoordinator::default()),
+            Arc::new(QuotaNoopCredentialState),
+            crate::support::runtime_policy(),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        ),
+    );
+    let quota = quota_service_with_base_url(
+        &store,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        usage_server.uri(),
+    );
+    quota.bind_oauth_refresh(refresh, None);
+
+    assert_eq!(quota.synchronize().await.unwrap().revoked, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(oauth_server.received_requests().await.unwrap().is_empty());
+}

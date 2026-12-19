@@ -92,6 +92,39 @@ impl PluginAccounts {
         Ok(account.effective_outbound_proxy().cloned())
     }
 
+    pub(super) async fn report_auth_rejection(
+        &self,
+        account_id: &str,
+        credential_revision: u64,
+        url: &str,
+        status: u16,
+    ) {
+        if status != 401 {
+            return;
+        }
+        let Ok(id) = ProviderAccountId::new(account_id) else {
+            return;
+        };
+        let Ok(expected) = Revision::new(credential_revision) else {
+            return;
+        };
+        let Ok(access) = self.slot.upgrade() else {
+            return;
+        };
+        if let Err(error) = access
+            .report_auth_rejection(&id, expected, url, status)
+            .await
+        {
+            tracing::warn!(
+                account_id = %id,
+                credential_revision,
+                status,
+                error = %error,
+                "插件账号 HTTP 401 回写宿主失败"
+            );
+        }
+    }
+
     pub(super) async fn call(
         &self,
         context: &CallContext,

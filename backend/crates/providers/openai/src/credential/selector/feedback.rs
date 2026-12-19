@@ -20,19 +20,13 @@ use super::{
 };
 use crate::credential::codec::CodexRuntimeAuthentication;
 use crate::credential::recovery_feedback::RecoveryFeedback;
-use crate::credential::refresh::{CodexCredentialRefreshOutcome, refresh_recovery_deadline};
+use crate::credential::refresh::refresh_recovery_deadline;
 use crate::credential::repository::{CookieDataUpdate, CredentialRepositoryError};
 use crate::credential::types::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexCookie, CodexCookieCaptureOutcome,
 };
 
 const CYBER_POLICY_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
-const IMMEDIATE_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(65);
-const IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(100),
-    Duration::from_millis(300),
-    Duration::from_millis(800),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredentialExpiryAction {
@@ -409,101 +403,9 @@ impl CodexCredentialSelector {
     }
 
     fn trigger_oauth_refresh(&self, account_id: ProviderAccountId) {
-        struct InFlightGuard {
-            in_flight:
-                std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<ProviderAccountId>>>,
-            account_id: ProviderAccountId,
+        if let Some(refresh) = self.oauth_refresh.as_ref() {
+            refresh.spawn_immediate_refresh(account_id, Some(std::sync::Arc::clone(&self.catalog)));
         }
-        impl Drop for InFlightGuard {
-            fn drop(&mut self) {
-                self.in_flight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&self.account_id);
-            }
-        }
-
-        let Some(refresh) = self.oauth_refresh.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        {
-            let mut in_flight = self
-                .oauth_refresh_in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !in_flight.insert(account_id.clone()) {
-                return;
-            }
-        }
-        // 在 spawn 前构造 guard 并移入任务，即使任务在首次 poll 前被取消也能释放去重标记
-        let in_flight_guard = InFlightGuard {
-            in_flight: std::sync::Arc::clone(&self.oauth_refresh_in_flight),
-            account_id: account_id.clone(),
-        };
-        let catalog = std::sync::Arc::clone(&self.catalog);
-        drop(handle.spawn(async move {
-            let _guard = in_flight_guard;
-            let outcome = tokio::time::timeout(IMMEDIATE_OAUTH_REFRESH_TIMEOUT, async {
-                let mut retry_delays = IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS.into_iter();
-                loop {
-                    let result = refresh.refresh_account_now(&account_id).await;
-                    if matches!(
-                        result,
-                        Ok(Some(CodexCredentialRefreshOutcome::LeaseUnavailable { .. }))
-                    ) && let Some(delay) = retry_delays.next()
-                    {
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return result;
-                }
-            })
-            .await;
-            match outcome {
-                Ok(Ok(Some(outcome))) => {
-                    let changed = matches!(
-                        outcome,
-                        CodexCredentialRefreshOutcome::Refreshed { .. }
-                            | CodexCredentialRefreshOutcome::Invalidated { .. }
-                            | CodexCredentialRefreshOutcome::Banned { .. }
-                    );
-                    if changed
-                        && let Err(error) = catalog
-                            .invalidate_accounts(std::slice::from_ref(&account_id))
-                            .await
-                    {
-                        tracing::warn!(
-                            account_id = %account_id,
-                            error = %error,
-                            "OpenAI immediate OAuth refresh catalog invalidation failed"
-                        );
-                    }
-                    tracing::info!(
-                        account_id = %account_id,
-                        ?outcome,
-                        "OpenAI immediate OAuth refresh wake-up completed"
-                    );
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        account_id = %account_id,
-                        error = %error,
-                        "OpenAI immediate OAuth refresh wake-up failed"
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        account_id = %account_id,
-                        timeout_ms = IMMEDIATE_OAUTH_REFRESH_TIMEOUT.as_millis(),
-                        "OpenAI immediate OAuth refresh wake-up timed out"
-                    );
-                }
-            }
-        }));
     }
 
     async fn apply_credential_state(

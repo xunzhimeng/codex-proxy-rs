@@ -48,6 +48,18 @@ pub trait PluginAccountAccess: Send + Sync {
         Err(AdminError::unavailable("插件额度观测刷新暂不可用"))
     }
 
+    /// 上报插件受管账号 HTTP 请求收到的认证拒绝（如 401）；
+    /// 实现必须校验目标为权威上游端点且凭据版本匹配，不破坏原 HTTP 响应透传
+    async fn report_auth_rejection(
+        &self,
+        _account_id: &ProviderAccountId,
+        _expected_revision: crate::model::Revision,
+        _url: &str,
+        _status: u16,
+    ) -> Result<bool, AdminError> {
+        Ok(false)
+    }
+
     async fn save(
         &self,
         command: PreparedPluginAccountSave,

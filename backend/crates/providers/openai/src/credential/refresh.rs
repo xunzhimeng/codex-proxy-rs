@@ -1,7 +1,8 @@
 //! Codex AT/RT 刷新状态机；Redis lease + ProviderAccountStore CAS，无 SQL
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -43,6 +44,12 @@ const REFRESH_RECOVERY_DELAY: Duration = Duration::from_secs(10 * 60);
 const REFRESH_RECOVERY_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 /// 刷新成功后遇到并发版本冲突（如 Set-Cookie / 传输更新）时的最大补写重试次数
 const MAX_ROTATION_CAS_RETRIES: usize = 2;
+const IMMEDIATE_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(65);
+const IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(800),
+];
 
 fn constant_time_str_eq(left: &str, right: &str) -> bool {
     left.len() == right.len() && bool::from(left.as_bytes().ct_eq(right.as_bytes()))
@@ -234,6 +241,7 @@ pub struct CodexCredentialRefreshService {
     credential_state: Arc<dyn ProviderCredentialStatePort>,
     runtime_policy: Arc<dyn ProviderRuntimePolicyPort>,
     diagnostics: Arc<dyn gateway_core::diagnostics::OperationalDiagnostics>,
+    immediate_refresh_in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
 }
 
 impl CodexCredentialRefreshService {
@@ -252,7 +260,109 @@ impl CodexCredentialRefreshService {
             credential_state,
             runtime_policy,
             diagnostics,
+            immediate_refresh_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// 非阻塞唤醒单账号即时 OAuth 刷新；跨数据面 401 与额度 401 共享在途去重集合，
+    /// 并复用刷新租约、退避窗口与模型目录失效逻辑
+    pub(crate) fn spawn_immediate_refresh(
+        self: &Arc<Self>,
+        account_id: ProviderAccountId,
+        catalog: Option<Arc<super::catalog::CodexCredentialCatalogService>>,
+    ) {
+        struct InFlightGuard {
+            in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+            account_id: ProviderAccountId,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.account_id);
+            }
+        }
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut in_flight = self
+                .immediate_refresh_in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !in_flight.insert(account_id.clone()) {
+                return;
+            }
+        }
+        // 在 spawn 前构造 guard 并移入任务，即使任务在首次 poll 前被取消也能释放去重标记
+        let in_flight_guard = InFlightGuard {
+            in_flight: Arc::clone(&self.immediate_refresh_in_flight),
+            account_id: account_id.clone(),
+        };
+        let refresh = Arc::clone(self);
+        drop(handle.spawn(async move {
+            let _guard = in_flight_guard;
+            let outcome = tokio::time::timeout(IMMEDIATE_OAUTH_REFRESH_TIMEOUT, async {
+                let mut retry_delays = IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS.into_iter();
+                loop {
+                    let result = refresh.refresh_account_now(&account_id).await;
+                    if matches!(
+                        result,
+                        Ok(Some(CodexCredentialRefreshOutcome::LeaseUnavailable { .. }))
+                    ) && let Some(delay) = retry_delays.next()
+                    {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return result;
+                }
+            })
+            .await;
+            match outcome {
+                Ok(Ok(Some(outcome))) => {
+                    let changed = matches!(
+                        outcome,
+                        CodexCredentialRefreshOutcome::Refreshed { .. }
+                            | CodexCredentialRefreshOutcome::Invalidated { .. }
+                            | CodexCredentialRefreshOutcome::Banned { .. }
+                    );
+                    if changed
+                        && let Some(catalog) = catalog.as_ref()
+                        && let Err(error) = catalog
+                            .invalidate_accounts(std::slice::from_ref(&account_id))
+                            .await
+                    {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            error = %error,
+                            "OpenAI immediate OAuth refresh catalog invalidation failed"
+                        );
+                    }
+                    tracing::info!(
+                        account_id = %account_id,
+                        ?outcome,
+                        "OpenAI immediate OAuth refresh wake-up completed"
+                    );
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        account_id = %account_id,
+                        error = %error,
+                        "OpenAI immediate OAuth refresh wake-up failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        account_id = %account_id,
+                        timeout_ms = IMMEDIATE_OAUTH_REFRESH_TIMEOUT.as_millis(),
+                        "OpenAI immediate OAuth refresh wake-up timed out"
+                    );
+                }
+            }
+        }));
     }
 
     pub async fn refresh_due(

@@ -3101,3 +3101,298 @@ fn oauth_defaults_to_websocket_and_reimport_preserves_http() {
         ResponsesTransport::Http
     );
 }
+
+#[test]
+fn new_selection_soft_prefers_idle_outbound_proxy_over_busy_shared_ip() {
+    let proxy_a = gateway_core::account::OutboundProxy::parse("http://198.51.100.10:8080").unwrap();
+    let proxy_b = gateway_core::account::OutboundProxy::parse("http://198.51.100.20:8080").unwrap();
+    for second_proxy in [Some(proxy_b), None] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-a-idle");
+        create_account(&store, "acct_other", "test-a-busy");
+        create_account(&store, "acct_second", "test-b-idle");
+        store.set_egress("acct_first", Some(proxy_a.clone()), None);
+        store.set_egress("acct_other", Some(proxy_a.clone()), None);
+        store.set_egress("acct_second", second_proxy.clone(), None);
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases.signals.lock().unwrap().insert(
+            ProviderAccountId::new("acct_other").unwrap(),
+            gateway_core::account::AccountRuntimeSignals {
+                in_flight: 1,
+                recent_requests: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                shift_usage: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: None,
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+        );
+        let selector = selector(&store, leases);
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_ip_spread").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+        let lease = block_on(selector.select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &attempt,
+            session_affinity_key: None,
+        }))
+        .expect("select account");
+        assert_eq!(
+            lease.account_id().as_str(),
+            "acct_second",
+            "second_proxy={second_proxy:?}"
+        );
+    }
+}
+
+#[test]
+fn ip_spreading_never_blocks_when_only_shared_busy_proxy_is_eligible() {
+    let proxy_a = gateway_core::account::OutboundProxy::parse("http://198.51.100.10:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_first", "test-a-idle");
+    create_account(&store, "acct_other", "test-a-busy");
+    store.set_egress("acct_first", Some(proxy_a.clone()), None);
+    store.set_egress("acct_other", Some(proxy_a), None);
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases.signals.lock().unwrap().insert(
+        ProviderAccountId::new("acct_other").unwrap(),
+        gateway_core::account::AccountRuntimeSignals {
+            in_flight: 1,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: None,
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        },
+    );
+    let selector = selector(&store, leases);
+    let attempt = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_ip_spread_fallback").unwrap(),
+            ClientApiKeyId::new("key_codex_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap()),
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let lease = block_on(selector.select(&SelectCodexCredential {
+        protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+        upstream_model: "gpt-5.4",
+        request_url: &url,
+        attempt: &attempt,
+        session_affinity_key: None,
+    }))
+    .expect("must fall back to shared proxy account");
+    assert_eq!(lease.account_id().as_str(), "acct_first");
+}
+
+#[tokio::test]
+async fn strict_affinity_and_pinned_account_override_ip_spreading() {
+    let proxy_a = gateway_core::account::OutboundProxy::parse("http://198.51.100.10:8080").unwrap();
+    let proxy_b = gateway_core::account::OutboundProxy::parse("http://198.51.100.20:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_first", "test-a-idle");
+    create_account(&store, "acct_other", "test-a-busy");
+    create_account(&store, "acct_second", "test-b-idle");
+    store.set_egress("acct_first", Some(proxy_a.clone()), None);
+    store.set_egress("acct_other", Some(proxy_a), None);
+    store.set_egress("acct_second", Some(proxy_b), None);
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases.signals.lock().unwrap().insert(
+        ProviderAccountId::new("acct_other").unwrap(),
+        gateway_core::account::AccountRuntimeSignals {
+            in_flight: 1,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: None,
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        },
+    );
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let session_key = ProviderSessionAffinityKey::try_new("sess_ip_spread_strict").unwrap();
+    let first_id = ProviderAccountId::new("acct_first").unwrap();
+    gateway_core::provider_ports::ProviderSessionAffinityPort::admit_account(
+        affinity.as_ref(),
+        &ProviderKind::new("openai").unwrap(),
+        gateway_core::provider_ports::ProviderAccountAdmission::Session(
+            gateway_core::provider_ports::ProviderSessionClaim {
+                key: &session_key,
+                expected: None,
+                account: &first_id,
+                ttl: Duration::from_secs(600),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let selector = selector_with_runtime(
+        &store,
+        leases,
+        affinity,
+        Arc::new(AccountFeedbackStats::default()),
+        Arc::new(MemoryCooldownPort::new()),
+    );
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+
+    // 1. 固定账号必须命中 acct_first
+    let pinned_attempt = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_ip_spread_pinned").unwrap(),
+            ClientApiKeyId::new("key_codex_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap()),
+        AccountAttemptContext::new(BTreeSet::new(), Some(first_id.clone()), None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let pinned_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &pinned_attempt,
+            session_affinity_key: None,
+        })
+        .await
+        .expect("pinned select");
+    assert_eq!(pinned_lease.account_id(), &first_id);
+
+    // 2. 严格会话亲和必须命中 acct_first
+    let strict_attempt = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_ip_spread_strict").unwrap(),
+            ClientApiKeyId::new("key_codex_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap())
+            .with_account_affinity(AccountAffinity::Strict),
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let strict_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &strict_attempt,
+            session_affinity_key: Some(&session_key),
+        })
+        .await
+        .expect("strict select");
+    assert_eq!(strict_lease.account_id(), &first_id);
+}
+
+#[test]
+fn ip_spreading_respects_smart_score_gap_guard() {
+    let proxy_a = gateway_core::account::OutboundProxy::parse("http://198.51.100.10:8080").unwrap();
+    let proxy_b = gateway_core::account::OutboundProxy::parse("http://198.51.100.20:8080").unwrap();
+    // 默认权重 [1.0, 0.8, 1.0, 0.5, 0.0, 0.0]，score_tolerance=0.05，max_gap=0.10
+    // - 低额度空闲 IP (10% vs 100%)：分差 0.72 > 0.10 -> 保留高分繁忙共享 IP 的 acct_first
+    // - 明显较低空闲 IP (80% vs 100%)：分差 0.16 > 0.10 -> 保留高分繁忙共享 IP 的 acct_first
+    // - 接近额度空闲 IP (90% vs 100%)：分差 0.08 <= 0.10 -> 分散到空闲 IP 的 acct_second
+    for (idle_quota_rank, expected) in [
+        (1_000, "acct_first"),
+        (8_000, "acct_first"),
+        (9_000, "acct_second"),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-a-idle");
+        create_account(&store, "acct_other", "test-a-busy");
+        create_account(&store, "acct_second", "test-b-idle");
+        store.set_egress("acct_first", Some(proxy_a.clone()), None);
+        store.set_egress("acct_other", Some(proxy_a.clone()), None);
+        store.set_egress("acct_second", Some(proxy_b.clone()), None);
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        let mut signals = leases.signals.lock().unwrap();
+        let base_signal =
+            |in_flight, quota_remaining_rank| gateway_core::account::AccountRuntimeSignals {
+                in_flight,
+                recent_requests: 0,
+                last_started_at: None,
+                quota_reset_at: None,
+                shift_usage: None,
+                quota_reset_windows: None,
+                quota_remaining_rank: Some(quota_remaining_rank),
+                cooldown: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            };
+        signals.insert(
+            ProviderAccountId::new("acct_first").unwrap(),
+            base_signal(0, 10_000),
+        );
+        signals.insert(
+            ProviderAccountId::new("acct_other").unwrap(),
+            base_signal(1, 10_000),
+        );
+        signals.insert(
+            ProviderAccountId::new("acct_second").unwrap(),
+            base_signal(0, idle_quota_rank),
+        );
+        drop(signals);
+        let selector = selector(&store, leases);
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_ip_spread_score_guard").unwrap(),
+                ClientApiKeyId::new("key_codex_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap()),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+        let lease = block_on(selector.select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &attempt,
+            session_affinity_key: None,
+        }))
+        .expect("select account");
+        assert_eq!(
+            lease.account_id().as_str(),
+            expected,
+            "idle_quota_rank={idle_quota_rank}"
+        );
+    }
+}

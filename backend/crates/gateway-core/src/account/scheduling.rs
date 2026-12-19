@@ -109,7 +109,8 @@ impl SmartSchedulingConfig {
         self.reset_windows.score(signals, now, None)
     }
 
-    pub(crate) fn score_tolerance(self) -> f64 {
+    #[must_use]
+    pub fn score_tolerance(self) -> f64 {
         // 与系数同步缩放，避免仅放大相同比例的系数就改变近似最优候选集合
         // 排队和未启用的重置窗口不能放大立即选号的容差
         let count = if self.reset_enabled() { 5 } else { 4 };

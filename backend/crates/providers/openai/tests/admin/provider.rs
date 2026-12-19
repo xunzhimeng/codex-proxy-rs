@@ -3368,3 +3368,121 @@ async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_path
         None
     );
 }
+
+#[tokio::test]
+async fn plugin_auth_rejection_expires_and_wakes_only_authoritative_matching_revision() {
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "code": "refresh_token_invalidated",
+                "message": "Your session has ended. Please log in again."
+            }
+        })))
+        .expect(1)
+        .mount(&oauth_server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_plugin_401_writeback";
+    let mut verified_account = profile("chatgpt-plugin-401");
+    verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("token-plugin-401"),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let typed_id = ProviderAccountId::new(account_id).unwrap();
+    let original_expiry = store
+        .account(account_id)
+        .unwrap()
+        .access_token_expires_at()
+        .unwrap();
+
+    let mut config = valid_config();
+    config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", oauth_server.uri());
+    let bundle = provider_openai::initialize(
+        config.config.clone(),
+        provider_ports_with(Arc::clone(&store), Arc::new(TestOAuthPending::default())),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("OpenAI bundle");
+    let admin = bundle.admin.clone();
+    let rev1 = gateway_admin::model::Revision::new(1).unwrap();
+    let rev2 = gateway_admin::model::Revision::new(2).unwrap();
+
+    // (a) 非权威主机 / 前缀伪造 / 携带 userinfo / 非 401 / 过期版本 均不得过期或唤醒刷新
+    for (url, status, rev) in [
+        (
+            "https://evil.example/backend-api/codex/responses",
+            401,
+            rev1,
+        ),
+        (
+            "https://chatgpt.com/backend-api-evil/codex/responses",
+            401,
+            rev1,
+        ),
+        ("http://chatgpt.com/backend-api/codex/responses", 401, rev1),
+        (
+            "https://user:pass@chatgpt.com/backend-api/codex/responses",
+            401,
+            rev1,
+        ),
+        ("https://chatgpt.com/backend-api/codex/responses", 200, rev1),
+        ("https://chatgpt.com/backend-api/codex/responses", 401, rev2),
+    ] {
+        assert!(
+            !admin
+                .report_auth_rejection(&typed_id, rev, url, status)
+                .await
+                .unwrap(),
+            "must ignore url={url} status={status} rev={}",
+            rev.get()
+        );
+    }
+    assert_eq!(
+        store.account(account_id).unwrap().access_token_expires_at(),
+        Some(original_expiry)
+    );
+    assert_eq!(
+        store.account(account_id).unwrap().credential_state(),
+        CredentialState::Ready
+    );
+    assert!(oauth_server.received_requests().await.unwrap().is_empty());
+
+    // (b) 权威端点 + 匹配版本 + HTTP 401 立即钳位 AT 并唤醒刷新（unauthorized_recovery）
+    assert!(
+        admin
+            .report_auth_rejection(
+                &typed_id,
+                rev1,
+                "https://chatgpt.com/backend-api/codex/responses",
+                401,
+            )
+            .await
+            .unwrap()
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if store.account(account_id).unwrap().credential_state() == CredentialState::Expired {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "plugin 401 writeback should trigger immediate OAuth refresh"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let requests = oauth_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["refresh_reason"], "unauthorized_recovery");
+}

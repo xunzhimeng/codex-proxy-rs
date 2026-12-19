@@ -27,6 +27,8 @@ struct Facts {
     refreshes: AtomicUsize,
     email: Option<String>,
     runtime_account: Option<AccountRecord>,
+    auth_rejections: std::sync::Mutex<Vec<(String, u64, String, u16)>>,
+    fail_auth_rejection: bool,
 }
 
 fn account() -> AccountRecord {
@@ -119,6 +121,25 @@ impl PluginAccountAccess for Facts {
         quota.observed_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
         quota.windows[0].used_percent = Some(17.5);
         Ok(quota)
+    }
+
+    async fn report_auth_rejection(
+        &self,
+        account_id: &ProviderAccountId,
+        expected_revision: Revision,
+        url: &str,
+        status: u16,
+    ) -> Result<bool, AdminError> {
+        self.auth_rejections.lock().unwrap().push((
+            account_id.as_str().to_owned(),
+            expected_revision.get(),
+            url.to_owned(),
+            status,
+        ));
+        if self.fail_auth_rejection {
+            return Err(AdminError::unavailable("simulated writeback error"));
+        }
+        Ok(true)
     }
 
     async fn list(&self, query: PluginAccountListQuery) -> Result<PluginAccountPage, AdminError> {
@@ -616,5 +637,61 @@ async fn proxy_http_resolves_each_send_and_directory_only_exposes_selection_fact
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn host_http_account_reports_401_without_breaking_response_passthrough() {
+    use tokio::io::AsyncWriteExt as _;
+    for (http_status, status_text, fail_writeback, expected_reports) in [
+        (200, "OK", false, 0usize),
+        (401, "Unauthorized", false, 1usize),
+        (401, "Unauthorized", true, 1usize),
+    ] {
+        let target = wiremock::MockServer::start().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = gateway_core::account::OutboundProxy::parse(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = request_head(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {http_status} {status_text}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let target_url = format!("{}/backend-api/codex/responses", target.uri());
+        let mut selected = account();
+        selected.outbound_proxy = Some(proxy);
+        let accounts = Arc::new(Facts {
+            runtime_account: Some(selected),
+            fail_auth_rejection: fail_writeback,
+            ..Default::default()
+        });
+        let results = management_queries(
+            Some(accounts.clone()),
+            None,
+            json!({"sdk_session":true,"data_queries":[{
+                "method":"host.http.account", "params":{
+                    "account_id":"acct_facts",
+                    "credential_revision":1,
+                    "request":{"method":"POST", "url":target_url, "headers":[]},
+                },
+            }]}),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), proxy_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(results[0]["status"], http_status);
+        let reported = accounts.auth_rejections.lock().unwrap();
+        assert_eq!(reported.len(), expected_reports);
+        if expected_reports == 1 {
+            assert_eq!(reported[0], ("acct_facts".to_owned(), 1, target_url, 401));
+        }
     }
 }

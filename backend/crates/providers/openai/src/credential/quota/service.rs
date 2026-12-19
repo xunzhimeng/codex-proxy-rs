@@ -35,6 +35,33 @@ fn upstream_error_status(error: &CodexClientError) -> Option<u16> {
     }
 }
 
+fn is_authoritative_openai_url(base_url: &str, target_url: &str) -> bool {
+    let (Ok(base), Ok(target)) = (
+        reqwest::Url::parse(base_url),
+        reqwest::Url::parse(target_url),
+    ) else {
+        return false;
+    };
+    if !target.username().is_empty() || target.password().is_some() {
+        return false;
+    }
+    let (Some(base_host), Some(target_host)) = (base.host_str(), target.host_str()) else {
+        return false;
+    };
+    if target.scheme() != base.scheme()
+        || !target_host.eq_ignore_ascii_case(base_host)
+        || target.port_or_known_default() != base.port_or_known_default()
+    {
+        return false;
+    }
+    let base_path = base.path().trim_end_matches('/');
+    let target_path = target.path();
+    target_path == base_path
+        || target_path
+            .strip_prefix(base_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl CodexCredentialQuotaService {
     pub(super) async fn global_profile_client(
         &self,
@@ -78,7 +105,71 @@ impl CodexCredentialQuotaService {
                     INITIAL_QUOTA_SYNC_MAX_START_DELAY,
                 )
             }),
+            oauth_refresh: OnceLock::new(),
         }
+    }
+
+    /// 绑定 `wham/usage` 命中 HTTP 401 `token_revoked` 后的即时非阻塞 OAuth 刷新唤醒服务
+    pub fn bind_oauth_refresh(
+        &self,
+        refresh: Arc<crate::credential::refresh::CodexCredentialRefreshService>,
+        catalog: Option<Arc<crate::credential::catalog::CodexCredentialCatalogService>>,
+    ) {
+        let _ = self.oauth_refresh.set((refresh, catalog));
+    }
+
+    fn trigger_oauth_refresh(&self, account: &ProviderAccount, observed_at: SystemTime) {
+        if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+            || !account.has_refresh_token()
+            || !matches!(
+                account.credential_state(),
+                CredentialState::Ready | CredentialState::Unknown
+            )
+            || account
+                .next_refresh_at()
+                .is_some_and(|retry_at| retry_at > observed_at)
+        {
+            return;
+        }
+        if let Some((refresh, catalog)) = self.oauth_refresh.get() {
+            refresh.spawn_immediate_refresh(account.id().clone(), catalog.clone());
+        }
+    }
+
+    /// 插件受管账号 HTTP 观测到权威端点 401 时，按凭据版本钳位 AT 过期并唤醒即时刷新
+    pub(crate) async fn report_auth_rejection(
+        &self,
+        account_id: &ProviderAccountId,
+        expected_revision: CredentialRevision,
+        target_url: &str,
+        status: u16,
+    ) -> Result<bool, CodexCredentialQuotaError> {
+        if status != 401 || !is_authoritative_openai_url(&self.base_url, target_url) {
+            return Ok(false);
+        }
+        let Some(account) = self.store.get_account(account_id).await? else {
+            return Ok(false);
+        };
+        if account.provider().as_str() != "openai"
+            || account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+            || !account.has_refresh_token()
+            || account.revision() != expected_revision
+            || !matches!(
+                account.credential_state(),
+                CredentialState::Ready | CredentialState::Unknown
+            )
+        {
+            return Ok(false);
+        }
+        let observed_at = SystemTime::now();
+        let expired = self
+            .store
+            .expire_access_token(&account, observed_at)
+            .await?;
+        if expired {
+            self.trigger_oauth_refresh(&account, observed_at);
+        }
+        Ok(expired)
     }
 
     /// 注入首查随机延迟采样器（测试用确定性节奏）；生产默认均匀
@@ -294,7 +385,10 @@ impl CodexCredentialQuotaService {
                         }
                         Some(QuotaEndpointFailure::AccessTokenRevoked) => {
                             match self.store.expire_access_token(&account, observed_at).await {
-                                Ok(true) => summary.revoked += 1,
+                                Ok(true) => {
+                                    summary.revoked += 1;
+                                    self.trigger_oauth_refresh(&account, observed_at);
+                                }
                                 Ok(false) => summary.stale += 1,
                                 Err(error) => {
                                     summary.transient += 1;
@@ -475,9 +569,13 @@ impl CodexCredentialQuotaService {
                         .await?;
                     }
                     Some(QuotaEndpointFailure::AccessTokenRevoked) => {
-                        self.store
+                        if self
+                            .store
                             .expire_access_token(&account, observed_at)
-                            .await?;
+                            .await?
+                        {
+                            self.trigger_oauth_refresh(&account, observed_at);
+                        }
                     }
                     Some(QuotaEndpointFailure::Credential { state, reason }) => {
                         self.persist_credential_failure(&account, state, reason, observed_at)
