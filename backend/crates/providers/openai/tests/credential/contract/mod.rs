@@ -2007,30 +2007,255 @@ fn rate_limited_failure_does_not_overwrite_stale_authentication_state() {
 }
 
 #[test]
-fn successful_upstream_response_recovers_non_quota_terminal_states() {
-    for stale in [
-        CredentialState::Expired,
-        CredentialState::Invalid,
-        CredentialState::Banned,
+fn successful_upstream_response_recovers_only_unknown_and_preserves_terminal_states() {
+    for (initial, expected_state, expected_reason) in [
+        (CredentialState::Unknown, CredentialState::Ready, None),
+        (
+            CredentialState::Expired,
+            CredentialState::Expired,
+            Some(AccountErrorReason::CredentialExpired),
+        ),
+        (
+            CredentialState::Invalid,
+            CredentialState::Invalid,
+            Some(AccountErrorReason::CredentialInvalid),
+        ),
+        (
+            CredentialState::Banned,
+            CredentialState::Banned,
+            Some(AccountErrorReason::AccountBanned),
+        ),
     ] {
         let store = Arc::new(MemoryAccountStore::default());
         create_account(&store, "acct_primary", "at-primary");
         let account = store.account("acct_primary").expect("account");
-        persist_credential_state(&store, &account, stale);
-        let current = store.account("acct_primary").expect("stale account");
+        persist_credential_state(&store, &account, initial);
+        let current = store.account("acct_primary").expect("seeded account");
         let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
 
         block_on(selector.record_success(&current, current.revision(), &oauth_auth("at-primary")));
 
+        let after = store
+            .account("acct_primary")
+            .expect("account after success");
         assert_eq!(
-            store
-                .account("acct_primary")
-                .expect("recovered account")
-                .credential_state(),
-            CredentialState::Ready,
-            "stale state {stale:?}",
+            after.credential_state(),
+            expected_state,
+            "initial state {initial:?}",
+        );
+        assert_eq!(
+            after.last_error_reason(),
+            expected_reason,
+            "initial state {initial:?}",
         );
     }
+}
+
+#[tokio::test]
+async fn in_flight_success_after_unauthorized_recovery_preserves_expired_and_skips_scheduled_refresh()
+ {
+    struct LocalRefreshLeases;
+    impl gateway_core::provider_ports::ProviderLeasePort for LocalRefreshLeases {
+        fn load_state<'a>(
+            &'a self,
+            _: &'a ClientApiKeyId,
+            _: &'a ProviderKind,
+            _: &'a [ProviderAccountId],
+            _pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<
+                gateway_core::provider_ports::ProviderSchedulingState,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            Box::pin(async { panic!("refresh does not load scheduling state") })
+        }
+
+        fn try_acquire(
+            &self,
+            _: gateway_core::provider_ports::ProviderLeaseRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<
+                gateway_core::provider_ports::ProviderLeaseAcquisition,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            Box::pin(async {
+                Ok(gateway_core::provider_ports::ProviderLeaseAcquisition::Acquired(Box::new(())))
+            })
+        }
+    }
+
+    struct LocalCredentialState;
+    impl gateway_core::provider_ports::ProviderCredentialStatePort for LocalCredentialState {
+        fn replace(
+            &self,
+            _: gateway_core::provider_ports::ProviderCredentialState,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<(), gateway_core::provider_ports::ProviderStoreError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<
+                Option<gateway_core::provider_ports::ProviderCredentialState>,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<bool, gateway_core::provider_ports::ProviderStoreError>,
+        > {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn record_refresh_backoff<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+            _: Duration,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<u32, gateway_core::provider_ports::ProviderStoreError>,
+        > {
+            Box::pin(async { Ok(1) })
+        }
+
+        fn clear_refresh_backoff<'a>(
+            &'a self,
+            _: &'a ProviderAccountId,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<(), gateway_core::provider_ports::ProviderStoreError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct StaticRefreshPolicy;
+    impl gateway_core::provider_ports::ProviderRuntimePolicyPort for StaticRefreshPolicy {
+        fn load_refresh_policy(
+            &self,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<
+                gateway_core::provider_ports::ProviderRefreshPolicy,
+                gateway_core::provider_ports::ProviderStoreError,
+            >,
+        > {
+            Box::pin(async {
+                Ok(
+                    gateway_core::provider_ports::ProviderRefreshPolicy::try_new(
+                        Duration::from_secs(300),
+                        NonZeroU32::new(1).expect("positive concurrency"),
+                    )
+                    .expect("valid refresh policy"),
+                )
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/oauth/token"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": {
+                    "code": "refresh_token_invalidated",
+                    "message": "Your session has ended. Please log in again."
+                }
+            })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut expired_profile = profile("chatgpt-acct_primary");
+    expired_profile.access_token_expires_at =
+        Some(chrono::Utc::now() - chrono::Duration::seconds(30));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_primary".to_owned(),
+            name: "acct_primary".to_owned(),
+            secret: secret("at-primary"),
+            verified_account: expired_profile,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let in_flight = store.account("acct_primary").expect("seeded account");
+    let before_revision = in_flight.revision();
+    let token_client = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("test HTTP client"),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", server.uri()),
+            },
+            provider_openai::profile::CodexWireProfileState::new(Default::default()),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh_service = provider_openai::credential::CodexCredentialRefreshService::new(
+        store.repository(),
+        token_client,
+        Arc::new(LocalRefreshLeases),
+        Arc::new(LocalCredentialState),
+        Arc::new(StaticRefreshPolicy),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    let recovery = refresh_service
+        .refresh_account_now(in_flight.id())
+        .await
+        .expect("unauthorized recovery");
+    assert!(matches!(
+        recovery,
+        Some(provider_openai::credential::CodexCredentialRefreshOutcome::Invalidated { .. })
+    ));
+
+    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
+    // 模拟 401 发生前已发出并复用了旧 WS 连接的在途请求，在终态落库后返回成功
+    selector
+        .record_success(&in_flight, in_flight.revision(), &oauth_auth("at-primary"))
+        .await;
+
+    let after = store
+        .account("acct_primary")
+        .expect("account after success");
+    assert_eq!(after.revision(), before_revision);
+    assert_eq!(after.credential_state(), CredentialState::Expired);
+    assert_eq!(
+        after.last_error_reason(),
+        Some(AccountErrorReason::CredentialExpired)
+    );
+    assert_eq!(
+        after.last_error_message(),
+        Some("Your session has ended. Please log in again.")
+    );
+    assert!(
+        refresh_service
+            .refresh_due()
+            .await
+            .expect("scheduled refresh cycle")
+            .is_empty()
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
 }
 
 #[test]

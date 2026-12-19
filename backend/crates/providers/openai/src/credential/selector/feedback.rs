@@ -519,7 +519,9 @@ impl CodexCredentialSelector {
 
     async fn restore_recoverable_account_state(&self, current: &ProviderAccount) {
         let observed_at = SystemTime::now();
-        if current.credential_state() != CredentialState::Ready
+        // 仅允许成功响应确认未验证账号（Unknown -> Ready）；同 revision 的在途旧响应
+        // 不得覆盖 Expired/Banned/Invalid 终态，避免已吊销账号复活并触发二次定时刷新
+        if current.credential_state() == CredentialState::Unknown
             && let Err(error) = self
                 .repository
                 .apply_state(current, CredentialState::Ready, observed_at)
