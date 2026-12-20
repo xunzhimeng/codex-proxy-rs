@@ -202,18 +202,17 @@ async fn quota_sync_interleaves_and_staggers_accounts_sharing_outbound_proxy() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    type UsageProxyRecord = (
+        &'static str,
+        String,
+        tokio::time::Instant,
+        tokio::time::Instant,
+    );
+    type UsageProxyRecords = Arc<std::sync::Mutex<Vec<UsageProxyRecord>>>;
+
     async fn spawn_usage_proxy(
         label: &'static str,
-        records: Arc<
-            std::sync::Mutex<
-                Vec<(
-                    &'static str,
-                    String,
-                    tokio::time::Instant,
-                    tokio::time::Instant,
-                )>,
-            >,
-        >,
+        records: UsageProxyRecords,
     ) -> gateway_core::account::OutboundProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

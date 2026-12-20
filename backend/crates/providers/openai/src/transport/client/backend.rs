@@ -1360,7 +1360,7 @@ mod stream_idle_timeout_tests {
             stream_idle_timeout: Some(Duration::from_secs(900)),
             ..CodexWebSocketPoolConfig::default()
         }));
-        let with_pool = base.clone().with_websocket_pool(pool);
+        let with_pool = base.with_websocket_pool(pool);
         assert_eq!(
             with_pool.effective_http_stream_idle_timeout(),
             Duration::from_secs(900)

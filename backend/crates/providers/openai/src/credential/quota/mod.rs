@@ -180,6 +180,8 @@ impl From<gateway_core::error::StoreError> for CodexCredentialQuotaError {
     }
 }
 
+type EgressLastSentMap = BTreeMap<Option<(String, u16)>, tokio::time::Instant>;
+
 pub struct CodexCredentialQuotaService {
     repository: CodexCredentialRepository,
     store: Arc<dyn ProviderAccountStore>,
@@ -194,7 +196,7 @@ pub struct CodexCredentialQuotaService {
     /// 首查随机延迟采样器；测试注入固定值获得确定性节奏。
     initial_sync_delays: CodexInitialSyncDelays,
     egress_spacing: Duration,
-    last_egress_at: Arc<std::sync::Mutex<BTreeMap<Option<(String, u16)>, tokio::time::Instant>>>,
+    last_egress_at: Arc<std::sync::Mutex<EgressLastSentMap>>,
     infra_cookies: Arc<super::InfraCookiePool>,
     oauth_refresh: OnceLock<(
         Arc<super::refresh::CodexCredentialRefreshService>,
