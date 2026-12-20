@@ -372,7 +372,9 @@ impl CodexCredentialQuotaService {
                 .await?;
             return Ok(None);
         };
-        let client = self.global_profile_client().await?;
+        let client = self
+            .account_profile_client(current.client_profile())
+            .await?;
         // 先持久化领取再发请求；超时、取消或重启后不重放结果不明的推理
         // 通用窗口共享请求用量，同批到期窗口只发一次轻量请求
         for (key, _, reset) in &due {

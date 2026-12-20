@@ -1,3 +1,22 @@
+# v3.67.12
+
+新增账号级绑定客户端画像（`provider_accounts.client_profile_json`，默认 `NULL`），支持固定单个 OpenAI OAuth 账号的客户端指纹（UA、平台、版本），避免跨 Key 或全局画像变更导致同号指纹翻跳。
+
+## 新功能与修复
+
+- **数据库迁移 `0063_account_client_profile.sql`**：为 `provider_accounts` 新增可空 `client_profile_json jsonb` 列（约束仅允许 `NULL` 或 ≤ 64 KiB 的 JSON object）；同身份重导与刷新保留已有绑定画像。
+- **管理端与校验契约**（`gateway-admin`、`gateway-api`、`gateway-store`、`provider-openai`）：
+  - `POST /api/admin/accounts/batch-update` 支持可选 `clientProfile`（省略保持不变、`null` 清空、object 设置）；账号视图仅在非空时返回 `clientProfile`。
+  - 新增 `ProviderAdmin::validate_account_client_profile(authentication_kind, profile)` 门禁（默认 `Unsupported`），仅 OpenAI OAuth 账号允许绑定；拒绝 `passthrough`、`inherit`、`installationSeed`、非 OAuth `api_key` 账号、未支持 Provider（`xai` / `antigravity`）及超过 64 KiB 的配置。
+- **运行时全链路生效与故障隔离**（`provider-openai`）：
+  - 数据面 `client_for_request`：绑定画像覆盖 Key/全局 UA、平台与版本，同时保留 Key 的 `installationSeed` 与运行时 `residency` / `account_routing_override`；单账号画像异常返回 `NoEligibleAccount`（允许换号、不记为 Provider 级故障）。
+  - 后台链路全覆盖：额度同步、预热、重置卡、模型目录、账号资料、OAuth 刷新及重授权（`start_pending` / `exchange_pending`）；新增 `CodexCredentialCatalogError::AccountProfile` 纳入单账号退避，避免单号畸形画像拖垮整轮目录刷新。
+- **测试覆盖**：补齐真实 PostgreSQL 18 集成测试（`CHECK` 约束、64 KiB 上限、重导保留、清空）、`gateway-admin` 混批与能力门禁测试、`gateway-api` wire 测试以及 `provider-openai` 画像解析/覆盖/目录隔离回归测试。
+
+## 升级须知
+
+- 本版本包含新增可空列迁移 `0063_account_client_profile.sql`；未配置 `clientProfile` 的存量账号行为完全不变。
+
 # v3.67.11
 
 汇总 `405a919ed`（降低空闲轮询、单号版本冲突不拖垮整轮、代理 Cookie 隔离键细化与 401 清 Cookie）与 OAuth 刷新链路加固（`unauthorized_recovery` 触发源日志、即时刷新防截断丢 RT、畸形 `id_token` 不丢新 RT、`401 + invalid_grant` 停止 2h 空转、定时刷新同代理出口错峰及非数据面 401 退避门控与幂等性）。

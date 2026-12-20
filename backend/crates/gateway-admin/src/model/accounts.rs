@@ -198,6 +198,7 @@ pub struct AccountRecord {
     pub quota_paused: bool,
     pub quota_settings: gateway_core::account::AccountQuotaSettings,
     pub auto_use_quota_credits: bool,
+    pub client_profile: Option<gateway_core::account::OpaqueProviderData>,
     pub id: String,
     pub provider_kind: ProviderKind,
     pub groups: Vec<AccountGroupRef>,
@@ -370,6 +371,8 @@ pub struct AccountUpdateResult {
 pub struct BatchUpdateAccounts {
     pub quota_settings: Option<gateway_core::account::AccountQuotaSettings>,
     pub auto_use_quota_credits: Option<bool>,
+    /// `None` 保持不变，`Some(None)` 清空账号绑定画像，`Some(Some(..))` 替换为指定画像
+    pub client_profile: Option<Option<gateway_core::account::OpaqueProviderData>>,
     pub account_ids: Vec<String>,
     pub enabled: Option<bool>,
     pub concurrency_limit: Option<Option<AccountConcurrencyLimit>>,

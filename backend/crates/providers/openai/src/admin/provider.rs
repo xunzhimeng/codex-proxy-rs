@@ -397,6 +397,21 @@ impl ProviderAdmin for OpenAiAdminProvider {
             .map_err(map_client_profile_error)
     }
 
+    fn validate_account_client_profile(
+        &self,
+        authentication_kind: &str,
+        configuration: &gateway_core::account::OpaqueProviderData,
+    ) -> Result<(), ProviderAdminError> {
+        if authentication_kind != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
+            return Err(provider_admin_error(ProviderAdminErrorKind::Invalid)
+                .with_public_message("仅支持为 OpenAI OAuth 账号绑定客户端画像"));
+        }
+        self.profile
+            .resolve_account_pinned_profile(configuration, None)
+            .map(|_| ())
+            .map_err(map_client_profile_error)
+    }
+
     fn preview_key_client_profile(
         &self,
         key: &gateway_core::account::OpaqueProviderData,

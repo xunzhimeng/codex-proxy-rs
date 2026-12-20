@@ -1944,6 +1944,7 @@ async fn account_notes_round_trip_and_survive_import_and_scheduling_updates() {
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                client_profile: None,
                 account_ids: vec!["acct_notes".to_owned()],
                 enabled: Some(false),
                 concurrency_limit: Some(None),
@@ -2189,6 +2190,7 @@ async fn account_enable_preserves_facts_and_explicit_recovery_clears_them() {
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                client_profile: None,
                 account_ids: vec!["acct_recovery".to_owned()],
                 enabled: Some(true),
                 concurrency_limit: None,
@@ -2316,6 +2318,7 @@ async fn terminal_batch_update_replaces_state_and_groups_once_or_rolls_back_ever
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                client_profile: None,
                 model_access: Default::default(),
                 outbound_proxy: None,
                 account_ids: account_ids.clone(),
@@ -2356,6 +2359,7 @@ async fn terminal_batch_update_replaces_state_and_groups_once_or_rolls_back_ever
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                client_profile: None,
                 model_access: Default::default(),
                 outbound_proxy: None,
                 account_ids: account_ids.clone(),
@@ -3107,6 +3111,7 @@ async fn provider_account_admin_mutations_are_scoped_audited_and_atomic() {
             pauses: Default::default(),
             quota_settings: None,
             auto_use_quota_credits: None,
+            client_profile: None,
             name: None,
             notes: None,
             model_access: Default::default(),
@@ -4152,6 +4157,7 @@ async fn model_access_only_batch_update_preserves_other_settings_and_survives_re
     let command = BatchUpdateAccounts {
         quota_settings: None,
         auto_use_quota_credits: None,
+        client_profile: None,
         account_ids: vec![input.id.clone()],
         enabled: None,
         concurrency_limit: None,
@@ -4300,6 +4306,7 @@ async fn disabling_quota_credits_revokes_credit_only_access_even_with_a_late_obs
             account_ids: vec![input.id.clone()],
             quota_settings: None,
             auto_use_quota_credits: Some(enabled),
+            client_profile: None,
             enabled: None,
             concurrency_limit: None,
             weight: None,
@@ -4523,5 +4530,225 @@ async fn reimport_upsert_rejects_stale_expected_credential_revision_without_roll
             .map(|r| r.get()),
         Some(3)
     );
+    database.close().await;
+}
+
+#[tokio::test]
+async fn account_client_profile_persists_preserves_and_clears() {
+    let Some(database) = TestDatabase::create("account_client_profile").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let input = account("acct_pinned_profile", "user-pinned-profile");
+    repository
+        .insert_provider_account(input.clone())
+        .await
+        .expect("insert");
+    let id = ProviderAccountId::new(input.id.clone()).expect("id");
+    assert!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_profile()
+            .is_none()
+    );
+
+    let admin = admin_account_store(&database.pool);
+    let context = MutationContext {
+        actor: MutationActor::System,
+        request_id: "account_client_profile".into(),
+    };
+    let pinned_map = serde_json::json!({
+        "client": "cli",
+        "platform": "linux",
+        "versionMode": "fixed",
+        "codexVersion": "0.179.0",
+        "osType": "Ubuntu",
+        "osVersion": "22.4.0",
+        "arch": "x86_64",
+        "terminal": "xterm-256color"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let pinned = OpaqueProviderData::new(pinned_map);
+
+    admin
+        .batch_update_accounts(
+            BatchUpdateAccounts {
+                account_ids: vec![input.id.clone()],
+                quota_settings: None,
+                auto_use_quota_credits: None,
+                client_profile: Some(Some(pinned.clone())),
+                enabled: None,
+                concurrency_limit: None,
+                weight: None,
+                model_access: None,
+                group_ids: None,
+                outbound_proxy: None,
+            },
+            Default::default(),
+            &context,
+        )
+        .await
+        .expect("set account client profile");
+    assert_eq!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_profile(),
+        Some(&pinned)
+    );
+    assert_eq!(
+        repository
+            .load_provider_account(&input.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .client_profile
+            .as_ref(),
+        Some(&pinned)
+    );
+
+    // 省略 client_profile（None）不会清空已有绑定画像
+    admin
+        .batch_update_accounts(
+            BatchUpdateAccounts {
+                account_ids: vec![input.id.clone()],
+                quota_settings: None,
+                auto_use_quota_credits: None,
+                client_profile: None,
+                enabled: Some(true),
+                concurrency_limit: None,
+                weight: None,
+                model_access: None,
+                group_ids: None,
+                outbound_proxy: None,
+            },
+            Default::default(),
+            &context,
+        )
+        .await
+        .expect("noop update preserves client profile");
+    assert_eq!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_profile(),
+        Some(&pinned)
+    );
+
+    // DB CHECK 约束拒绝非 object JSON 及超过 64 KiB 的 object JSON
+    let non_object =
+        sqlx::query("update provider_accounts set client_profile_json = '[]'::jsonb where id = $1")
+            .bind(&input.id)
+            .execute(&database.pool)
+            .await;
+    assert!(
+        non_object.is_err(),
+        "non-object client_profile_json must be rejected"
+    );
+
+    let oversized = sqlx::query(
+        "update provider_accounts set client_profile_json = jsonb_build_object('pad', repeat('a', 66000)) where id = $1",
+    )
+    .bind(&input.id)
+    .execute(&database.pool)
+    .await;
+    assert!(
+        oversized.is_err(),
+        "oversized client_profile_json must be rejected"
+    );
+
+    let oversized_doc = OpaqueProviderData::new(
+        serde_json::json!({"pad": "a".repeat(65 * 1024)})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert!(
+        admin
+            .batch_update_accounts(
+                BatchUpdateAccounts {
+                    account_ids: vec![input.id.clone()],
+                    quota_settings: None,
+                    auto_use_quota_credits: None,
+                    client_profile: Some(Some(oversized_doc)),
+                    enabled: None,
+                    concurrency_limit: None,
+                    weight: None,
+                    model_access: None,
+                    group_ids: None,
+                    outbound_proxy: None,
+                },
+                Default::default(),
+                &context,
+            )
+            .await
+            .is_err(),
+        "store must reject >64KiB client_profile"
+    );
+
+    // 同上游身份重导（ON CONFLICT DO UPDATE）必须保留已有绑定画像
+    let reimport = account("acct_pinned_profile_reimport", "user-pinned-profile");
+    repository
+        .import_provider_accounts(ImportProviderAccounts {
+            settings: None,
+            outbound_proxy: None,
+            scope: ProviderAccountAdminScope {
+                provider_kind: "openai".to_owned(),
+            },
+            accounts: vec![reimport],
+            audit: audit("audit_pinned_reimport", "import", &input.id),
+        })
+        .await
+        .expect("reimport succeeds");
+    assert_eq!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_profile(),
+        Some(&pinned)
+    );
+
+    // 显式 Some(None) 清空回 NULL
+    admin
+        .batch_update_accounts(
+            BatchUpdateAccounts {
+                account_ids: vec![input.id.clone()],
+                quota_settings: None,
+                auto_use_quota_credits: None,
+                client_profile: Some(None),
+                enabled: None,
+                concurrency_limit: None,
+                weight: None,
+                model_access: None,
+                group_ids: None,
+                outbound_proxy: None,
+            },
+            Default::default(),
+            &context,
+        )
+        .await
+        .expect("clear account client profile");
+    assert!(
+        repository
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_profile()
+            .is_none()
+    );
+
     database.close().await;
 }

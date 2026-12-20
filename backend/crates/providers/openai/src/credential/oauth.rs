@@ -437,31 +437,39 @@ impl CodexOAuthAdmin for CodexOAuthAdminService {
         &self,
         command: StartCodexOAuthAuthorization,
     ) -> Result<CodexOAuthAuthorizationStarted, CodexOAuthAdminError> {
-        let (name, reauthorization, installation_id) = match command.mutation.target() {
-            AuthorizationMutationTarget::Create { name } => {
-                (name.clone(), None, Uuid::new_v4().to_string())
-            }
-            AuthorizationMutationTarget::Reauthorize { account_id } => {
-                let current = self
-                    .store
-                    .load_current_credential(account_id)
-                    .await
-                    .map_err(map_store_error)?;
-                if current.account.provider().as_str() != "openai"
-                    || current.account.id() != account_id
-                {
-                    return Err(CodexOAuthAdminError::NotFound);
+        let (name, reauthorization, installation_id, account_profile) =
+            match command.mutation.target() {
+                AuthorizationMutationTarget::Create { name } => {
+                    (name.clone(), None, Uuid::new_v4().to_string(), None)
                 }
-                let installation_id = current_installation_id(&current)?;
-                (
-                    current.account.name().to_owned(),
-                    Some(account_id.clone()),
-                    installation_id,
-                )
-            }
-        };
-        self.start_pending(command.mutation, name, reauthorization, installation_id)
-            .await
+                AuthorizationMutationTarget::Reauthorize { account_id } => {
+                    let current = self
+                        .store
+                        .load_current_credential(account_id)
+                        .await
+                        .map_err(map_store_error)?;
+                    if current.account.provider().as_str() != "openai"
+                        || current.account.id() != account_id
+                    {
+                        return Err(CodexOAuthAdminError::NotFound);
+                    }
+                    let installation_id = current_installation_id(&current)?;
+                    (
+                        current.account.name().to_owned(),
+                        Some(account_id.clone()),
+                        installation_id,
+                        current.account.client_profile().cloned(),
+                    )
+                }
+            };
+        self.start_pending(
+            command.mutation,
+            name,
+            reauthorization,
+            installation_id,
+            account_profile.as_ref(),
+        )
+        .await
     }
 
     async fn complete_authorization(
@@ -524,6 +532,9 @@ impl CodexOAuthAdminService {
             .map_or(pending.mutation.outbound_proxy(), |current| {
                 current.account.outbound_proxy()
             });
+        let account_profile = current
+            .as_ref()
+            .and_then(|current| current.account.client_profile());
         let (code, callback_state) = callback_parts(callback_url)?;
         if !constant_time_equal(
             pending.state.expose_secret().as_bytes(),
@@ -537,7 +548,9 @@ impl CodexOAuthAdminService {
             id_token,
             scopes,
             expires_in,
-        } = self.exchange_pending(&pending, code, proxy).await?;
+        } = self
+            .exchange_pending(&pending, code, proxy, account_profile)
+            .await?;
         let mutation = pending.mutation.clone();
         let access_token_expires_at =
             parse_access_token_expiration(secret.access_token.expose_secret()).or_else(|| {
@@ -606,6 +619,7 @@ impl CodexOAuthAdminService {
         name: String,
         reauthorization: Option<ProviderAccountId>,
         installation_id: String,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<CodexOAuthAuthorizationStarted, CodexOAuthAdminError> {
         if !(valid_text(&name) || name.is_empty()) {
             return Err(CodexOAuthAdminError::InvalidInput);
@@ -631,7 +645,7 @@ impl CodexOAuthAdminService {
         .map_err(map_pending_error)?;
         let profile = self
             .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
             .await
             .map_err(CodexOAuthAdminError::Profile)?;
         let authorization_url = authorization_url(&pending, &self.oauth_client_id, &profile)?;
@@ -704,15 +718,17 @@ impl CodexOAuthAdminService {
         pending: &CodexPendingAuthorization,
         code: SecretString,
         proxy: Option<&gateway_core::account::OutboundProxy>,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<AuthorizationTokenSet, CodexOAuthAdminError> {
         let tokens = self
             .exchanger
-            .exchange_with_proxy(
+            .exchange_with_proxy_and_profile(
                 AuthorizationCodeGrant {
                     code,
                     code_verifier: pending.code_verifier.clone(),
                 },
                 proxy,
+                account_profile,
             )
             .await
             .map_err(CodexOAuthAdminError::Exchange)?;

@@ -127,6 +127,9 @@ pub(super) fn account_view(
         outbound_proxy_summary,
         quota_settings: account.quota_settings,
         auto_use_quota_credits: account.auto_use_quota_credits,
+        client_profile: account
+            .client_profile
+            .map(|profile| serde_json::Value::Object(profile.into_inner())),
         upstream,
         capabilities: capabilities.into(),
         id: account.id.clone(),

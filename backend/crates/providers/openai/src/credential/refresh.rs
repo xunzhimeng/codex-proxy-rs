@@ -773,10 +773,11 @@ impl CodexCredentialRefreshService {
             refresh_recovery_window_exhausted(due.account.access_token_expires_at(), observed_at);
         let refresh_result = self
             .refresher
-            .refresh_with_proxy_and_reason(
+            .refresh_with_proxy_reason_and_profile(
                 refresh_token.expose_secret(),
                 due.account.outbound_proxy(),
                 reason,
+                due.account.client_profile(),
             )
             .await;
         if let Err(failure) = &refresh_result {

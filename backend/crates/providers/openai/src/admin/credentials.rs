@@ -165,6 +165,7 @@ pub(super) fn account_from_record(
         account.access_token_expires_at.map(SystemTime::from),
     )
     .with_auto_use_quota_credits(account.auto_use_quota_credits)
+    .with_client_profile(account.client_profile.clone())
     .with_outbound_proxy(account.outbound_proxy.clone())
     .with_notes(account.notes.clone())
     .with_profile(

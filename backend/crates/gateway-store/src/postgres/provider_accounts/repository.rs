@@ -146,7 +146,7 @@ impl PgProviderAccountRepository {
         let mut query = sqlx::QueryBuilder::<Postgres>::new(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, client_profile_json, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -244,7 +244,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         let rows = sqlx::query(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, client_profile_json, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -593,6 +593,26 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                     .map_err(|source| postgres_unavailable("set account quota credits policy", source))?;
                 if update.rows_affected() > 0 {
                     changed.insert("auto_use_quota_credits".to_owned());
+                }
+            }
+            if let Some(profile) = &command.client_profile {
+                if let Some(doc) = profile {
+                    gateway_admin::model::settings::validate_request_profiles(std::iter::once(
+                        Some(doc),
+                    ))
+                    .map_err(invalid)?;
+                }
+                let encoded = profile
+                    .as_ref()
+                    .map(|doc| serde_json::Value::Object(doc.expose_to_provider().clone()));
+                let update = sqlx::query("update provider_accounts set client_profile_json = $2 where id = any($1) and client_profile_json is distinct from $2")
+                    .bind(&command.account_ids)
+                    .bind(encoded)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|source| postgres_unavailable("set account client profile", source))?;
+                if update.rows_affected() > 0 {
+                    changed.insert("client_profile".to_owned());
                 }
             }
             if let Some(group_ids) = &command.group_ids
@@ -1410,7 +1430,7 @@ impl PgProviderAccountRepository {
         let rows = sqlx::query(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, auto_disabled_reason, auto_resume_at, quota_settings, quota_paused, auto_use_quota_credits, client_profile_json, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at

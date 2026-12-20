@@ -411,6 +411,7 @@ pub(crate) fn account_record() -> gateway_admin::model::accounts::AccountRecord 
         quota_paused: false,
         quota_settings: Default::default(),
         auto_use_quota_credits: false,
+        client_profile: None,
         id: "acct_fixture".into(),
         provider_kind: ProviderKind::new("antigravity").unwrap(),
         groups: vec![],

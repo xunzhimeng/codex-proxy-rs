@@ -305,6 +305,8 @@ pub enum CodexCredentialCatalogError {
     ConcurrentUpdate,
     #[error("Codex model catalog client profile is unavailable")]
     Profile(#[source] gateway_core::error::ErrorSource),
+    #[error("Codex model catalog account client profile is invalid")]
+    AccountProfile(#[source] gateway_core::error::ErrorSource),
 }
 
 impl CodexCredentialCatalogError {
@@ -313,6 +315,7 @@ impl CodexCredentialCatalogError {
             self,
             Self::Upstream { .. }
                 | Self::Credential(CredentialRepositoryError::InvalidCredentialData(_))
+                | Self::AccountProfile(_)
         )
     }
 }
@@ -581,11 +584,24 @@ impl CodexCredentialCatalogService {
 
     /// 每轮发现冻结一次全局画像，使目录的版本参数与请求头使用同一身份
     async fn discovery_client(&self) -> Result<CodexBackendClient, CodexCredentialCatalogError> {
+        self.account_discovery_client(None).await
+    }
+
+    pub(super) async fn account_discovery_client(
+        &self,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+    ) -> Result<CodexBackendClient, CodexCredentialCatalogError> {
         let profile = self
             .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
             .await
-            .map_err(CodexCredentialCatalogError::Profile)?;
+            .map_err(|error| {
+                if account_profile.is_some() {
+                    CodexCredentialCatalogError::AccountProfile(error)
+                } else {
+                    CodexCredentialCatalogError::Profile(error)
+                }
+            })?;
         let client = CodexBackendClient::new(
             self.http.clone(),
             self.base_url.clone(),
@@ -691,7 +707,9 @@ impl CodexCredentialCatalogService {
         self.snapshot_after_cookies(std::slice::from_ref(&account))
             .await?;
         let scope = CodexCatalogScope::for_account(&account);
-        let client = self.discovery_client().await?;
+        let client = self
+            .account_discovery_client(account.client_profile())
+            .await?;
         let revision = self.state_revision()?;
         let (catalog, write, entry) = self
             .fetch_observation(&client, &account, &scope, None, mode, None)
@@ -778,7 +796,9 @@ impl CodexCredentialCatalogService {
         &self,
         account: &ProviderAccount,
     ) -> Result<(Vec<CodexCatalogModel>, SystemTime), CodexCredentialCatalogError> {
-        let client = self.discovery_client().await?;
+        let client = self
+            .account_discovery_client(account.client_profile())
+            .await?;
         let fetched = self
             .fetch_account_models(&client, account, CatalogFetchMode::Discovery)
             .await?;

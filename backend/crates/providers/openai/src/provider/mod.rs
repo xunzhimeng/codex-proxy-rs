@@ -312,7 +312,7 @@ impl CodexProvider {
             .peer_route()
             .filter(|_| self.selector.is_peer(account))
             .cloned();
-        let profile = match context.request_profile() {
+        let base_profile = match context.request_profile() {
             None => self.client.profile_state().snapshot(),
             Some(profile) => serde_json::from_value::<crate::profile::CodexWireProfile>(
                 Value::Object(profile.expose_to_provider().clone()),
@@ -328,6 +328,24 @@ impl CodexProvider {
                 provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent)
                     .with_diagnostic(diagnostic)
             })?,
+        };
+        let profile = match account.client_profile() {
+            None => base_profile,
+            Some(pinned) => self
+                .client
+                .profile_state()
+                .resolve_account_pinned_profile(pinned, base_profile.installation_seed.as_deref())
+                .map_err(|error| {
+                    let diagnostic =
+                        ProviderDiagnostic::new(format!("OpenAI account profile invalid: {error}"))
+                            .with_classification("prepare", "account_client_profile_invalid");
+                    // 单账号画像异常仅排除当前候选并允许换号，不标记为 Provider 级协议故障
+                    provider_error(
+                        ProviderErrorKind::NoEligibleAccount,
+                        UpstreamSendState::NotSent,
+                    )
+                    .with_diagnostic(diagnostic)
+                })?,
         };
         client = client.with_websocket_settings(*context.openai_websocket_pool());
         Ok(client

@@ -190,7 +190,24 @@ impl CodexCredentialQuotaService {
                 }
             }
 
-            if self.warmup_one(&account, model, &client).await {
+            let account_client = if let Some(account_profile) = account.client_profile() {
+                match self.account_profile_client(Some(account_profile)).await {
+                    Ok(account_client) => Some(account_client),
+                    Err(error) => {
+                        tracing::warn!(
+                            account_id = %account.id(),
+                            %error,
+                            "OpenAI account warmup skipped due to invalid account client profile"
+                        );
+                        summary.failed += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let warmup_client = account_client.as_ref().unwrap_or(&client);
+            if self.warmup_one(&account, model, warmup_client).await {
                 summary.warmed_up += 1;
                 self.record_scheduled_warmup_use(&account, chrono::Utc::now())
                     .await?;

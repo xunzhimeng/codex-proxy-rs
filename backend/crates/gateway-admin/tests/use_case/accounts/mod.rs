@@ -325,6 +325,42 @@ impl ProviderAdmin for FakeProviderAdmin {
         *self.usage_lookback.lock().unwrap()
     }
 
+    fn preview_client_profile(
+        &self,
+        configuration: &gateway_core::account::OpaqueProviderData,
+    ) -> Result<gateway_core::account::OpaqueProviderData, ProviderAdminError> {
+        // 模拟真实 xai/antigravity：支持全局/Key preview，但未必支持账号级绑定画像
+        Ok(configuration.clone())
+    }
+
+    fn validate_account_client_profile(
+        &self,
+        authentication_kind: &str,
+        configuration: &gateway_core::account::OpaqueProviderData,
+    ) -> Result<(), ProviderAdminError> {
+        if self.kind.as_str() != "openai" {
+            return Err(ProviderAdminError::new(
+                gateway_admin::ports::provider::ProviderAdminErrorKind::Unsupported,
+            ));
+        }
+        if authentication_kind != "oauth"
+            || configuration
+                .expose_to_provider()
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                == Some("passthrough")
+            || configuration
+                .expose_to_provider()
+                .contains_key("installationSeed")
+            || gateway_core::settings::request_profiles::inherited_fields(configuration).is_some()
+        {
+            return Err(ProviderAdminError::new(
+                gateway_admin::ports::provider::ProviderAdminErrorKind::Invalid,
+            ));
+        }
+        Ok(())
+    }
+
     fn peer_authentication_kinds(&self) -> &[&str] {
         match self.kind.as_str() {
             "openai" => &["api_key"],
@@ -2234,6 +2270,7 @@ async fn accounts_batch_update_should_commit_once_and_notify_each_provider() {
             BatchUpdateAccounts {
                 quota_settings: None,
                 auto_use_quota_credits: None,
+                client_profile: None,
                 model_access: Default::default(),
                 outbound_proxy: None,
                 account_ids: vec!["acct_openai".to_owned(), "acct_xai".to_owned()],
@@ -2262,6 +2299,144 @@ async fn accounts_batch_update_should_commit_once_and_notify_each_provider() {
             "snapshot.publish_committed",
         ]
     );
+}
+
+#[tokio::test]
+async fn accounts_batch_update_validates_client_profile_and_rejects_disallowed_modes() {
+    let events = events();
+    let openai = FakeProviderAdmin::new("openai", events.clone());
+    let xai = FakeProviderAdmin::new("xai", events.clone());
+    let store = FakeAccountStore::new("openai", events.clone());
+    let mut acct = account_record("openai");
+    acct.id = "acct_openai".to_owned();
+    let mut api_key_acct = account_record("openai");
+    api_key_acct.id = "acct_openai_key".to_owned();
+    api_key_acct.authentication_kind = "api_key".to_owned();
+    let mut xai_acct = account_record("xai");
+    xai_acct.id = "acct_xai".to_owned();
+    store.set_accounts(vec![acct, api_key_acct, xai_acct]);
+    let services = super::AdminHarness::new()
+        .accounts(store.clone())
+        .snapshot(Arc::new(RecordingAccountPublication(events.clone())))
+        .settings(Arc::new(StaticSettingsStore::default()))
+        .provider(openai)
+        .provider(xai)
+        .probe(Arc::new(SuccessfulAccountProbe))
+        .build()
+        .await;
+
+    for disallowed in [
+        serde_json::json!({"mode": "passthrough"}),
+        serde_json::json!({"inherit": {"installationSeed": "11111111-2222-3333-4444-555555555555"}}),
+        serde_json::json!({"client": "cli", "platform": "linux", "versionMode": "latest", "installationSeed": "11111111-2222-3333-4444-555555555555"}),
+        serde_json::json!({"client": "cli", "padding": "x".repeat(65 * 1024)}),
+    ] {
+        let doc =
+            gateway_core::account::OpaqueProviderData::new(disallowed.as_object().unwrap().clone());
+        let err = services
+            .accounts()
+            .batch_update(
+                &context("bad-client-profile"),
+                BatchUpdateAccounts {
+                    quota_settings: None,
+                    auto_use_quota_credits: None,
+                    client_profile: Some(Some(doc)),
+                    model_access: Default::default(),
+                    outbound_proxy: None,
+                    account_ids: vec!["acct_openai".to_owned()],
+                    enabled: None,
+                    concurrency_limit: None,
+                    weight: None,
+                    group_ids: None,
+                },
+            )
+            .await
+            .expect_err("disallowed client profile must fail");
+        assert_eq!(err.kind(), gateway_admin::model::AdminErrorKind::Invalid);
+    }
+
+    let valid = gateway_core::account::OpaqueProviderData::new(
+        serde_json::json!({"client": "cli", "platform": "linux", "versionMode": "fixed", "codexVersion": "0.179.0"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    // 非 OAuth openai 账号拒绝
+    let key_err = services
+        .accounts()
+        .batch_update(
+            &context("api-key-client-profile"),
+            BatchUpdateAccounts {
+                quota_settings: None,
+                auto_use_quota_credits: None,
+                client_profile: Some(Some(valid.clone())),
+                model_access: Default::default(),
+                outbound_proxy: None,
+                account_ids: vec!["acct_openai_key".to_owned()],
+                enabled: None,
+                concurrency_limit: None,
+                weight: None,
+                group_ids: None,
+            },
+        )
+        .await
+        .expect_err("api_key account must reject pinned client profile");
+    assert_eq!(
+        key_err.kind(),
+        gateway_admin::model::AdminErrorKind::Invalid
+    );
+
+    // xai 虽支持 preview_client_profile，但未实现账号级绑定画像 -> 必须拒绝（含混批）
+    for ids in [
+        vec!["acct_xai".to_owned()],
+        vec!["acct_openai".to_owned(), "acct_xai".to_owned()],
+    ] {
+        let xai_err = services
+            .accounts()
+            .batch_update(
+                &context("unsupported-client-profile"),
+                BatchUpdateAccounts {
+                    quota_settings: None,
+                    auto_use_quota_credits: None,
+                    client_profile: Some(Some(valid.clone())),
+                    model_access: Default::default(),
+                    outbound_proxy: None,
+                    account_ids: ids,
+                    enabled: None,
+                    concurrency_limit: None,
+                    weight: None,
+                    group_ids: None,
+                },
+            )
+            .await
+            .expect_err("xai account must reject pinned client profile");
+        assert_eq!(
+            xai_err.kind(),
+            gateway_admin::model::AdminErrorKind::Invalid
+        );
+    }
+    assert!(store.audit_requests().is_empty());
+
+    services
+        .accounts()
+        .batch_update(
+            &context("valid-client-profile"),
+            BatchUpdateAccounts {
+                quota_settings: None,
+                auto_use_quota_credits: None,
+                client_profile: Some(Some(valid)),
+                model_access: Default::default(),
+                outbound_proxy: None,
+                account_ids: vec!["acct_openai".to_owned()],
+                enabled: None,
+                concurrency_limit: None,
+                weight: None,
+                group_ids: None,
+            },
+        )
+        .await
+        .expect("valid pinned client profile succeeds");
+    assert_eq!(store.audit_requests(), ["valid-client-profile"]);
 }
 
 #[tokio::test]
@@ -3896,6 +4071,7 @@ pub(super) fn account_record(kind: &str) -> AccountRecord {
         quota_paused: false,
         quota_settings: Default::default(),
         auto_use_quota_credits: false,
+        client_profile: None,
         outbound_proxy_id: None,
         outbound_proxy_enabled: true,
         notes: None,

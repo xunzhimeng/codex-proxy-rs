@@ -134,12 +134,13 @@ impl CodexCredentialProfileService {
         }
     }
 
-    async fn global_profile_client(
+    async fn account_profile_client(
         &self,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<CodexBackendClient, CodexProfileStatisticsError> {
         let profile = self
             .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
             .await
             .map_err(|_| CodexProfileStatisticsError::TransportUnavailable)?;
         Ok(CodexBackendClient::new(
@@ -162,7 +163,7 @@ impl CodexCredentialProfileService {
         };
         let request_id = format!("subscription_{}", Uuid::now_v7().simple());
         let subscription = self
-            .global_profile_client()
+            .account_profile_client(account.client_profile())
             .await?
             .for_account(&account)
             .map_err(map_client_error)?
@@ -201,7 +202,9 @@ impl CodexCredentialProfileService {
     ) -> Result<CodexProfileStatistics, CodexProfileStatisticsError> {
         let (authorization, upstream_account_id, account) =
             self.account_authentication(account_id).await?;
-        let client = self.global_profile_client().await?;
+        let client = self
+            .account_profile_client(account.client_profile())
+            .await?;
         self.fetch_profile_statistics(
             &client,
             &authorization,
@@ -289,7 +292,9 @@ impl CodexCredentialProfileService {
     ) -> Result<CodexProfileAvatar, CodexProfileAvatarError> {
         let (authorization, upstream_account_id, account) =
             self.account_authentication(account_id).await?;
-        let client = self.global_profile_client().await?;
+        let client = self
+            .account_profile_client(account.client_profile())
+            .await?;
         let source = match self
             .cached_avatar_source(&crate::request_identity::oauth_identity_key(&account))
         {

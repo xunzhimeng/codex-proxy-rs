@@ -196,3 +196,107 @@ fn cli_entry_suffix_keeps_its_name_when_originator_is_overridden() {
     );
     assert_eq!(profile.originator, "my-agent");
 }
+
+#[test]
+fn account_pinned_profile_resolves_preserves_seed_and_rejects_disallowed_modes() {
+    let state = CodexWireProfileState::new(super::wire_profile());
+    let pinned = OpaqueProviderData::new(
+        json!({
+            "client": "cli",
+            "platform": "linux",
+            "versionMode": "fixed",
+            "codexVersion": "0.179.0",
+            "osType": "Ubuntu",
+            "osVersion": "22.4.0",
+            "arch": "x86_64",
+            "terminal": "xterm-256color"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let seed = "11111111-2222-3333-4444-555555555555";
+    let resolved = state
+        .resolve_account_pinned_profile(&pinned, Some(seed))
+        .expect("pinned profile should resolve");
+    assert_eq!(resolved.originator, "codex_cli_rs");
+    assert_eq!(resolved.codex_version, "0.179.0");
+    assert_eq!(resolved.os_type, "Ubuntu");
+    assert_eq!(
+        resolved.user_agent(),
+        "codex_cli_rs/0.179.0 (Ubuntu 22.4.0; x86_64) xterm-256color"
+    );
+    assert_eq!(resolved.installation_seed.as_deref(), Some(seed));
+
+    let empty_seed = state
+        .resolve_account_pinned_profile(&pinned, Some(""))
+        .expect("empty fallback seed is ignored");
+    assert!(empty_seed.installation_seed.is_none());
+
+    for rejected in [
+        json!({"mode": "passthrough"}),
+        json!({"inherit": {"installationSeed": seed}}),
+        json!({
+            "client": "cli",
+            "platform": "linux",
+            "versionMode": "latest",
+            "installationSeed": seed
+        }),
+    ] {
+        let doc = OpaqueProviderData::new(rejected.as_object().unwrap().clone());
+        assert!(
+            state.resolve_account_pinned_profile(&doc, None).is_err(),
+            "disallowed account profile must fail: {rejected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_request_profile_overrides_global_only_when_pinned() {
+    let state = CodexWireProfileState::new(super::wire_profile());
+    let global_windows = OpaqueProviderData::new(
+        json!({
+            "client": "desktop",
+            "platform": "windows",
+            "versionMode": "fixed",
+            "codexVersion": "0.150.0",
+            "desktopVersion": "26.1.0",
+            "desktopBuild": "100"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let policy = crate::support::RequestProfileRuntimePolicy(std::sync::Mutex::new(global_windows));
+
+    let unpinned = state
+        .resolve_account_request_profile(&policy, None)
+        .await
+        .expect("unpinned uses global profile");
+    assert_eq!(unpinned.os_type, "Windows");
+    assert_eq!(unpinned.codex_version, "0.150.0");
+
+    let pinned_linux = OpaqueProviderData::new(
+        json!({
+            "client": "cli",
+            "platform": "linux",
+            "versionMode": "fixed",
+            "codexVersion": "0.179.0",
+            "osType": "Ubuntu",
+            "osVersion": "22.4.0",
+            "arch": "x86_64",
+            "terminal": "xterm-256color"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let pinned = state
+        .resolve_account_request_profile(&policy, Some(&pinned_linux))
+        .await
+        .expect("pinned overrides global profile");
+    assert_eq!(
+        pinned.user_agent(),
+        "codex_cli_rs/0.179.0 (Ubuntu 22.4.0; x86_64) xterm-256color"
+    );
+}

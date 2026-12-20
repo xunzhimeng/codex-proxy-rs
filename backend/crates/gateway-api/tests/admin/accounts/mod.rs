@@ -433,6 +433,57 @@ mod batch_update {
             .is_err()
         );
     }
+
+    #[test]
+    fn batch_update_client_profile_distinguishes_omitted_clear_and_object() {
+        let profile = json!({
+            "client": "cli",
+            "platform": "linux",
+            "versionMode": "fixed",
+            "codexVersion": "0.179.0"
+        });
+        let set_req: BatchUpdateAccountsRequest = serde_json::from_value(json!({
+            "accountIds": ["acct_test"],
+            "clientProfile": profile,
+        }))
+        .expect("deserialize pinned profile");
+        set_req.validate().expect("profile-only update is valid");
+        assert_eq!(
+            set_req
+                .client_profile
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|doc| serde_json::Value::Object(doc.expose_to_provider().clone())),
+            Some(profile)
+        );
+
+        let clear_req: BatchUpdateAccountsRequest = serde_json::from_value(json!({
+            "accountIds": ["acct_test"],
+            "clientProfile": null,
+        }))
+        .expect("deserialize clear profile");
+        clear_req.validate().expect("clear-only update is valid");
+        assert_eq!(clear_req.client_profile, Some(None));
+
+        let omit_req: BatchUpdateAccountsRequest = serde_json::from_value(json!({
+            "accountIds": ["acct_test"],
+            "enabled": true,
+        }))
+        .expect("deserialize omitted profile");
+        omit_req.validate().expect("enabled update is valid");
+        assert_eq!(omit_req.client_profile, None);
+
+        for bad in [json!("cli"), json!([]), json!(42), json!(true)] {
+            assert!(
+                serde_json::from_value::<BatchUpdateAccountsRequest>(json!({
+                    "accountIds": ["acct_test"],
+                    "clientProfile": bad,
+                }))
+                .is_err(),
+                "non-object clientProfile must be rejected: {bad}"
+            );
+        }
+    }
 }
 
 #[test]

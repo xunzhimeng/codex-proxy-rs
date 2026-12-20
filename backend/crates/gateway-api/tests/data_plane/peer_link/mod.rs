@@ -104,6 +104,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
             quota_paused: false,
             quota_settings: Default::default(),
             auto_use_quota_credits: false,
+            client_profile: None,
             id: "acct_private_sentinel".into(),
             provider_kind: provider,
             groups: vec![group.clone()],

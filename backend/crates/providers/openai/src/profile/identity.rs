@@ -41,6 +41,52 @@ impl CodexWireProfileState {
             .map_err(ErrorSource::new)?;
         Ok(profile.with_request_settings(&settings))
     }
+
+    /// 解析账号级绑定画像；禁止 passthrough / inherit / 覆盖 installationSeed，
+    /// 可保留请求 Key 派生的 `fallback_installation_seed`。
+    #[doc(hidden)]
+    pub fn resolve_account_pinned_profile(
+        &self,
+        document: &OpaqueProviderData,
+        fallback_installation_seed: Option<&str>,
+    ) -> Result<CodexWireProfile, ClientProfileError> {
+        if inherited_identity_fields(document)?.is_some()
+            || document
+                .expose_to_provider()
+                .contains_key("installationSeed")
+        {
+            return Err(ClientProfileError::Invalid);
+        }
+        let selection = RequestProfileSelection::parse(document)?;
+        if matches!(selection.selection, ParsedSelection::Passthrough) {
+            return Err(ClientProfileError::Invalid);
+        }
+        let mut profile = selection.resolve(self)?;
+        if let Some(seed) = fallback_installation_seed.filter(|seed| !seed.is_empty()) {
+            profile.installation_seed = Some(seed.to_owned());
+        }
+        Ok(profile)
+    }
+
+    /// 账号后台操作：绑定了账号画像时固定使用该画像，否则沿用全局配置
+    #[doc(hidden)]
+    pub async fn resolve_account_request_profile(
+        &self,
+        policy: &dyn ProviderRuntimePolicyPort,
+        account_profile: Option<&OpaqueProviderData>,
+    ) -> Result<CodexWireProfile, ErrorSource> {
+        let Some(account_profile) = account_profile else {
+            return self.resolve_global_request_profile(policy).await;
+        };
+        let profile = self
+            .resolve_account_pinned_profile(account_profile, None)
+            .map_err(ErrorSource::new)?;
+        let settings = policy
+            .load_openai_request_settings()
+            .await
+            .map_err(ErrorSource::new)?;
+        Ok(profile.with_request_settings(&settings))
+    }
 }
 
 /// 已解析的配置；没有 mode 的预设配置复用官方版本与平台合同

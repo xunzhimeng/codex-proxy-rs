@@ -39,6 +39,8 @@ pub struct ListQuery {
 pub struct BatchUpdateAccountsRequest {
     pub quota_settings: Option<gateway_core::account::AccountQuotaSettings>,
     pub auto_use_quota_credits: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_profile")]
+    pub client_profile: Option<Option<gateway_core::account::OpaqueProviderData>>,
     pub outbound_proxy_id: Option<String>,
     pub account_ids: Vec<String>,
     pub enabled: Option<bool>,
@@ -75,6 +77,21 @@ fn deserialize_optional_nullable_limit<'de, D: serde::Deserializer<'de>>(
     Option::<u64>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_optional_nullable_profile<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<gateway_core::account::OpaqueProviderData>>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(Some(None)),
+        Some(serde_json::Value::Object(map)) => Ok(Some(Some(
+            gateway_core::account::OpaqueProviderData::new(map),
+        ))),
+        Some(_) => Err(serde::de::Error::custom(
+            "clientProfile must be an object or null",
+        )),
+    }
+}
+
 impl BatchUpdateAccountsRequest {
     pub fn validate(&self) -> Result<(), WireValidationError> {
         if self.account_ids.is_empty()
@@ -96,6 +113,7 @@ impl BatchUpdateAccountsRequest {
         self.weight.map(parse_account_weight).transpose()?;
         if self.quota_settings.is_none()
             && self.auto_use_quota_credits.is_none()
+            && self.client_profile.is_none()
             && self.enabled.is_none()
             && self.concurrency_limit.is_none()
             && self.weight.is_none()
@@ -113,6 +131,7 @@ impl BatchUpdateAccountsRequest {
         Ok(BatchUpdateAccounts {
             quota_settings: self.quota_settings,
             auto_use_quota_credits: self.auto_use_quota_credits,
+            client_profile: self.client_profile,
             outbound_proxy: proxy_selection(self.outbound_proxy_id)?,
             account_ids: self.account_ids,
             enabled: self.enabled,
@@ -255,6 +274,8 @@ pub struct AccountView {
     pub platform_icon: Option<String>,
     pub quota_settings: gateway_core::account::AccountQuotaSettings,
     pub auto_use_quota_credits: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_profile: Option<serde_json::Value>,
     pub upstream: Option<super::AccountUpstreamInfoView>,
     pub capabilities: AccountCapabilitiesView,
     pub outbound_proxy_id: Option<String>,

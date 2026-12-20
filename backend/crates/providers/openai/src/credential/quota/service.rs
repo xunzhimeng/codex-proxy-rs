@@ -96,9 +96,16 @@ impl CodexCredentialQuotaService {
     pub(super) async fn global_profile_client(
         &self,
     ) -> Result<CodexBackendClient, CodexCredentialQuotaError> {
+        self.account_profile_client(None).await
+    }
+
+    pub(super) async fn account_profile_client(
+        &self,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+    ) -> Result<CodexBackendClient, CodexCredentialQuotaError> {
         let profile = self
             .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
             .await
             .map_err(CodexCredentialQuotaError::Profile)?;
         Ok(CodexBackendClient::new(
@@ -438,9 +445,30 @@ impl CodexCredentialQuotaService {
                 }
             }
             let observed_at = SystemTime::now();
+            let account_client = if let Some(account_profile) = account.client_profile() {
+                match cancellation
+                    .run_until_cancelled(self.account_profile_client(Some(account_profile)))
+                    .await
+                {
+                    Some(Ok(account_client)) => Some(account_client),
+                    Some(Err(error)) => {
+                        summary.transient += 1;
+                        tracing::warn!(
+                            account_id = %account.id(),
+                            %error,
+                            "OpenAI quota refresh skipped due to invalid account client profile"
+                        );
+                        continue;
+                    }
+                    None => break,
+                }
+            } else {
+                None
+            };
+            let usage_client = account_client.as_ref().unwrap_or(&client);
             // 查询及其重试可以取消，已取得的额度事实继续完成本账号写入
             let Some(usage) = cancellation
-                .run_until_cancelled(self.fetch_usage(&client, &account))
+                .run_until_cancelled(self.fetch_usage(usage_client, &account))
                 .await
             else {
                 break;
@@ -718,7 +746,9 @@ impl CodexCredentialQuotaService {
         if !access_token_is_current(&account, observed_at) {
             return Err(CodexCredentialQuotaError::CredentialRefreshRequired);
         }
-        let client = self.global_profile_client().await?;
+        let client = self
+            .account_profile_client(account.client_profile())
+            .await?;
         let FetchedCodexQuota { account, value } = match self.fetch_usage(&client, &account).await {
             Ok(fetched) => fetched,
             Err(CodexQuotaFetchError::InvalidCredential) => {

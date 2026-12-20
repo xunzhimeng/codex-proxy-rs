@@ -339,6 +339,16 @@ pub trait TokenRefresher: Send + Sync + 'static {
     ) -> Result<TokenPair, RefreshFailure> {
         self.refresh_with_proxy(refresh_token, proxy).await
     }
+    async fn refresh_with_proxy_reason_and_profile(
+        &self,
+        refresh_token: &str,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        reason: RefreshReason,
+        _account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+    ) -> Result<TokenPair, RefreshFailure> {
+        self.refresh_with_proxy_and_reason(refresh_token, proxy, reason)
+            .await
+    }
 }
 
 fn proxy_refresh_failure() -> RefreshFailure {
@@ -422,6 +432,14 @@ pub trait AuthorizationCodeExchanger: Send + Sync + 'static {
             return Err(AuthorizationCodeExchangeError::Unavailable);
         }
         self.exchange_authorization_code(grant).await
+    }
+    async fn exchange_with_proxy_and_profile(
+        &self,
+        grant: AuthorizationCodeGrant,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        _account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
+        self.exchange_with_proxy(grant, proxy).await
     }
 }
 
@@ -661,10 +679,11 @@ impl OpenAiTokenClient {
         &self,
         refresh_token: &str,
         reason: Option<RefreshReason>,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<TokenPair, RefreshFailure> {
         let profile = self
             .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
             .await
             .map_err(|source| RefreshFailure::RetryableTransport {
                 redacted: false,
@@ -734,33 +753,39 @@ impl TokenRefresher for OpenAiTokenClient {
                 message: "account OAuth egress unavailable".to_owned(),
                 source: Some(source.into()),
             })?
-            .refresh_with_reason(refresh_token, Some(reason))
+            .refresh_with_reason(refresh_token, Some(reason), None)
+            .await
+    }
+    async fn refresh_with_proxy_reason_and_profile(
+        &self,
+        refresh_token: &str,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        reason: RefreshReason,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+    ) -> Result<TokenPair, RefreshFailure> {
+        self.with_proxy(proxy)
+            .map_err(|source| RefreshFailure::RetryableTransport {
+                redacted: false,
+                message: "account OAuth egress unavailable".to_owned(),
+                source: Some(source.into()),
+            })?
+            .refresh_with_reason(refresh_token, Some(reason), account_profile)
             .await
     }
     async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
-        self.refresh_with_reason(refresh_token, None).await
+        self.refresh_with_reason(refresh_token, None, None).await
     }
 }
 
-#[async_trait]
-impl AuthorizationCodeExchanger for OpenAiTokenClient {
-    async fn exchange_with_proxy(
+impl OpenAiTokenClient {
+    async fn exchange_authorization_code_with_profile(
         &self,
         grant: AuthorizationCodeGrant,
-        proxy: Option<&gateway_core::account::OutboundProxy>,
-    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
-        self.with_proxy(proxy)
-            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?
-            .exchange_authorization_code(grant)
-            .await
-    }
-    async fn exchange_authorization_code(
-        &self,
-        grant: AuthorizationCodeGrant,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
         let profile = self
             .profile
-            .resolve_global_request_profile(self.runtime_policy.as_ref())
+            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
             .await
             .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
         let headers = build_codex_profile_headers(&profile)
@@ -818,6 +843,38 @@ impl AuthorizationCodeExchanger for OpenAiTokenClient {
                 .map(|scope| scope.split_ascii_whitespace().map(str::to_owned).collect()),
             expires_in: tokens.expires_in.filter(|&seconds| seconds > 0),
         })
+    }
+}
+
+#[async_trait]
+impl AuthorizationCodeExchanger for OpenAiTokenClient {
+    async fn exchange_with_proxy(
+        &self,
+        grant: AuthorizationCodeGrant,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
+        self.with_proxy(proxy)
+            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?
+            .exchange_authorization_code_with_profile(grant, None)
+            .await
+    }
+    async fn exchange_with_proxy_and_profile(
+        &self,
+        grant: AuthorizationCodeGrant,
+        proxy: Option<&gateway_core::account::OutboundProxy>,
+        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
+        self.with_proxy(proxy)
+            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?
+            .exchange_authorization_code_with_profile(grant, account_profile)
+            .await
+    }
+    async fn exchange_authorization_code(
+        &self,
+        grant: AuthorizationCodeGrant,
+    ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
+        self.exchange_authorization_code_with_profile(grant, None)
+            .await
     }
 }
 

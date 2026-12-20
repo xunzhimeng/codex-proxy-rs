@@ -302,6 +302,15 @@ pub trait ProviderAdmin: Send + Sync {
         Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
     }
 
+    /// 校验账号级绑定画像；只有运行时真正读取账号绑定画像的 Provider 才应实现
+    fn validate_account_client_profile(
+        &self,
+        _authentication_kind: &str,
+        _configuration: &gateway_core::account::OpaqueProviderData,
+    ) -> Result<(), ProviderAdminError> {
+        Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))
+    }
+
     /// Key 可以继承当前全局画像；额外字段的合法性由对应 Provider 判定
     fn preview_key_client_profile(
         &self,

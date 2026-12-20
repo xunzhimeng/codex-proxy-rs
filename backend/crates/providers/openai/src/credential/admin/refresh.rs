@@ -85,10 +85,11 @@ impl CodexCredentialAdminService {
         let observed_at = std::time::SystemTime::now();
         let tokens = self
             .refresher
-            .refresh_with_proxy_and_reason(
+            .refresh_with_proxy_reason_and_profile(
                 refresh_token.expose_secret(),
                 current.account.outbound_proxy(),
                 RefreshReason::Forced,
+                current.account.client_profile(),
             )
             .await;
         let tokens = match tokens {

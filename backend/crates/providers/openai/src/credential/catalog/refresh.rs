@@ -490,9 +490,32 @@ impl CodexCredentialCatalogService {
                             let mut clock = pace.lock().await;
                             clock.tick().await;
                         }
-                        let result = self
-                            .fetch_observation(client, &account, &scope, etag, mode, Some(revision))
-                            .await;
+                        let result = if let Some(account_profile) = account.client_profile() {
+                            match self.account_discovery_client(Some(account_profile)).await {
+                                Ok(account_client) => {
+                                    self.fetch_observation(
+                                        &account_client,
+                                        &account,
+                                        &scope,
+                                        etag,
+                                        mode,
+                                        Some(revision),
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            self.fetch_observation(
+                                client,
+                                &account,
+                                &scope,
+                                etag,
+                                mode,
+                                Some(revision),
+                            )
+                            .await
+                        };
                         Some(((scope, result), (items, true)))
                     }
                 })

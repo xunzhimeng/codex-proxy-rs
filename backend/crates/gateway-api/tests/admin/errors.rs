@@ -576,6 +576,7 @@ mod provider {
                 quota_paused: false,
                 quota_settings: Default::default(),
                 auto_use_quota_credits: false,
+                client_profile: None,
                 outbound_proxy_id: None,
                 outbound_proxy_enabled: true,
                 notes: None,

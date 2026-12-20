@@ -1143,3 +1143,40 @@ async fn credential_revision_conflict_skips_only_conflicting_account_and_resched
         "updated revision must be cached on the follow-up scan"
     );
 }
+
+#[tokio::test]
+async fn invalid_account_client_profile_defers_only_bad_account_without_failing_cycle() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"ok-v1\"")
+                .set_body_bytes(OFFICIAL_FIXTURE),
+        )
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let bad_account = seed_account(&store, "acct_bad_profile").await;
+    let ok_account = seed_account(&store, "acct_good_profile").await;
+    let bad_doc = gateway_core::account::OpaqueProviderData::new(
+        serde_json::json!({"mode": "passthrough"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    store.set_client_profile("acct_bad_profile", Some(bad_doc));
+
+    let catalog = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
+    catalog.restore().await.unwrap();
+
+    catalog
+        .refresh_catalogs()
+        .await
+        .expect("single-account invalid client_profile must not abort catalog cycle");
+    let snapshot = catalog.cached().unwrap().expect("snapshot published");
+    assert!(snapshot.account_models(&ok_account).is_some());
+    assert!(snapshot.account_models(&bad_account).is_none());
+}

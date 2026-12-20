@@ -127,7 +127,7 @@ impl CodexCredentialQuotaService {
     ) -> Result<CodexRateLimitResetCredits, CodexResetCreditsError> {
         let account = self.reset_credit_account(account_id).await?;
         let client = self
-            .global_profile_client()
+            .account_profile_client(account.client_profile())
             .await
             .map_err(|_| CodexResetCreditsError::TransportUnavailable)?;
         let credential = self
@@ -157,7 +157,7 @@ impl CodexCredentialQuotaService {
         let _guard = entry.lock().await;
         let account = self.reset_credit_account(account_id).await?;
         let client = self
-            .global_profile_client()
+            .account_profile_client(account.client_profile())
             .await
             .map_err(|_| CodexResetCreditsError::TransportUnavailable)?;
         let credential = self

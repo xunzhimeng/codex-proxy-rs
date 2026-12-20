@@ -297,6 +297,17 @@ impl MemoryAccountStore {
             .with_request_location(location);
     }
 
+    pub(crate) fn set_client_profile(
+        &self,
+        id: &str,
+        profile: Option<gateway_core::account::OpaqueProviderData>,
+    ) {
+        let id = ProviderAccountId::new(id).expect("account ID");
+        let mut accounts = self.accounts.lock().expect("account store lock");
+        let stored = accounts.get_mut(&id).expect("seeded account");
+        stored.account = stored.account.clone().with_client_profile(profile);
+    }
+
     pub(crate) fn largest_quota_read(&self) -> usize {
         self.largest_quota_read.load(Ordering::SeqCst)
     }

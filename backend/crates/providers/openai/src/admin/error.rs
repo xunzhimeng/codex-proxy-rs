@@ -356,6 +356,11 @@ pub(super) fn map_catalog_error(error: CodexCredentialCatalogError) -> ProviderA
                 .with_public_message("模型目录客户端身份不可用")
                 .with_source(source);
         }
+        Error::AccountProfile(source) => {
+            return provider_admin_error(Kind::Invalid)
+                .with_public_message("账号绑定客户端画像无效")
+                .with_source(source);
+        }
     };
     provider_admin_error(kind).with_public_message(message)
 }

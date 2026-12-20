@@ -892,6 +892,7 @@ pub struct ProviderAccount {
     has_refresh_token: bool,
     outbound_proxy: Option<super::OutboundProxy>,
     request_location: Option<super::RequestLocation>,
+    client_profile: Option<super::OpaqueProviderData>,
 }
 
 impl ProviderAccount {
@@ -933,6 +934,7 @@ impl ProviderAccount {
             has_refresh_token: false,
             outbound_proxy: None,
             request_location: None,
+            client_profile: None,
         }
     }
 
@@ -1026,6 +1028,17 @@ impl ProviderAccount {
     #[must_use]
     pub const fn request_location(&self) -> Option<&super::RequestLocation> {
         self.request_location.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_client_profile(mut self, profile: Option<super::OpaqueProviderData>) -> Self {
+        self.client_profile = profile;
+        self
+    }
+
+    #[must_use]
+    pub const fn client_profile(&self) -> Option<&super::OpaqueProviderData> {
+        self.client_profile.as_ref()
     }
 
     #[must_use]

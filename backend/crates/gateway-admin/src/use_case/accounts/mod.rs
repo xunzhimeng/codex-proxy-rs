@@ -855,6 +855,7 @@ impl AccountsService for DefaultAccountsService {
                     BatchUpdateAccounts {
                         quota_settings: None,
                         auto_use_quota_credits: None,
+                        client_profile: None,
                         account_ids: vec![account_id.to_string()],
                         enabled: Some(true),
                         concurrency_limit: None,
@@ -928,6 +929,11 @@ impl AccountsService for DefaultAccountsService {
                 Vec<ProviderAccountId>,
             ),
         >::new();
+        if let Some(Some(profile)) = &command.client_profile {
+            crate::model::settings::validate_request_profiles(std::iter::once(Some(profile)))
+                .map_err(AdminError::invalid)?;
+        }
+        let mut validated_profiles = BTreeSet::<(ProviderKind, String)>::new();
         let mut pauses = BTreeMap::new();
         for account_id in &account_ids {
             let (mut item, provider) = self.provider_for_account(account_id).await?;
@@ -986,6 +992,17 @@ impl AccountsService for DefaultAccountsService {
                     .quota_credits
             {
                 return Err(AdminError::invalid("该账号不支持使用额度点数"));
+            }
+            if let Some(Some(profile)) = &command.client_profile {
+                let key = (
+                    item.account.provider_kind.clone(),
+                    item.account.authentication_kind.clone(),
+                );
+                if validated_profiles.insert(key) {
+                    provider
+                        .validate_account_client_profile(&item.account.authentication_kind, profile)
+                        .map_err(|error| map_provider_error(error, "client profile"))?;
+                }
             }
             let (_, selected, exhausted) = providers
                 .entry(item.account.provider_kind)
