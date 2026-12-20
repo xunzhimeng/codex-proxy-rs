@@ -595,7 +595,10 @@ async fn paused_account_skips_periodic_refresh_until_reset_grace() {
 
     let after_grace = now + Duration::from_secs(242);
     let summary = service
-        .synchronize_until(after_grace, &gateway_core::lifecycle::CancellationToken::new())
+        .synchronize_until(
+            after_grace,
+            &gateway_core::lifecycle::CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert_eq!(summary.updated, 1);
