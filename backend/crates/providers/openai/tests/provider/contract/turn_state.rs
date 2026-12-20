@@ -1415,3 +1415,194 @@ async fn passive_rotation_skips_model_change_and_warmup_generate_false() {
     .await;
     assert!(matches!(warmup_result, Ok(None) | Err(_)));
 }
+
+#[tokio::test]
+async fn passive_rotation_dedupes_same_incoming_token_and_omitted_preserves_window() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut resp = ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("set-cookie", "__oailb=lb-dedupe; Path=/; HttpOnly")
+                .set_body_string(completed_sse("gpt-5.4"));
+            match n {
+                0 => resp = resp.insert_header("x-codex-turn-state", "dup-tok-1"),
+                1 => resp = resp.insert_header("x-codex-turn-state", "dup-tok-2"),
+                2 => resp = resp.insert_header("x-codex-turn-state", "dup-tok-3"),
+                3 => {}
+                4 => resp = resp.insert_header("x-codex-turn-state", "dup-tok-4"),
+                _ => resp = resp.insert_header("x-codex-turn-state", "dup-tok-5"),
+            }
+            resp
+        })
+        .mount(&server)
+        .await;
+    let provider = provider_with_local_routing_cookie(&store, server.uri());
+
+    collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-dup", "turn-dup-1", "gpt-5.4"),
+            None,
+            false,
+        ),
+        context("req_dup_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    let c2 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-dup", "turn-dup-2", "gpt-5.4"),
+            Some("dup-tok-1"),
+            false,
+        ),
+        context("req_dup_2", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(c2["distinctTokens"], 1);
+    assert_eq!(c2["suspected"], false);
+
+    let c3 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-dup", "turn-dup-3", "gpt-5.4"),
+            Some("dup-tok-1"),
+            false,
+        ),
+        context("req_dup_3", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(c3["distinctTokens"], 1);
+    assert_eq!(c3["suspected"], false);
+
+    let c4 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-dup", "turn-dup-4", "gpt-5.4"),
+            Some("dup-tok-3"),
+            false,
+        ),
+        context("req_dup_4", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(c4["status"], "omitted");
+    assert_eq!(c4["suspected"], false);
+
+    collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-dup-2", "turn-dup-5", "gpt-5.4"),
+            None,
+            false,
+        ),
+        context("req_dup_5", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let c6 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-dup-2", "turn-dup-6", "gpt-5.4"),
+            Some("dup-tok-4"),
+            false,
+        ),
+        context("req_dup_6", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(c6["distinctSessions"], 2);
+    assert_eq!(c6["distinctTokens"], 2);
+    assert_eq!(c6["suspected"], true);
+}
+
+#[tokio::test]
+async fn passive_rotation_preserves_completed_baseline_after_failed_400_response() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "tok-keep")
+                .insert_header("set-cookie", "__oailb=lb-keep; Path=/; HttpOnly")
+                .set_body_string(completed_sse("gpt-5.4")),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("x-codex-turn-state", "tok-keep")
+                .set_body_json(json!({"error":{"type":"invalid_request_error","message":"bad"}})),
+        )
+        .up_to_n_times(1)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "tok-keep")
+                .set_body_string(completed_sse("gpt-5.4")),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider_with_local_routing_cookie(&store, server.uri());
+
+    collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-keep", "turn-keep-1", "gpt-5.4"),
+            None,
+            false,
+        ),
+        context("req_keep_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let _ = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-keep", "turn-keep-2", "gpt-5.4"),
+            Some("tok-keep"),
+            false,
+        ),
+        context("req_keep_2", CancellationToken::new()),
+    )
+    .await;
+    let c3 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-keep", "turn-keep-3", "gpt-5.4"),
+            Some("tok-keep"),
+            false,
+        ),
+        context("req_keep_3", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(c3["status"], "unchanged");
+}

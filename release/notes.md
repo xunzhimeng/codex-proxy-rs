@@ -1,3 +1,7 @@
+# v3.67.16
+
+修复 `v3.67.15` 架构检查失败：移除生产 `src/` 中的两处内联 `#[cfg(test)]` 模块（`gateway-plugin/runtime/src/callback/accounts.rs` 与 `provider-openai/src/provider/turn_state.rs`），并将被动轮换去重、`omitted` 保留窗口及 400 失败不擦除基线用例迁入外部合同测试。
+
 # v3.67.15
 
 合并插件独占空闲账号租约与 OpenAI `x-codex-turn-state` 被动轮换观测（默认开启、纯观测、零额外请求、零明文存储）。
