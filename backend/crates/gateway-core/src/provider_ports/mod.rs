@@ -4,9 +4,10 @@ mod error;
 pub use error::{ProviderStoreError, ProviderStoreErrorKind};
 mod lease;
 pub use lease::{
-    ProviderConcurrencyPool, ProviderLeaseAcquisition, ProviderLeaseGuard, ProviderLeaseMetadata,
-    ProviderLeasePort, ProviderLeaseRequest, ProviderRefreshCapacityRequest,
-    ProviderRefreshLeaseRequest, ProviderSchedulingLeaseRequest, ProviderSchedulingState,
+    ProviderConcurrencyPool, ProviderExclusiveLeaseRequest, ProviderLeaseAcquisition,
+    ProviderLeaseGuard, ProviderLeaseMetadata, ProviderLeasePort, ProviderLeaseRequest,
+    ProviderRefreshCapacityRequest, ProviderRefreshLeaseRequest, ProviderSchedulingLeaseRequest,
+    ProviderSchedulingState,
 };
 mod affinity;
 mod session_affinity;

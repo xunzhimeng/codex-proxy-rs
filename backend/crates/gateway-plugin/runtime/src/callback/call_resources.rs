@@ -18,6 +18,7 @@ pub(super) struct CallResources {
     pub(super) http_resources: Arc<middleware::resources::Resources>,
     pub(super) client_identities:
         tokio::sync::Mutex<BTreeMap<String, gateway_core::engine::execution::AuthenticatedClient>>,
+    pub(super) exclusive_lease_lock: tokio::sync::Mutex<()>,
     pub(super) state: Mutex<CallState>,
 }
 
@@ -43,6 +44,7 @@ impl CallResources {
                 .and_then(|middleware| middleware.http_resources())
                 .unwrap_or_default(),
             client_identities: tokio::sync::Mutex::new(BTreeMap::new()),
+            exclusive_lease_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(CallState {
                 middleware,
                 ..CallState::default()
@@ -114,6 +116,17 @@ impl CallResources {
             reader.cancel();
         }
         state.usage_readers.clear();
+        let exclusive_leases = std::mem::take(&mut state.exclusive_leases);
+        drop(state);
+        if !exclusive_leases.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            for (_, guard) in exclusive_leases {
+                drop(runtime.spawn(async move {
+                    let _ = guard.release().await;
+                }));
+            }
+        }
     }
 
     pub(super) fn start_upstream(
@@ -200,6 +213,8 @@ pub(super) struct CallState {
     pub(super) middleware: Option<Arc<dyn MiddlewareCallback>>,
     pub(super) streams: BTreeMap<String, Arc<HttpStream>>,
     pub(super) model_streams: BTreeMap<String, Arc<model::ModelStream>>,
+    pub(super) exclusive_leases:
+        BTreeMap<String, Box<dyn gateway_core::provider_ports::ProviderLeaseGuard>>,
     http_attempts: Vec<Weak<super::scope::HttpAttemptObservation>>,
 }
 

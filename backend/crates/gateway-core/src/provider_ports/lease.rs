@@ -1,6 +1,6 @@
 //! Provider 调度与刷新租约的中立端口
 
-use super::ProviderStoreError;
+use super::{ProviderStoreError, ProviderStoreErrorKind};
 use crate::{
     account::{AccountConcurrency, AccountRuntimeSignals, CredentialRevision, ProviderAccountId},
     identity::ProviderKind,
@@ -213,6 +213,63 @@ pub trait ProviderLeasePort: Send + Sync {
     ) -> BoxFuture<'a, Result<BTreeMap<ProviderAccountId, u32>, ProviderStoreError>> {
         let _ = account_ids;
         Box::pin(async move { Ok(BTreeMap::new()) })
+    }
+
+    /// 原子抢占指定账号的独占空闲租约（要求 Shared/Reserved 池均无在途租约，独占期间阻塞新调度）。
+    fn try_acquire_exclusive(
+        &self,
+        request: ProviderExclusiveLeaseRequest,
+    ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
+        let _ = request;
+        Box::pin(async move {
+            Err(ProviderStoreError::new(
+                ProviderStoreErrorKind::Unavailable,
+                "exclusive account lease unsupported",
+            ))
+        })
+    }
+}
+
+/// 插件探测等后台操作使用的账号独占空闲租约请求
+#[derive(Debug, Clone)]
+pub struct ProviderExclusiveLeaseRequest {
+    account_id: ProviderAccountId,
+    deadline: crate::lifecycle::Deadline,
+    cancellation: crate::lifecycle::CancellationToken,
+}
+
+impl ProviderExclusiveLeaseRequest {
+    #[must_use]
+    pub fn new(
+        account_id: ProviderAccountId,
+        deadline: impl Into<crate::lifecycle::Deadline>,
+    ) -> Self {
+        Self {
+            account_id,
+            deadline: deadline.into(),
+            cancellation: crate::lifecycle::CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cancellation(mut self, cancellation: crate::lifecycle::CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    #[must_use]
+    pub const fn account_id(&self) -> &ProviderAccountId {
+        &self.account_id
+    }
+
+    #[must_use]
+    pub const fn deadline(&self) -> crate::lifecycle::Deadline {
+        self.deadline
+    }
+
+    #[must_use]
+    pub fn cancellation(&self) -> crate::lifecycle::CancellationToken {
+        self.cancellation.clone()
     }
 }
 

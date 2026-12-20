@@ -11,9 +11,10 @@ use gateway_core::account::{AccountRuntimeSignals, ProviderAccountId};
 use gateway_core::lifecycle::REQUEST_LEASE_TTL;
 use gateway_core::policy::ClientApiKeyId;
 use gateway_core::provider_ports::{
-    ProviderConcurrencyPool, ProviderLeaseAcquisition, ProviderLeasePort, ProviderLeaseRequest,
-    ProviderRefreshCapacityRequest, ProviderSchedulingLeaseRequest, ProviderSchedulingState,
-    ProviderStoreError, ProviderStoreErrorKind,
+    ProviderConcurrencyPool, ProviderExclusiveLeaseRequest, ProviderLeaseAcquisition,
+    ProviderLeasePort, ProviderLeaseRequest, ProviderRefreshCapacityRequest,
+    ProviderSchedulingLeaseRequest, ProviderSchedulingState, ProviderStoreError,
+    ProviderStoreErrorKind,
 };
 use gateway_core::routing::ProviderKind;
 use redis::{Script, aio::ConnectionManager};
@@ -30,9 +31,14 @@ const SIGNAL_TTL_MILLIS: u64 = 24 * 60 * 60 * 1_000;
 // 限制单次脚本处理的账号数，避免大池查询长时间占用 Redis
 const RUNTIME_SIGNAL_BATCH_SIZE: usize = 128;
 const OAUTH_REFRESH_LEASE_TTL: Duration = Duration::from_secs(5 * 60);
+const EXCLUSIVE_ACCOUNT_LEASE_TTL: Duration = Duration::from_secs(60);
 const OAUTH_REFRESH_CAPACITY_RESOURCE: &str = "oauth-refresh-global";
 
 const ACQUIRE_SCRIPT: &str = r#"
+local exclusive_ttl = redis.call('PTTL', KEYS[5])
+if exclusive_ttl > 0 then
+  return {0, '0', '0', tostring(math.min(200, math.max(1, exclusive_ttl)))}
+end
 local clock = redis.call('TIME')
 local now_ms = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
@@ -102,6 +108,68 @@ return {1, tostring(expires_at)}
 const RELEASE_SCRIPT: &str = r#"
 local removed = redis.call('ZREM', KEYS[1], ARGV[1])
 if removed == 1 then redis.call('DEL', KEYS[2]) end
+if redis.call('ZCARD', KEYS[1]) == 0 then
+  redis.call('DEL', KEYS[1])
+end
+return removed
+"#;
+
+const ACQUIRE_EXCLUSIVE_SCRIPT: &str = r#"
+local clock = redis.call('TIME')
+local now_ms = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now_ms)
+if redis.call('ZCARD', KEYS[1]) > 0 or redis.call('ZCARD', KEYS[3]) > 0 or redis.call('EXISTS', KEYS[4]) == 1 then
+  return {0, '0', '0'}
+end
+local fence = redis.call('INCR', KEYS[2])
+if fence > 9007199254740991 then
+  return redis.error_reply('credential lease fencing token exceeds exact Lua integer range')
+end
+local expires_at = now_ms + tonumber(ARGV[3])
+if expires_at > 9007199254740991 then
+  return redis.error_reply('credential lease expiry exceeds exact Lua integer range')
+end
+local member = ARGV[1] .. '|' .. ARGV[2] .. '|' .. tostring(fence)
+redis.call('SET', KEYS[4], member, 'PX', ARGV[3])
+redis.call('ZADD', KEYS[1], expires_at, member)
+local active_ttl = redis.call('PTTL', KEYS[1])
+if active_ttl < tonumber(ARGV[3]) then
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+local fence_ttl = redis.call('PTTL', KEYS[2])
+if fence_ttl < tonumber(ARGV[4]) then
+  redis.call('PEXPIRE', KEYS[2], ARGV[4])
+end
+return {1, tostring(fence), tostring(expires_at)}
+"#;
+
+const RENEW_EXCLUSIVE_SCRIPT: &str = r#"
+local clock = redis.call('TIME')
+local now_ms = (tonumber(clock[1]) * 1000) + math.floor(tonumber(clock[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+if redis.call('GET', KEYS[2]) ~= ARGV[1] or redis.call('ZSCORE', KEYS[1], ARGV[1]) == false then
+  return {0, '0'}
+end
+local expires_at = now_ms + tonumber(ARGV[2])
+if expires_at > 9007199254740991 then
+  return redis.error_reply('credential lease expiry exceeds exact Lua integer range')
+end
+redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[2])
+redis.call('ZADD', KEYS[1], expires_at, ARGV[1])
+local active_ttl = redis.call('PTTL', KEYS[1])
+if active_ttl < tonumber(ARGV[2]) then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return {1, tostring(expires_at)}
+"#;
+
+const RELEASE_EXCLUSIVE_SCRIPT: &str = r#"
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  redis.call('DEL', KEYS[2])
+  if removed == 0 then removed = 1 end
+end
 if redis.call('ZCARD', KEYS[1]) == 0 then
   redis.call('DEL', KEYS[1])
 end
@@ -245,6 +313,7 @@ pub struct CredentialLeaseGuard {
     repository: RedisCredentialLeaseRepository,
     request: CredentialLeaseRequest,
     grant: Option<CredentialLeaseGrant>,
+    exclusive: bool,
 }
 
 impl gateway_core::provider_ports::ProviderLeaseGuard for CredentialLeaseGuard {
@@ -279,8 +348,18 @@ impl CredentialLeaseGuard {
         deadline: gateway_core::lifecycle::Deadline,
         cancellation: gateway_core::lifecycle::CancellationToken,
     ) -> StoreResult<crate::lease_renewal::LeaseRenewal> {
+        self.renewal_with_ttl(deadline, REQUEST_LEASE_TTL, cancellation)
+    }
+
+    fn renewal_with_ttl(
+        &self,
+        deadline: gateway_core::lifecycle::Deadline,
+        max_ttl: Duration,
+        cancellation: gateway_core::lifecycle::CancellationToken,
+    ) -> StoreResult<crate::lease_renewal::LeaseRenewal> {
         let repository = self.repository.clone();
         let lease_request = self.request.clone();
+        let exclusive = self.exclusive;
         let grant = self
             .grant
             .clone()
@@ -289,8 +368,9 @@ impl CredentialLeaseGuard {
                 entity: "credential lease",
                 message: "lease has already been released".to_owned(),
             })?;
-        Ok(crate::lease_renewal::LeaseRenewal::spawn(
+        Ok(crate::lease_renewal::LeaseRenewal::spawn_with_ttl(
             deadline,
+            max_ttl,
             Some((
                 cancellation,
                 gateway_core::lifecycle::RequestLeaseKind::Credential,
@@ -301,10 +381,17 @@ impl CredentialLeaseGuard {
                 lease_request.ttl = ttl;
                 let grant = grant.clone();
                 Box::pin(async move {
-                    repository
-                        .renew_credential_lease(&lease_request, &grant)
-                        .await
-                        .map(|grant| grant.is_some())
+                    if exclusive {
+                        repository
+                            .renew_exclusive_lease(&lease_request, &grant)
+                            .await
+                            .map(|grant| grant.is_some())
+                    } else {
+                        repository
+                            .renew_credential_lease(&lease_request, &grant)
+                            .await
+                            .map(|grant| grant.is_some())
+                    }
                 })
             },
         ))
@@ -319,9 +406,15 @@ impl CredentialLeaseGuard {
         let Some(grant) = self.grant.take() else {
             return Ok(false);
         };
-        self.repository
-            .release_credential_lease(&self.request, &grant)
-            .await
+        if self.exclusive {
+            self.repository
+                .release_exclusive_lease(&self.request, &grant)
+                .await
+        } else {
+            self.repository
+                .release_credential_lease(&self.request, &grant)
+                .await
+        }
     }
 }
 
@@ -360,9 +453,14 @@ impl Drop for CredentialLeaseGuard {
         };
         let repository = self.repository.clone();
         let request = self.request.clone();
+        let exclusive = self.exclusive;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             drop(runtime.spawn(async move {
-                let _ = repository.release_credential_lease(&request, &grant).await;
+                let _ = if exclusive {
+                    repository.release_exclusive_lease(&request, &grant).await
+                } else {
+                    repository.release_credential_lease(&request, &grant).await
+                };
             }));
         }
     }
@@ -418,6 +516,7 @@ impl RedisCredentialLeaseRepository {
                     repository: self.clone(),
                     request: lease_request,
                     grant: Some(grant),
+                    exclusive: false,
                 },
             )),
             None => Ok(CredentialBoundedLeaseAcquisition::Busy {
@@ -443,7 +542,113 @@ impl RedisCredentialLeaseRepository {
             repository: self.clone(),
             request,
             grant: Some(grant),
+            exclusive: false,
         }))
+    }
+
+    pub async fn try_acquire_exclusive_account_lease(
+        &self,
+        request: CredentialLeaseRequest,
+    ) -> StoreResult<Option<CredentialLeaseGuard>> {
+        request.validate()?;
+        if request.scope != CredentialLeaseScope::ProviderAccount {
+            return Err(invalid("exclusive lease requires ProviderAccount scope"));
+        }
+        let keys = self.exclusive_keys(&request.resource_id)?;
+        let lease_id = Uuid::now_v7().to_string();
+        let owner = resource_fingerprint("credential lease owner", &request.owner_id)?;
+        let ttl_millis = duration_millis(request.ttl)?;
+        let fence_ttl = SIGNAL_TTL_MILLIS.max(ttl_millis);
+        let mut connection = self.connection.clone();
+        let (acquired, fence, expires_at): (i64, String, String) =
+            Script::new(ACQUIRE_EXCLUSIVE_SCRIPT)
+                .key(&keys[0])
+                .key(&keys[1])
+                .key(&keys[2])
+                .key(&keys[3])
+                .arg(owner)
+                .arg(&lease_id)
+                .arg(ttl_millis)
+                .arg(fence_ttl)
+                .invoke_async(&mut connection)
+                .await
+                .map_err(|source| redis_unavailable("acquire exclusive account lease", source))?;
+        if acquired == 0 {
+            return Ok(None);
+        }
+        Ok(Some(CredentialLeaseGuard {
+            repository: self.clone(),
+            request,
+            grant: Some(grant(lease_id, &fence, &expires_at)?),
+            exclusive: true,
+        }))
+    }
+
+    async fn renew_exclusive_lease(
+        &self,
+        request: &CredentialLeaseRequest,
+        grant: &CredentialLeaseGrant,
+    ) -> StoreResult<Option<CredentialLeaseGrant>> {
+        request.validate()?;
+        let keys = self.exclusive_keys(&request.resource_id)?;
+        let member = Self::lease_member(request, grant)?;
+        let mut connection = self.connection.clone();
+        let (renewed, expires_at): (i64, String) = Script::new(RENEW_EXCLUSIVE_SCRIPT)
+            .key(&keys[0])
+            .key(&keys[3])
+            .arg(member)
+            .arg(duration_millis(request.ttl)?)
+            .invoke_async(&mut connection)
+            .await
+            .map_err(|source| redis_unavailable("renew exclusive account lease", source))?;
+        if renewed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(CredentialLeaseGrant {
+            lease_id: grant.lease_id.clone(),
+            fencing_token: grant.fencing_token,
+            expires_at: timestamp(&expires_at)?,
+        }))
+    }
+
+    async fn release_exclusive_lease(
+        &self,
+        request: &CredentialLeaseRequest,
+        grant: &CredentialLeaseGrant,
+    ) -> StoreResult<bool> {
+        request.validate()?;
+        let keys = self.exclusive_keys(&request.resource_id)?;
+        let member = Self::lease_member(request, grant)?;
+        let mut connection = self.connection.clone();
+        let released = Script::new(RELEASE_EXCLUSIVE_SCRIPT)
+            .key(&keys[0])
+            .key(&keys[3])
+            .arg(member)
+            .invoke_async::<i64>(&mut connection)
+            .await
+            .map_err(|source| redis_unavailable("release exclusive account lease", source))?;
+        Ok(released == 1)
+    }
+
+    fn exclusive_keys(&self, resource_id: &str) -> StoreResult<[String; 4]> {
+        let fingerprint = resource_fingerprint("credential lease", resource_id)?;
+        let tag = format!("{{{fingerprint}}}");
+        let account_prefix = format!(
+            "{}:lease:{}:{tag}",
+            self.namespace,
+            CredentialLeaseScope::ProviderAccount.as_str()
+        );
+        let reserved_prefix = format!(
+            "{}:lease:{}:{tag}",
+            self.namespace,
+            CredentialLeaseScope::ProviderAccountReserved.as_str()
+        );
+        Ok([
+            format!("{account_prefix}:active"),
+            format!("{account_prefix}:fence"),
+            format!("{reserved_prefix}:active"),
+            format!("{account_prefix}:exclusive"),
+        ])
     }
 
     /// 原子推进跨进程共享、按 Client Key 与 Provider 隔离的调度游标
@@ -471,11 +676,11 @@ impl RedisCredentialLeaseRepository {
         })
     }
 
-    fn keys(&self, request: &CredentialLeaseRequest) -> StoreResult<[String; 3]> {
+    fn keys(&self, request: &CredentialLeaseRequest) -> StoreResult<[String; 4]> {
         let fingerprint = resource_fingerprint("credential lease", &request.resource_id)?;
         let tag = format!("{{{fingerprint}}}");
         let prefix = format!("{}:lease:{}:{tag}", self.namespace, request.scope.as_str());
-        // 两个容量池独立计数，最近调度时间按账号共享，用于选号排序
+        // 两个容量池独立计数，最近调度时间与独占标记按账号共享
         let signal_prefix = if request.scope == CredentialLeaseScope::ProviderAccountReserved {
             format!("{}:lease:account:{tag}", self.namespace)
         } else {
@@ -485,6 +690,7 @@ impl RedisCredentialLeaseRepository {
             format!("{prefix}:active"),
             format!("{prefix}:fence"),
             format!("{signal_prefix}:last-started"),
+            format!("{signal_prefix}:exclusive"),
         ])
     }
 
@@ -523,6 +729,7 @@ impl RedisCredentialLeaseRepository {
                 .key(&keys[1])
                 .key(&keys[2])
                 .key(details::detail_key(&keys[0], &lease_id))
+                .key(&keys[3])
                 .arg(owner)
                 .arg(&lease_id)
                 .arg(ttl_millis)
@@ -813,6 +1020,63 @@ impl ProviderLeasePort for RedisProviderLeaseCoordinator {
                         })
                 }
             }
+        })
+    }
+
+    fn try_acquire_exclusive(
+        &self,
+        request: ProviderExclusiveLeaseRequest,
+    ) -> futures::future::BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>> {
+        Box::pin(async move {
+            let _acquisition = self.cleanup.acquire().await.ok_or_else(|| {
+                ProviderStoreError::new(
+                    ProviderStoreErrorKind::Unavailable,
+                    "account lease coordinator is shutting down",
+                )
+            })?;
+            let ttl = request.deadline().bounded(EXCLUSIVE_ACCOUNT_LEASE_TTL);
+            if ttl.is_zero() {
+                return Err(ProviderStoreError::new(
+                    ProviderStoreErrorKind::Unavailable,
+                    "acquire expired exclusive account lease",
+                ));
+            }
+            let lease_request = CredentialLeaseRequest {
+                scope: CredentialLeaseScope::ProviderAccount,
+                resource_id: request.account_id().as_str().to_owned(),
+                owner_id: self.owner_id("exclusive"),
+                ttl,
+            };
+            let guard = self
+                .repository
+                .try_acquire_exclusive_account_lease(lease_request)
+                .await
+                .map_err(|source| {
+                    crate::provider_unavailable("acquire exclusive account lease", source)
+                })?;
+            Ok(match guard {
+                Some(guard) => {
+                    let renewal = guard
+                        .renewal_with_ttl(
+                            request.deadline(),
+                            EXCLUSIVE_ACCOUNT_LEASE_TTL,
+                            request.cancellation(),
+                        )
+                        .map_err(|source| {
+                            crate::provider_unavailable("maintain exclusive account lease", source)
+                        })?;
+                    ProviderLeaseAcquisition::Acquired(Box::new(self.cleanup.track(
+                        request.cancellation(),
+                        async move {
+                            drop(renewal);
+                            guard.release().await
+                        },
+                    )))
+                }
+                None => ProviderLeaseAcquisition::Busy {
+                    retry_after: Some(Duration::from_millis(200)),
+                },
+            })
         })
     }
 

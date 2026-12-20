@@ -861,3 +861,84 @@ async fn runtime_signals_reject_invalid_data_instead_of_returning_a_partial_pool
     ));
     guard.release().await.unwrap();
 }
+
+#[tokio::test]
+async fn exclusive_account_lease_blocks_both_pools_and_releases_cleanly() {
+    let Some((repository, _, _)) = repository().await else {
+        return;
+    };
+    let account_id = "acct_exclusive_guard";
+    let exclusive_req = || CredentialLeaseRequest {
+        scope: CredentialLeaseScope::ProviderAccount,
+        resource_id: account_id.to_owned(),
+        owner_id: "plugin-probe".to_owned(),
+        ttl: Duration::from_secs(30),
+    };
+    let normal = scheduling_request(account_id, "biz-shared", 4);
+    let reserved = CredentialBoundedLeaseRequest {
+        scope: CredentialLeaseScope::ProviderAccountReserved,
+        max_concurrent: 2,
+        ..normal.clone()
+    };
+
+    // 1. 普通池有在途请求时，独占租约必须拒绝
+    let busy_normal = acquired(repository.try_acquire_bounded_lease(&normal).await.unwrap());
+    assert!(
+        repository
+            .try_acquire_exclusive_account_lease(exclusive_req())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    busy_normal.release().await.unwrap();
+
+    // 2. 预留池有在途请求时，独占租约同样必须拒绝
+    let busy_reserved = acquired(
+        repository
+            .try_acquire_bounded_lease(&reserved)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        repository
+            .try_acquire_exclusive_account_lease(exclusive_req())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    busy_reserved.release().await.unwrap();
+
+    // 3. 双池均空闲时可成功获取独占租约，并同时阻塞普通池、预留池及二次独占抢占
+    let exclusive = repository
+        .try_acquire_exclusive_account_lease(exclusive_req())
+        .await
+        .unwrap()
+        .expect("idle account should acquire exclusive lease");
+    assert!(matches!(
+        repository.try_acquire_bounded_lease(&normal).await.unwrap(),
+        CredentialBoundedLeaseAcquisition::Busy { retry_after: Some(d) } if d <= Duration::from_millis(200)
+    ));
+    assert!(matches!(
+        repository.try_acquire_bounded_lease(&reserved).await.unwrap(),
+        CredentialBoundedLeaseAcquisition::Busy { retry_after: Some(d) } if d <= Duration::from_millis(200)
+    ));
+    assert!(
+        repository
+            .try_acquire_exclusive_account_lease(exclusive_req())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. 释放后双池立即可恢复调度
+    assert!(exclusive.release().await.unwrap());
+    let after_normal = acquired(repository.try_acquire_bounded_lease(&normal).await.unwrap());
+    let after_reserved = acquired(
+        repository
+            .try_acquire_bounded_lease(&reserved)
+            .await
+            .unwrap(),
+    );
+    after_normal.release().await.unwrap();
+    after_reserved.release().await.unwrap();
+}

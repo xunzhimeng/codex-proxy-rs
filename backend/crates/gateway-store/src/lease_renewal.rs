@@ -16,6 +16,15 @@ impl LeaseRenewal {
     pub(crate) fn spawn(
         deadline: Deadline,
         cancellation: Option<(CancellationToken, RequestLeaseKind)>,
+        renew: impl FnMut(Duration) -> BoxFuture<'static, StoreResult<bool>> + Send + 'static,
+    ) -> Self {
+        Self::spawn_with_ttl(deadline, REQUEST_LEASE_TTL, cancellation, renew)
+    }
+
+    pub(crate) fn spawn_with_ttl(
+        deadline: Deadline,
+        max_ttl: Duration,
+        cancellation: Option<(CancellationToken, RequestLeaseKind)>,
         mut renew: impl FnMut(Duration) -> BoxFuture<'static, StoreResult<bool>> + Send + 'static,
     ) -> Self {
         Self(tokio::spawn(async move {
@@ -26,9 +35,9 @@ impl LeaseRenewal {
                 }
             };
             tokio::pin!(cancelled);
-            let mut expires = tokio::time::Instant::now() + deadline.bounded(REQUEST_LEASE_TTL);
+            let mut expires = tokio::time::Instant::now() + deadline.bounded(max_ttl);
             let failure = loop {
-                let ttl = deadline.bounded(REQUEST_LEASE_TTL);
+                let ttl = deadline.bounded(max_ttl);
                 if ttl.is_zero() {
                     break LeaseFailure::Expired;
                 }
@@ -41,7 +50,7 @@ impl LeaseRenewal {
                 let delay = match result {
                     Ok(Ok(true)) => {
                         expires = renewed_until;
-                        REQUEST_LEASE_TTL / 3
+                        max_ttl / 3
                     }
                     Ok(Ok(false)) => break LeaseFailure::Lost,
                     Err(_) => break LeaseFailure::RenewalTimedOut,

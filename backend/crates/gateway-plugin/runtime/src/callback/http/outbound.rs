@@ -43,6 +43,9 @@ impl HttpCallbacks<'_> {
         let proxy = accounts
             .http_proxy(account_id.clone(), credential_revision)
             .await?;
+        accounts
+            .ensure_exclusive_account_lease(self.call, &account_id)
+            .await?;
         let (reply, status) = self
             .send_with_status(
                 HttpRequest {
@@ -117,6 +120,9 @@ impl HttpCallbacks<'_> {
         } = *self;
         if request.body.len() > request.maximum_body_bytes {
             return Err(crate::callback::request_limits::too_large());
+        }
+        if call.cancellation.is_cancelled() {
+            return Err(denied());
         }
         let timeout = call.network_timeout()?;
         let attempt = call.start_upstream(upstream_purpose)?;
@@ -207,6 +213,9 @@ impl HttpCallbacks<'_> {
                 .await
             }
             wire::HTTP_STREAM_READ => {
+                if call.cancellation.is_cancelled() {
+                    return Err(denied());
+                }
                 if !payload.is_empty() {
                     return Err(invalid());
                 }

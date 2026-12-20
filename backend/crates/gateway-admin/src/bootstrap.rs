@@ -270,6 +270,25 @@ pub fn initialize_plugin_accounts(
     ))
 }
 
+/// 服务端装配：绑定 Redis 租约协调器，使插件受管账号出站请求具备原子独占互斥
+pub fn initialize_plugin_accounts_with_leases(
+    providers: ports::provider::ProviderAdminRegistry,
+    accounts: Arc<dyn ports::store::AccountStore>,
+    snapshot: Arc<dyn gateway_core::runtime::SnapshotControl>,
+    upstream_info: Option<Arc<dyn ports::peer::PeerUpstreamService>>,
+    leases: Arc<dyn gateway_core::provider_ports::ProviderLeasePort>,
+) -> Arc<dyn PluginAccountAccess> {
+    Arc::new(
+        use_case::plugin_accounts::DefaultPluginAccountAccess::new(
+            providers,
+            accounts,
+            snapshot,
+            upstream_info,
+        )
+        .with_leases(leases),
+    )
+}
+
 /// 为 Runtime 创建代理目录与当前出口解析的窄端口
 #[must_use]
 pub fn initialize_plugin_proxies(

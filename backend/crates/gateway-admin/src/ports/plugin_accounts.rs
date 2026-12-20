@@ -11,6 +11,14 @@ use crate::model::{
     },
 };
 
+/// 插件受管账号出站请求抢占独占空闲租约的结果
+pub enum PluginAccountLeaseResult {
+    Acquired(Box<dyn gateway_core::provider_ports::ProviderLeaseGuard>),
+    Busy,
+    /// 未绑定租约协调器（如 CLI 或无 Redis 测试环境）
+    Unmanaged,
+}
+
 /// Runtime 只取得账号读写用例，不接触 Store、SQL 或完整管理服务集合
 #[async_trait]
 pub trait PluginAccountAccess: Send + Sync {
@@ -65,4 +73,14 @@ pub trait PluginAccountAccess: Send + Sync {
         command: PreparedPluginAccountSave,
         context: &MutationContext,
     ) -> Result<PluginAccountSaveResult, AdminError>;
+
+    /// 原子抢占账号独占空闲租约，防止插件出站探测与在途业务请求并发重叠
+    async fn acquire_exclusive_lease(
+        &self,
+        _account_id: &ProviderAccountId,
+        _deadline: gateway_core::lifecycle::Deadline,
+        _cancellation: gateway_core::lifecycle::CancellationToken,
+    ) -> Result<PluginAccountLeaseResult, AdminError> {
+        Ok(PluginAccountLeaseResult::Unmanaged)
+    }
 }

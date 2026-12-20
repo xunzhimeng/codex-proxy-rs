@@ -46,11 +46,12 @@ impl ManagementPorts {
         let ports = store.admin_ports();
         Self {
             proxies: gateway_admin::initialize_plugin_proxies(ports.proxies()),
-            accounts: gateway_admin::initialize_plugin_accounts(
+            accounts: gateway_admin::initialize_plugin_accounts_with_leases(
                 providers.clone(),
                 ports.accounts(),
                 snapshot.clone(),
                 Some(upstream_info),
+                store.provider_ports().leases(),
             ),
             keys: gateway_admin::initialize_plugin_client_keys(
                 providers,

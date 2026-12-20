@@ -32,6 +32,7 @@ pub(crate) struct DefaultPluginAccountAccess {
     accounts: Arc<dyn AccountStore>,
     snapshot: Arc<dyn SnapshotControl>,
     upstream_info: Option<Arc<dyn crate::ports::peer::PeerUpstreamService>>,
+    leases: Option<Arc<dyn gateway_core::provider_ports::ProviderLeasePort>>,
 }
 
 impl DefaultPluginAccountAccess {
@@ -47,7 +48,17 @@ impl DefaultPluginAccountAccess {
             accounts,
             snapshot,
             upstream_info,
+            leases: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_leases(
+        mut self,
+        leases: Arc<dyn gateway_core::provider_ports::ProviderLeasePort>,
+    ) -> Self {
+        self.leases = Some(leases);
+        self
     }
 
     async fn quota(
@@ -147,6 +158,34 @@ impl PluginAccountAccess for DefaultPluginAccountAccess {
             .report_auth_rejection(account_id, expected_revision, url, status)
             .await
             .map_err(|error| map_provider_error(error, "plugin auth rejection"))
+    }
+
+    async fn acquire_exclusive_lease(
+        &self,
+        account_id: &ProviderAccountId,
+        deadline: gateway_core::lifecycle::Deadline,
+        cancellation: gateway_core::lifecycle::CancellationToken,
+    ) -> Result<crate::ports::plugin_accounts::PluginAccountLeaseResult, AdminError> {
+        let Some(leases) = &self.leases else {
+            return Ok(crate::ports::plugin_accounts::PluginAccountLeaseResult::Unmanaged);
+        };
+        let request = gateway_core::provider_ports::ProviderExclusiveLeaseRequest::new(
+            account_id.clone(),
+            deadline,
+        )
+        .with_cancellation(cancellation);
+        match leases
+            .try_acquire_exclusive(request)
+            .await
+            .map_err(|error| AdminError::unavailable(format!("账号独占租约获取失败: {error}")))?
+        {
+            gateway_core::provider_ports::ProviderLeaseAcquisition::Acquired(guard) => {
+                Ok(crate::ports::plugin_accounts::PluginAccountLeaseResult::Acquired(guard))
+            }
+            gateway_core::provider_ports::ProviderLeaseAcquisition::Busy { .. } => {
+                Ok(crate::ports::plugin_accounts::PluginAccountLeaseResult::Busy)
+            }
+        }
     }
 
     async fn quota_history(
