@@ -1363,20 +1363,52 @@ fn provider_and_quota_with_runtime_ports(
     Arc<CodexWebSocketPool>,
     Arc<CodexCredentialCatalogService>,
 ) {
+    provider_and_quota_with_runtime_ports_and_catalog_spacing(
+        store,
+        session_affinity,
+        base_url,
+        leases,
+        stream_max_retries,
+        cooldowns,
+        policy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provider_and_quota_with_runtime_ports_and_catalog_spacing(
+    store: &Arc<MemoryAccountStore>,
+    session_affinity: Arc<MemorySessionAffinity>,
+    base_url: String,
+    leases: Arc<TestLeaseCoordinator>,
+    stream_max_retries: u32,
+    cooldowns: Arc<MemoryCooldownPort>,
+    policy: Arc<dyn gateway_core::provider_ports::ProviderRuntimePolicyPort>,
+    catalog_refresh_spacing: Option<Duration>,
+) -> (
+    Arc<CodexProvider>,
+    Arc<CodexCredentialQuotaService>,
+    Arc<CodexWebSocketPool>,
+    Arc<CodexCredentialCatalogService>,
+) {
     let profile = wire_profile();
     let http = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("client");
     let websocket_pool = Arc::new(CodexWebSocketPool::default());
-    let catalog = Arc::new(CodexCredentialCatalogService::new(
+    let mut catalog_service = CodexCredentialCatalogService::new(
         store.repository(),
         profile.clone(),
         http.clone(),
         base_url.clone(),
         catalog_cache(),
         crate::support::runtime_policy(),
-    ));
+    );
+    if let Some(spacing) = catalog_refresh_spacing {
+        catalog_service = catalog_service.with_refresh_spacing(spacing);
+    }
+    let catalog = Arc::new(catalog_service);
     let quota = Arc::new(CodexCredentialQuotaService::new(
         store.repository(),
         profile.clone(),

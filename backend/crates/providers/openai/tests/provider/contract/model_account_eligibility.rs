@@ -637,7 +637,7 @@ async fn selection_uses_the_last_catalog_for_the_same_account_identity() {
                         revision: a.revision(),
                         plan: a.plan_type().map(str::to_owned),
                         etag: None,
-                        observed_at: SystemTime::now() - Duration::from_secs(3600),
+                        observed_at: SystemTime::now() - Duration::from_secs(6 * 3600 + 60),
                     },
                     b"\x01{\"data\":[{\"id\":\"gpt-6-luna\"}]}",
                 )

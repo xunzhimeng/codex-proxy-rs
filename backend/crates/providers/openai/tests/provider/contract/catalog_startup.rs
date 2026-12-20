@@ -127,7 +127,7 @@ async fn slow_background_catalog_is_bounded_and_does_not_block_capability_reads(
         })
         .mount(&server)
         .await;
-    let (provider, _, _, catalog) = provider_and_quota_with_runtime_ports(
+    let (provider, _, _, catalog) = provider_and_quota_with_runtime_ports_and_catalog_spacing(
         &store,
         Arc::new(MemorySessionAffinity::default()),
         server.uri(),
@@ -135,6 +135,8 @@ async fn slow_background_catalog_is_bounded_and_does_not_block_capability_reads(
         u32::try_from(DEFAULT_STREAM_MAX_RETRIES).unwrap(),
         Arc::new(MemoryCooldownPort::new()),
         crate::support::runtime_policy(),
+        // 生产默认跨出口 500ms 起始节流（16s+ 会先触发 15s 单请求超时）；此处缩至 10ms 以验证并发上限 32
+        Some(Duration::from_millis(10)),
     );
     let refresh = {
         let catalog = Arc::clone(&catalog);
