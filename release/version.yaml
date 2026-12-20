@@ -1,7 +1,7 @@
 version: 3.67.16
 published:
   '3':
-    stable: 3.67.14
-    rc: 3.67.14
-    beta: 3.67.14
-    alpha: 3.67.14
+    stable: 3.67.16
+    rc: 3.67.16
+    beta: 3.67.16
+    alpha: 3.67.16
