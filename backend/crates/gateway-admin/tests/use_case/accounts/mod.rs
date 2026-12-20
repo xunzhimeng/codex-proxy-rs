@@ -4123,6 +4123,7 @@ pub(super) fn prepared_create_with_id(
         expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access: Default::default(),
+        client_profile: None,
         outbound_proxy: None,
         account_id: ProviderAccountId::new(account_id).expect("prepared account ID"),
         provider_kind,

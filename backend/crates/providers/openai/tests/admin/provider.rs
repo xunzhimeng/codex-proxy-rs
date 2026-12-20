@@ -3354,8 +3354,9 @@ async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_path
     let pat_runtime = decode_prepared_oauth_credential(&pat_imported.credentials[0]);
     assert_eq!(pat_runtime.installation_id, healthy_install_id);
     assert_eq!(pat_runtime.transport, ResponsesTransport::Http);
+    assert!(pat_imported.credentials[0].client_profile.is_none());
 
-    // (h) 首次导入全新身份时 expected_credential_revision 为 None
+    // (h) 首次导入全新身份时 expected_credential_revision 为 None，且自动快照全局画像
     let fresh_import = admin
         .prepare_import(import_one(json!({
             "accessToken": jwt_with_times("user-guard-brand-new", "ws-new", Some(3000), Some(2_000_001_000)),
@@ -3366,6 +3367,14 @@ async fn reimport_stale_token_guard_protects_fresher_rt_and_allows_recovery_path
     assert_eq!(
         fresh_import.credentials[0].expected_credential_revision,
         None
+    );
+    assert_eq!(
+        fresh_import.credentials[0].client_profile,
+        Some(
+            provider_openai::profile::selection::ClientProfileSelection::default()
+                .document()
+                .unwrap()
+        )
     );
 }
 

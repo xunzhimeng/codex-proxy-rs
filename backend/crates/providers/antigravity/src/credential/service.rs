@@ -287,6 +287,7 @@ impl CredentialService {
         Ok(PreparedCredentialCreate {
             expected_credential_revision: None,
             preserve_catalog_etag: Some(grant.material.registration.clone()),
+            client_profile: None,
             account_id,
             provider_kind: self.kind.clone(),
             name,

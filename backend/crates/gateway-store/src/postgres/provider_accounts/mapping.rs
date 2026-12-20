@@ -64,6 +64,7 @@ pub(crate) fn prepared_account(
         expected_credential_revision,
         preserve_catalog_etag: credential.preserve_catalog_etag,
         outbound_proxy: credential.outbound_proxy,
+        client_profile: credential.client_profile,
         id: credential.account_id.as_str().to_owned(),
         provider_kind: credential.provider_kind.as_str().to_owned(),
         name: credential.name,

@@ -1,3 +1,19 @@
+# v3.67.13
+
+新建 OpenAI OAuth 账号时自动快照锁定当前全局客户端画像，避免后续切换全局设置或跨 Key 混打导致老号指纹漂移；存量账号、重导与重授权已有账号均保持不变。
+
+## 新功能与改进
+
+- **新建账号自动绑定画像**（`provider-openai`、`gateway-admin`、`gateway-store`）：
+  - `prepare_import` 与 OAuth 首次授权 `complete_authorization`（仅新建且为 OpenAI OAuth 账号）自动读取当前全局请求画像（缺省时为 `ClientProfileSelection::default()`）并固化写入 `provider_accounts.client_profile_json`。
+  - 全局画像为 `passthrough`、不兼容或暂不可用时，记录日志并保持 `NULL`，不阻断正常建号。
+  - `INSERT ... ON CONFLICT DO UPDATE` 不更新 `client_profile_json`，并发重导/重授权已有账号不会覆盖已有绑定画像（包括存量 `NULL` 或已自定义画像）。
+- **测试覆盖**：补充 `gateway-store` 真实 PG 18 首次导入写入与重导拒绝覆盖断言，以及 `provider-openai` `reimport_stale_token_guard` 新号自动快照与已有账号跳过覆盖断言。
+
+## 升级须知
+
+- 若从 `v3.67.11` 直接升级，将包含 `0063_account_client_profile.sql` 可空列迁移；存量账号保持 `NULL`（行为不变），仅升级后新建的 OpenAI OAuth 账号自动快照当前全局画像。
+
 # v3.67.12
 
 新增账号级绑定客户端画像（`provider_accounts.client_profile_json`，默认 `NULL`），支持固定单个 OpenAI OAuth 账号的客户端指纹（UA、平台、版本），避免跨 Key 或全局画像变更导致同号指纹翻跳。

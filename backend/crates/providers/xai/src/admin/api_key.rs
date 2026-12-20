@@ -88,6 +88,7 @@ pub(super) fn prepare_import(
     Ok(PreparedCredentialCreate {
         expected_credential_revision: None,
         preserve_catalog_etag: None,
+        client_profile: None,
         account_id: ProviderAccountId::new(format!("acct_{}", Uuid::now_v7().simple()))
             .map_err(|_| provider_error(ProviderAdminErrorKind::Internal))?,
         provider_kind: ProviderKind::new("xai")

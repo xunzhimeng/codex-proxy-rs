@@ -132,6 +132,7 @@ impl CredentialService {
         Ok(PreparedCredentialCreate {
             expected_credential_revision: None,
             preserve_catalog_etag: None,
+            client_profile: None,
             account_id: ProviderAccountId::new(format!("acct_{}", uuid::Uuid::now_v7().simple()))
                 .map_err(|_| error(Kind::Internal))?,
             provider_kind: self.kind.clone(),

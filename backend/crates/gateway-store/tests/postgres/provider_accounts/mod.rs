@@ -2587,6 +2587,7 @@ async fn authorization_create_returns_existing_account_id_when_identity_is_upser
                         expected_credential_revision: None,
                         preserve_catalog_etag: None,
                         model_access: Default::default(),
+                        client_profile: None,
                         outbound_proxy: None,
                         account_id: ProviderAccountId::new("acct_authorization_candidate")
                             .expect("candidate account ID"),
@@ -2766,6 +2767,7 @@ async fn core_refresh_cas_updates_profile_and_credential_under_one_revision() {
             expected_credential_revision: None,
             preserve_catalog_etag: None,
             model_access: Default::default(),
+            client_profile: None,
             outbound_proxy: None,
             id: "acct_core_refresh".to_owned(),
             provider_kind: "xai".to_owned(),
@@ -3745,6 +3747,7 @@ pub(super) fn account(id: &str, upstream_user_id: &str) -> NewProviderAccount {
         expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access: Default::default(),
+        client_profile: None,
         outbound_proxy: None,
         id: id.to_owned(),
         provider_kind: "openai".to_owned(),
@@ -4696,8 +4699,14 @@ async fn account_client_profile_persists_preserves_and_clears() {
         "store must reject >64KiB client_profile"
     );
 
-    // 同上游身份重导（ON CONFLICT DO UPDATE）必须保留已有绑定画像
-    let reimport = account("acct_pinned_profile_reimport", "user-pinned-profile");
+    // 同上游身份重导（ON CONFLICT DO UPDATE）必须保留已有绑定画像（即使传入了新画像也不覆盖）
+    let mut reimport = account("acct_pinned_profile_reimport", "user-pinned-profile");
+    reimport.client_profile = Some(OpaqueProviderData::new(
+        serde_json::json!({"client": "desktop", "platform": "windows", "versionMode": "latest"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    ));
     repository
         .import_provider_accounts(ImportProviderAccounts {
             settings: None,
@@ -4713,6 +4722,32 @@ async fn account_client_profile_persists_preserves_and_clears() {
     assert_eq!(
         repository
             .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_profile(),
+        Some(&pinned)
+    );
+
+    // 新建账号通过 import_provider_accounts 首次入库时应直接写入初始 client_profile
+    let mut fresh = account("acct_fresh_pinned", "user-fresh-pinned");
+    fresh.client_profile = Some(pinned.clone());
+    repository
+        .import_provider_accounts(ImportProviderAccounts {
+            settings: None,
+            outbound_proxy: None,
+            scope: ProviderAccountAdminScope {
+                provider_kind: "openai".to_owned(),
+            },
+            accounts: vec![fresh],
+            audit: audit("audit_fresh_pinned", "import", "acct_fresh_pinned"),
+        })
+        .await
+        .expect("fresh import with pinned profile succeeds");
+    let fresh_id = ProviderAccountId::new("acct_fresh_pinned".to_owned()).expect("id");
+    assert_eq!(
+        repository
+            .get_account(&fresh_id)
             .await
             .unwrap()
             .unwrap()

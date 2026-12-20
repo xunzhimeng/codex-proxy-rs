@@ -136,6 +136,13 @@ impl OpenAiAdminProvider {
             .upstream_user_id()
             .filter(|id| !id.trim().is_empty())
         else {
+            if incoming.account.authentication_kind()
+                == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                && incoming.account.client_profile().is_none()
+            {
+                let snapshot = self.catalog.snapshot_new_account_client_profile().await;
+                incoming.account = incoming.account.with_client_profile(snapshot);
+            }
             return Ok((incoming, None));
         };
         let Some(existing) = self
@@ -148,6 +155,13 @@ impl OpenAiAdminProvider {
             .await
             .map_err(map_store_error)?
         else {
+            if incoming.account.authentication_kind()
+                == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                && incoming.account.client_profile().is_none()
+            {
+                let snapshot = self.catalog.snapshot_new_account_client_profile().await;
+                incoming.account = incoming.account.with_client_profile(snapshot);
+            }
             return Ok((incoming, None));
         };
         // 认证类型不一致时跳过保留，避免因跨类型记录阻断正常导入
@@ -157,6 +171,13 @@ impl OpenAiAdminProvider {
             || existing.upstream_account_id().unwrap_or_default()
                 != incoming.account.upstream_account_id().unwrap_or_default()
         {
+            if incoming.account.authentication_kind()
+                == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                && incoming.account.client_profile().is_none()
+            {
+                let snapshot = self.catalog.snapshot_new_account_client_profile().await;
+                incoming.account = incoming.account.with_client_profile(snapshot);
+            }
             return Ok((incoming, None));
         }
         let current = self

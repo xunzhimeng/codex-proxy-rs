@@ -969,6 +969,7 @@ pub(super) fn credential(id: &str, user: &str) -> PreparedCredentialCreate {
     PreparedCredentialCreate {
         expected_credential_revision: None,
         preserve_catalog_etag: None,
+        client_profile: None,
         account_id: ProviderAccountId::new(id).unwrap(),
         provider_kind: ProviderKind::new("openai").unwrap(),
         name: "login account".into(),

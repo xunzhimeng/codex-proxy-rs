@@ -49,6 +49,7 @@ pub(super) fn prepared_create(
         expected_credential_revision,
         preserve_catalog_etag: None,
         model_access,
+        client_profile: account.client_profile().cloned(),
         outbound_proxy: account.outbound_proxy().cloned(),
         account_id: account.id().clone(),
         provider_kind: account.provider().clone(),

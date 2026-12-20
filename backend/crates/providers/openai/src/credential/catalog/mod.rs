@@ -587,6 +587,37 @@ impl CodexCredentialCatalogService {
         self.account_discovery_client(None).await
     }
 
+    /// 为新建 OpenAI OAuth 账号快照当前全局客户端画像；passthrough/无效配置返回 None，不阻断建号
+    pub(crate) async fn snapshot_new_account_client_profile(
+        &self,
+    ) -> Option<gateway_core::account::OpaqueProviderData> {
+        let provider = gateway_core::routing::ProviderKind::new("openai").ok()?;
+        let configured = match self.runtime_policy.load_request_profile(&provider).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) => crate::profile::selection::ClientProfileSelection::default()
+                .document()
+                .ok()?,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "OpenAI new account client profile snapshot skipped; global policy unavailable"
+                );
+                return None;
+            }
+        };
+        if let Err(error) = self
+            .profile
+            .resolve_account_pinned_profile(&configured, None)
+        {
+            tracing::info!(
+                %error,
+                "OpenAI new account client profile not auto-pinned (global profile is passthrough or incompatible)"
+            );
+            return None;
+        }
+        Some(configured)
+    }
+
     pub(super) async fn account_discovery_client(
         &self,
         account_profile: Option<&gateway_core::account::OpaqueProviderData>,

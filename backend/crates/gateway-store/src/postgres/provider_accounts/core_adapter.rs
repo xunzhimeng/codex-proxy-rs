@@ -85,6 +85,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             expected_credential_revision: None,
             preserve_catalog_etag: None,
             outbound_proxy: account.account.outbound_proxy().cloned(),
+            client_profile: account.account.client_profile().cloned(),
             id: account.account.id().as_str().to_owned(),
             provider_kind: account.account.provider().as_str().to_owned(),
             name: account.account.name().to_owned(),

@@ -290,16 +290,24 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
             ),
             None => None,
         };
+        if let Some(doc) = &account.client_profile {
+            gateway_admin::model::settings::validate_request_profiles(std::iter::once(Some(doc)))
+                .map_err(invalid)?;
+        }
+        let client_profile = account
+            .client_profile
+            .as_ref()
+            .map(|doc| serde_json::Value::Object(doc.expose_to_provider().clone()));
         sqlx::query(
             "insert into provider_accounts (
                outbound_proxy_url, outbound_proxy_id, id, provider_kind, name, email, upstream_user_id,
                upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
                has_refresh_token, access_token_expires_at, next_refresh_at, enabled,
-               concurrency_limit, weight, model_access_json, credential_state, provider_quota_json,
+               concurrency_limit, weight, model_access_json, client_profile_json, credential_state, provider_quota_json,
                credential_observed_at, quota_access_observed_at, quota_observed_at, created_at, updated_at
              ) values (
                $18, $19, $1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $13,
-               $14, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $16, null, $17, null, null, now(), greatest(now(), $17)
+               $14, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $21, $16, null, $17, null, null, now(), greatest(now(), $17)
              )",
         )
         .bind(account.id)
@@ -322,6 +330,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         .bind(account.outbound_proxy.as_ref().map(|proxy| proxy.expose_url()))
         .bind(proxy_id)
         .bind(account.model_access.as_ref().map(sqlx::types::Json))
+        .bind(client_profile)
         .execute(&mut *transaction)
         .await
         .map_err(|source| postgres_unavailable("insert provider account", source))?;
@@ -854,16 +863,24 @@ pub(crate) async fn upsert_provider_account_in_transaction(
         .expected_credential_revision
         .map(|revision| to_i64(revision.get()))
         .transpose()?;
+    if let Some(doc) = &account.client_profile {
+        gateway_admin::model::settings::validate_request_profiles(std::iter::once(Some(doc)))
+            .map_err(invalid)?;
+    }
+    let client_profile = account
+        .client_profile
+        .as_ref()
+        .map(|doc| serde_json::Value::Object(doc.expose_to_provider().clone()));
     let imported = sqlx::query_as::<_, (String, i64)>(
         "insert into provider_accounts (
            outbound_proxy_url, outbound_proxy_id, id, provider_kind, name, email, upstream_user_id,
            upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
            has_refresh_token, access_token_expires_at, next_refresh_at, enabled,
-           concurrency_limit, weight, model_access_json, credential_state, provider_quota_json,
+           concurrency_limit, weight, model_access_json, client_profile_json, credential_state, provider_quota_json,
            credential_observed_at, quota_access_observed_at, quota_observed_at, created_at, updated_at
          ) values (
            $18, $19, $1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $13,
-           $14, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $16, null, $17, null, null, now(), greatest(now(), $17)
+           $14, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $23, $16, null, $17, null, null, now(), greatest(now(), $17)
          )
          on conflict (
            provider_kind,
@@ -922,6 +939,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
     .bind(account.model_access.as_ref().map(sqlx::types::Json))
     .bind(account.preserve_catalog_etag.is_some())
     .bind(expected_credential_revision)
+    .bind(client_profile)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| {

@@ -112,6 +112,7 @@ pub struct NewProviderAccount {
     /// 同身份重复导入时，允许沿用与此标识匹配的本地目录
     pub preserve_catalog_etag: Option<String>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
+    pub client_profile: Option<gateway_core::account::OpaqueProviderData>,
     pub id: String,
     pub provider_kind: String,
     pub name: String,

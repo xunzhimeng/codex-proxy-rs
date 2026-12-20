@@ -107,6 +107,7 @@ pub struct PreparedCredentialCreate {
     /// 同身份重复导入时，允许沿用与此标识匹配的本地目录
     pub preserve_catalog_etag: Option<String>,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,
+    pub client_profile: Option<gateway_core::account::OpaqueProviderData>,
     pub outbound_proxy: Option<gateway_core::account::OutboundProxy>,
     pub account_id: ProviderAccountId,
     pub provider_kind: ProviderKind,

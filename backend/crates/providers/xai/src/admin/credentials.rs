@@ -88,6 +88,7 @@ pub(super) fn prepared_create(
         expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access,
+        client_profile: None,
         account_id: account.id().clone(),
         provider_kind: account.provider().clone(),
         name: account.name().to_owned(),
