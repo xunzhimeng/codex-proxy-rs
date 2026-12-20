@@ -1301,9 +1301,9 @@ impl fmt::Debug for PluginAccountCredential {
 /// Runtime 已完成 wire 校验、Admin 仍需绑定当前账号和 revision 的 prepared facts
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreparedPluginAccountSave {
-    Create(PreparedCredentialCreate),
+    Create(Box<PreparedCredentialCreate>),
     Replace {
-        facts: PreparedCredentialRotationFacts,
+        facts: Box<PreparedCredentialRotationFacts>,
         authentication_kind: String,
     },
 }

@@ -1860,7 +1860,7 @@ async fn plugin_account_save_publishes_native_credential_change() {
     let result = access
         .save(
             PreparedPluginAccountSave::Replace {
-                facts: plugin_rotation_facts(&account_record("openai")),
+                facts: Box::new(plugin_rotation_facts(&account_record("openai"))),
                 authentication_kind: "oauth".to_owned(),
             },
             &context("plugin-explicit-save"),
@@ -1954,7 +1954,7 @@ async fn plugin_account_save_rejects_stale_authentication_kind_before_commit() {
     let error = access
         .save(
             PreparedPluginAccountSave::Replace {
-                facts: plugin_rotation_facts(&account_record("openai")),
+                facts: Box::new(plugin_rotation_facts(&account_record("openai"))),
                 authentication_kind: "api_key".to_owned(),
             },
             &context("plugin-stale-auth-kind"),

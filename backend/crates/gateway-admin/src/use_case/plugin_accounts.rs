@@ -208,7 +208,7 @@ impl PluginAccountAccess for DefaultPluginAccountAccess {
                 let provider = self.provider(&provider_kind)?;
                 let prepared = PreparedCredentialImport {
                     provider_kind: provider_kind.clone(),
-                    credentials: vec![prepared],
+                    credentials: vec![*prepared],
                 };
                 validate_prepared_import(&provider_kind, &prepared, "plugin account save")?;
                 let result = self
@@ -258,6 +258,7 @@ impl PluginAccountAccess for DefaultPluginAccountAccess {
                 facts,
                 authentication_kind,
             } => {
+                let facts = *facts;
                 let account = required_credential(
                     self.accounts.as_ref(),
                     &facts.provider_kind,

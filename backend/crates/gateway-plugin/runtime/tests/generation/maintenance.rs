@@ -74,9 +74,10 @@ async fn import_account(
     );
     let result = access
         .save(
-            PreparedPluginAccountSave::Create(PreparedCredentialCreate {
+            PreparedPluginAccountSave::Create(Box::new(PreparedCredentialCreate {
                 expected_credential_revision: None,
                 preserve_catalog_etag: None,
+                client_profile: None,
                 account_id: gateway_core::account::ProviderAccountId::new(format!(
                     "acct_{}",
                     uuid::Uuid::new_v4().simple()
@@ -102,7 +103,7 @@ async fn import_account(
                 enabled: true,
                 credential_state: gateway_core::account::CredentialState::Ready,
                 credential_observed_at: chrono::Utc::now(),
-            }),
+            })),
             &mutation(),
         )
         .await

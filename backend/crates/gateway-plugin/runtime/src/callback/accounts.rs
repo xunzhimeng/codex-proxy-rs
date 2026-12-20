@@ -211,7 +211,7 @@ impl PluginAccounts {
         let prepared = match request {
             AuthSaveRequest::Create { provider_id, facts } => {
                 let provider = ProviderKind::new(provider_id).map_err(|_| invalid())?;
-                PreparedPluginAccountSave::Create(prepare_create(provider, facts)?)
+                PreparedPluginAccountSave::Create(Box::new(prepare_create(provider, facts)?))
             }
             AuthSaveRequest::Replace {
                 account_id,
@@ -232,12 +232,12 @@ impl PluginAccounts {
                     .map_err(map_admin_error)?;
                 PreparedPluginAccountSave::Replace {
                     authentication_kind: facts.authentication_kind.clone(),
-                    facts: prepare_replace(
+                    facts: Box::new(prepare_replace(
                         account.provider_kind,
                         account_id,
                         credential_revision,
                         facts,
-                    )?,
+                    )?),
                 }
             }
         };
@@ -261,6 +261,7 @@ fn prepare_create(
         expected_credential_revision: None,
         preserve_catalog_etag: None,
         model_access: None,
+        client_profile: None,
         outbound_proxy: None,
         account_id: ProviderAccountId::new(format!("acct_{}", uuid::Uuid::now_v7().simple()))
             .map_err(|_| invalid())?,

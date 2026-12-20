@@ -1,3 +1,16 @@
+# v3.67.14
+
+修复 `v3.67.13` CI `clippy::large_enum_variant` 阻断，并补齐 `gateway-plugin/runtime` 账号保存路径的 `client_profile` 字段。
+
+## 修复
+
+- 将 `PreparedPluginAccountSave::Create` 与 `Replace::facts` 均改为 `Box<...>`，消除 `clippy::large_enum_variant`（`gateway-admin`、`gateway-plugin/runtime`）。
+- 补齐 `gateway-plugin/runtime` 回调与测试夹具中的 `client_profile: None`。
+
+## 升级须知
+
+- 若从 `v3.67.11` 直接升级，仍包含 `0063_account_client_profile.sql` 可空列迁移与新建 OpenAI OAuth 账号自动快照锁定当前全局客户端画像行为。
+
 # v3.67.13
 
 新建 OpenAI OAuth 账号时自动快照锁定当前全局客户端画像，避免后续切换全局设置或跨 Key 混打导致老号指纹漂移；存量账号、重导与重授权已有账号均保持不变。
