@@ -86,8 +86,7 @@ const INSTALLATION_ID_KEYS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum RequestAccountScope {
+pub(crate) enum RequestAccountScope {
     Same,
     Different,
     Unknown,
@@ -637,16 +636,13 @@ pub(crate) fn clear_cross_account_trace_and_turn_state(request: &mut CodexRespon
 /// 把客户端正文收敛到当前 lease 的账号身份边界
 ///
 /// 真实 account ID 由随后构造的 `CodexRequestContext` 注入请求头；installation ID
-/// 按 Core 调用路径写入 `client_metadata["x-codex-installation-id"]`，并替换原有兼容字段；
-/// `originator` 对齐本次真实出站 `originator` 请求头（`rust-v0.179.0` `responses_metadata.rs`）
+/// 按 Core 调用路径写入 `client_metadata["x-codex-installation-id"]`，并替换原有兼容字段
 /// 绝不接受客户端提供的认证 token、cookie 或账号身份
 /// `input` 是 Responses 的可回放会话正文，
 /// item ID、encrypted content 和 compaction 都必须原样保留
-#[doc(hidden)]
-pub fn scope_request_to_account(
+pub(crate) fn scope_request_to_account(
     request: &mut CodexResponsesRequest,
     installation_id: &str,
-    originator: Option<&str>,
     account_scope: RequestAccountScope,
     guardian: Option<CodexGuardianRole>,
 ) {
@@ -723,22 +719,13 @@ pub fn scope_request_to_account(
                 // 扩展只是客户端关联信息，不能加入各层共用的清理名单
                 metadata.remove("parent_response_id");
             }
-            // Guardian 专用采样客户端自行构建 metadata，不补充缺失的安装字段或 originator
+            // Guardian 专用采样客户端自行构建 metadata，不补充缺失的安装字段
             if !guardian.is_some_and(CodexGuardianRole::uses_sampler_transport)
                 || metadata.contains_key("x-codex-installation-id")
             {
                 metadata.insert(
                     "x-codex-installation-id".to_owned(),
                     Value::String(installation_id.to_owned()),
-                );
-            }
-            if let Some(originator) = originator.map(str::trim).filter(|value| !value.is_empty())
-                && (!guardian.is_some_and(CodexGuardianRole::uses_sampler_transport)
-                    || metadata.contains_key("originator"))
-            {
-                metadata.insert(
-                    "originator".to_owned(),
-                    Value::String(originator.to_owned()),
                 );
             }
             replace_existing_metadata_field(

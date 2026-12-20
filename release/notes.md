@@ -1,13 +1,13 @@
 # v3.67.10
 
-补齐共享代理同 IP 全局避让与后台出口错峰、消除目录同轮 401 `ConcurrentUpdate` 误报、升级 `CLI_RELEASE` 至 `0.179.0` 并对齐 `client_metadata["originator"]`、新增按 `(account_id, egress_key)` 隔离的内存基础设施 Cookie 池与持久化 Cookie 防抖，同时包含本地已合入的 HTTP/SSE 流空闲超时修复（`e6bfb5899`）。
+补齐共享代理同 IP 全局避让与后台出口错峰、消除目录同轮 401 `ConcurrentUpdate` 误报、升级 `CLI_RELEASE` 至 `0.179.0`（保留 `client_metadata["originator"]` 既有按存在同步契约）、新增按 `(account_id, egress_key)` 隔离的内存基础设施 Cookie 池与持久化 Cookie 防抖，同时包含本地已合入的 HTTP/SSE 流空闲超时修复（`e6bfb5899`）。
 
 ## 问题修复与改进
 
 - **同 IP 全局避让补齐**（`provider-openai`）：将 `guard_new_session_burst` 置于 `spread_selected_egress` 之前避免反踩回繁忙共享代理；将 `TemporaryOverflow` 纳入 `spread_selected_egress` 并排除原溢出主账号防反跳；当同权候选均在 60s 活跃/近期窗口内且原出口存在并发在途碰撞时，优先退让至仅近期活跃（无并发碰撞）的同权出口，仍无替代则保持软回退不拒单
 - **后台目录与额度出口错峰及会话一致性**：`catalog` 刷新按出站代理出口分桶串行并间隔 `1s`（跨出口保持 32 并发与 10ms 起始节流）；`wham/usage` 按出口轮转交错排列并维持跨周期 `1s` 间隔（取消安全）；两处均最小透传账号已存白名单 Cookie 与 `installation_id` 上下文（不改变 `wham/usage` 禁发 `x-codex-installation-id` 契约）
 - **消除同轮 401 `ConcurrentUpdate` 误报**：`refresh_catalogs()` 自身 401 唤醒的终态/刷新失效仍立即驱逐目标账号，仅在未夹杂外部失效时允许未受影响账号继续合并与退避，外部并发失效保护不变
-- **`CLI_RELEASE` 升至 `0.179.0` 与 `client_metadata["originator"]`**：仅更新 `CLI_RELEASE`（`2026-12-17T23:07:06.769Z`），Desktop 基线保持不变；`scope_request_to_account` 按真实出站 `originator` 同步写入 `client_metadata["originator"]`（缺省不伪造、Guardian 专用采样传输不补缺）
+- **`CLI_RELEASE` 升至 `0.179.0`**：仅更新 `CLI_RELEASE`（`2026-12-17T23:07:06.769Z`），Desktop 基线保持不变；`client_metadata["originator"]` 保持既有 `apply_response_identity` 契约（非 passthrough 且仅在客户端已带字符串时覆盖同步，不改变缺省/非字符串/`passthrough` 边界）
 - **按 `(account_id, egress_key)` 隔离的有界内存基础设施 Cookie 池**：纯内存 LRU（4096 桶 × 16 条，默认 30m / 上限 24h），不落 PostgreSQL、不递增 `credential_revision`；白名单限定 `__oailb`/`__cflb`/`__cfruid`/`__cfseq`/`__cfwaitingroom`/`cf_ob_info`/`cf_use_ob`/`cf_chl_*`（仅限官方 `https`/`wss` `chatgpt.com`/`openai.com` 域）；覆盖 HTTP/JSON/SSE/WS（含非 401/非 CF 错误与被拒 WS 升级）及后台 `codex/models`/`wham/usage`，`GuardianRouting` 保持最高优先级；Cloudflare 挑战/路径封锁、换代理、禁用/删除时立即清理
 - **持久化 Cookie 写放大防抖**：`capture_response_cookies` 与 `apply_cookie_recovery` 落库前按无序元组比对完整字段，无实质变更跳过持久化（保留合法 `expires_at` TTL 续期）
 - **包含已合入的 `e6bfb5899`**：persistent 模式下 HTTP/SSE 流遵循配置的空闲超时时间

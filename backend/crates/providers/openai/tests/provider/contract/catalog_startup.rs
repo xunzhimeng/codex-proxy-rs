@@ -91,10 +91,33 @@ impl Respond for SlowCatalog {
 #[tokio::test]
 async fn slow_background_catalog_is_bounded_and_does_not_block_capability_reads() {
     let store = Arc::new(MemoryAccountStore::default());
-    for index in 0..64 {
-        create_account(&store, &format!("acct_background_{index:02}")).await;
-    }
     let server = MockServer::start().await;
+    let upstream_addr = *server.address();
+    // 生产默认同出口 1s 串行错峰；为 64 个账号分配独立回环代理以继续验证全局并发上限 32
+    let mut proxy_tasks = Vec::with_capacity(64);
+    for index in 0..64 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        proxy_tasks.push(tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = TcpStream::connect(upstream_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        }));
+        let id = format!("acct_background_{index:02}");
+        create_account(&store, &id).await;
+        store.set_egress(
+            &id,
+            Some(
+                gateway_core::account::OutboundProxy::parse(&format!("http://{proxy_addr}"))
+                    .unwrap(),
+            ),
+            None,
+        );
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let first_batch = Arc::new(Notify::new());
     Mock::given(method("GET"))
@@ -149,6 +172,9 @@ async fn slow_background_catalog_is_bounded_and_does_not_block_capability_reads(
     }
     assert_eq!(provider.catalog_generation(), generation);
     server.verify().await;
+    for task in proxy_tasks {
+        task.abort();
+    }
 }
 
 #[tokio::test]

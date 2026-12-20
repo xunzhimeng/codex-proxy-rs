@@ -244,23 +244,9 @@ impl CodexProvider {
                 &mut upstream_request,
             );
         }
-        let effective_profile = client.profile_state().snapshot();
-        let effective_originator = if effective_profile.passthrough {
-            upstream_request
-                .passthrough_headers
-                .get("originator")
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        } else {
-            let originator = effective_profile.originator.trim();
-            (!originator.is_empty()).then(|| originator.to_owned())
-        };
         scope_request_to_account(
             &mut upstream_request,
             &installation_id,
-            effective_originator.as_deref(),
             account_scope,
             effective_guardian,
         );
