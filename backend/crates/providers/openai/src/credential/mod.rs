@@ -111,3 +111,14 @@ pub(in crate::credential) fn proxy_egress_key(
     let port = url.port_or_known_default()?;
     Some((host, port))
 }
+
+/// 生成包含代理认证信息的 Cookie 隔离键；直连账号返回 `None`
+/// 避免同一 `host:port` 依赖用户名区分出口的粘性代理串桶
+pub(in crate::credential) fn proxy_cookie_egress_key(
+    proxy: &gateway_core::account::OutboundProxy,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(proxy.expose_url().as_bytes());
+    Some(hex::encode(hash.finalize()))
+}

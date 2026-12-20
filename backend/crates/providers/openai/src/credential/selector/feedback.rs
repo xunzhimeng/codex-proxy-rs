@@ -172,8 +172,13 @@ impl CodexCredentialSelector {
         let message = message.filter(|value| !value.trim().is_empty());
         match failure {
             CodexAccountFailure::CredentialExpired => {
-                self.record_credential_expiry(account, authentication, now, message)
-                    .await
+                let recorded = self
+                    .record_credential_expiry(account, authentication, now, message)
+                    .await?;
+                if recorded {
+                    self.infra_cookies.clear_account(account.id());
+                }
+                Ok(recorded)
             }
             CodexAccountFailure::IdentityVerificationRequired => {
                 self.apply_credential_state(

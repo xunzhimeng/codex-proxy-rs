@@ -46,7 +46,7 @@ async fn matching_etag_renews_only_its_account_until_the_next_change_or_expiry()
     let document = [&[0_u8][..], OFFICIAL_FIXTURE].concat();
     let old_tag = r#""v1""#;
     let new_tag = r#""v2""#;
-    let observed_at = SystemTime::now() - Duration::from_mins(61);
+    let observed_at = SystemTime::now() - Duration::from_mins(361);
     for account in [&active, &idle] {
         assert!(
             store
@@ -94,7 +94,7 @@ async fn matching_etag_renews_only_its_account_until_the_next_change_or_expiry()
     );
 
     tokio::time::pause();
-    tokio::time::advance(Duration::from_mins(59)).await;
+    tokio::time::advance(Duration::from_mins(359)).await;
     service.refresh_catalogs().await.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     tokio::time::advance(Duration::from_mins(1)).await;
@@ -829,6 +829,7 @@ async fn catalog_refresh_staggers_same_egress_and_runs_distinct_egresses_concurr
         "http://catalog-origin.invalid".to_owned(),
         catalog_cache(),
     )
+    .with_refresh_spacing(Duration::from_millis(10))
     .with_egress_spacing(Duration::from_millis(160));
     service.restore().await.unwrap();
     service.refresh_catalogs().await.unwrap();
@@ -949,7 +950,7 @@ async fn catalog_refresh_self_401_invalidation_avoids_concurrent_update_while_ex
                     account_id: revoked_account.id().clone(),
                     revision: revoked_account.revision(),
                     plan: revoked_account.plan_type().map(str::to_owned),
-                    observed_at: std::time::SystemTime::now() - Duration::from_mins(61),
+                    observed_at: std::time::SystemTime::now() - Duration::from_mins(361),
                     etag: None,
                 },
                 &stale_document,
@@ -1071,5 +1072,74 @@ async fn catalog_refresh_self_401_invalidation_avoids_concurrent_update_while_ex
     assert!(
         matches!(err, Err(CodexCredentialCatalogError::ConcurrentUpdate)),
         "external invalidation must still return ConcurrentUpdate, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn credential_revision_conflict_skips_only_conflicting_account_and_reschedules() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(OFFICIAL_FIXTURE.to_vec(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let conflict_id = ProviderAccountId::new("acct_rev_conflict").unwrap();
+    let _conflict_v1 = seed_account(&store, "acct_rev_conflict").await;
+    let ok_account = seed_account(&store, "acct_rev_ok").await;
+
+    let bumped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_target = conflict_id.clone();
+    let hook_bumped = Arc::clone(&bumped);
+    store.on_credential_load(Arc::new(move |store, account_id, _| {
+        let target = hook_target.clone();
+        let bumped = Arc::clone(&hook_bumped);
+        Box::pin(async move {
+            if *account_id == target && !bumped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let loaded = store.load_current_credential(account_id).await?;
+                let _ = store
+                    .compare_and_swap_session_data(&loaded.account, loaded.credential)
+                    .await?;
+            }
+            Ok(())
+        })
+    }));
+
+    let catalog = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
+    catalog.restore().await.unwrap();
+
+    catalog
+        .refresh_catalogs()
+        .await
+        .expect("single-account credential revision conflict must not fail the refresh cycle");
+
+    let snapshot = catalog.cached().unwrap().expect("snapshot published");
+    assert!(
+        snapshot.account_models(&ok_account).is_some(),
+        "healthy peer catalog must still be published in the same cycle"
+    );
+    let conflict_v2 = store.account("acct_rev_conflict").unwrap();
+    assert_eq!(conflict_v2.revision().get(), 2);
+    assert!(
+        snapshot.account_models(&conflict_v2).is_none(),
+        "conflicting account waits for the rescheduled scan at its new revision"
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), catalog.wait_for_refresh())
+        .await
+        .expect("revision conflict must schedule a follow-up refresh");
+
+    catalog
+        .refresh_catalogs()
+        .await
+        .expect("rescheduled scan must refresh the updated revision cleanly");
+    let snapshot = catalog.cached().unwrap().expect("snapshot updated");
+    assert!(
+        snapshot.account_models(&conflict_v2).is_some(),
+        "updated revision must be cached on the follow-up scan"
     );
 }

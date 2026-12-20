@@ -18,7 +18,7 @@ use super::cookie::{
     CookieHeaderError, MAX_COOKIE_HEADER_BYTES, cookie_expiry, cookie_path_matches,
     default_cookie_path, domain_matches, normalize_domain, valid_cookie_name,
 };
-use super::proxy_egress_key;
+use super::proxy_cookie_egress_key;
 use super::types::CODEX_AUTHENTICATION_KIND_OAUTH;
 
 const MAX_INFRA_COOKIE_BUCKETS: usize = 4_096;
@@ -28,7 +28,7 @@ const DEFAULT_INFRA_COOKIE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_INFRA_COOKIE_TTL: Duration = Duration::from_hours(24);
 const OFFICIAL_INFRA_DOMAINS: [&str; 2] = ["chatgpt.com", "openai.com"];
 
-type EgressKey = Option<(String, u16)>;
+type EgressKey = Option<String>;
 type InfraBucketKey = (ProviderAccountId, EgressKey);
 type CookieEntryKey = (String, String, String);
 
@@ -120,7 +120,7 @@ impl InfraCookiePool {
             return;
         }
 
-        let egress_key = account.outbound_proxy().and_then(proxy_egress_key);
+        let egress_key = account.outbound_proxy().and_then(proxy_cookie_egress_key);
         let account_id = account.id().clone();
         let bucket_key = (account_id.clone(), egress_key.clone());
 
@@ -193,7 +193,7 @@ impl InfraCookiePool {
         let Ok(Some(target_host)) = target.host_str().map(normalize_domain).transpose() else {
             return Vec::new();
         };
-        let egress_key = account.outbound_proxy().and_then(proxy_egress_key);
+        let egress_key = account.outbound_proxy().and_then(proxy_cookie_egress_key);
         let account_id = account.id();
         let bucket_key = (account_id.clone(), egress_key.clone());
 

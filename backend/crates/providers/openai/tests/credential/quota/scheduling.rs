@@ -545,3 +545,59 @@ async fn weekly_window_prefers_the_first_weekly_reset_independently_of_short_res
     context.policy = policy(RotationStrategy::QuotaResetPriority, &config);
     assert_eq!(selected(&candidates, &context), "acct_one");
 }
+
+#[tokio::test]
+async fn paused_account_skips_periodic_refresh_until_reset_grace() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let now = SystemTime::now();
+    let future_reset = timestamp(now) + 120;
+    let id = "acct_paused_skip";
+    let account = persist_snapshot(
+        &store,
+        id,
+        now - Duration::from_secs(600),
+        json!({"primary_window": {
+            "used_percent": 90, "limit_window_seconds": 18_000, "reset_at": future_reset
+        }}),
+    )
+    .await;
+    store.set_quota_settings(
+        id,
+        serde_json::from_value(json!({"codex:18000s":{"limitPercent":88}})).unwrap(),
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rate_limit":{"primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":future_reset}}
+        })))
+        .mount(&server)
+        .await;
+    let service = super::quota_service_with_base_url(
+        &store,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        server.uri(),
+    );
+    service.refresh_account(account.id()).await.unwrap();
+    assert!(store.account(id).unwrap().quota_paused());
+    let before = server.received_requests().await.unwrap().len();
+
+    let summary = service
+        .synchronize_until(now, &gateway_core::lifecycle::CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.updated, 0);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        before,
+        "paused account before reset_at + grace must not poll wham/usage"
+    );
+
+    let after_grace = now + Duration::from_secs(242);
+    let summary = service
+        .synchronize_until(after_grace, &gateway_core::lifecycle::CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.updated, 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+}

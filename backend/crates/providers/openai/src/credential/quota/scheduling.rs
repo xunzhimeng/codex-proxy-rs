@@ -362,7 +362,14 @@ fn quota_refresh_candidate(
             .filter_map(CodexQuotaWindow::reset_at)
             .map(SystemTime::from)
             .min();
-        return Some((account, reset_at));
+        // 已知重置时刻时等到宽限期后再复核，避免暂停账号每 30 分钟空转拉取 wham/usage
+        return match reset_at {
+            Some(reset) => reset
+                .checked_add(QUOTA_RESET_GRACE)
+                .is_some_and(|due_at| due_at <= now)
+                .then_some((account, Some(reset))),
+            None => Some((account, None)),
+        };
     }
     let expired_window_reset = snapshot
         .windows()

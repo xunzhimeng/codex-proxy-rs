@@ -38,15 +38,15 @@ use crate::transport::{
 
 const MAX_RESPONSE_ETAG_BYTES: usize = 256;
 const ACCOUNT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const CATALOG_REFRESH_AFTER: Duration = Duration::from_hours(1);
+const CATALOG_REFRESH_AFTER: Duration = Duration::from_hours(6);
 const MAX_ACCOUNT_CATALOG_MODELS: usize = 2_048;
 const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 
 const CATALOG_FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(60);
 const CATALOG_FAILURE_BACKOFF_MAX: Duration = Duration::from_hours(1);
 const REFRESH_CONCURRENCY: usize = 32;
-// 同时到期或导入大量账号时也限制起始速率，不能把连接并发上限当作请求速率上限
-const REFRESH_SPACING: Duration = Duration::from_millis(10);
+// 同时到期或导入大量账号时也限制起始速率，避免静置账号整点同步波峰
+const REFRESH_SPACING: Duration = Duration::from_millis(500);
 // 同一出站代理出口串行执行并至少间隔 1s，避免多账号同秒并发锤同一 IP
 const REFRESH_EGRESS_SPACING: Duration = Duration::from_secs(1);
 // 小账号池直接在内存复核，避免为少数账号增加数据库联表
@@ -383,6 +383,7 @@ pub struct CodexCredentialCatalogService {
     publication: Arc<std::sync::Mutex<()>>,
     oauth_refresh: Arc<OnceLock<Arc<crate::credential::refresh::CodexCredentialRefreshService>>>,
     infra_cookies: Arc<crate::credential::InfraCookiePool>,
+    refresh_spacing: Duration,
     egress_spacing: Duration,
 }
 
@@ -409,6 +410,7 @@ impl CodexCredentialCatalogService {
             publication: Default::default(),
             oauth_refresh: Arc::new(OnceLock::new()),
             infra_cookies: Arc::new(crate::credential::InfraCookiePool::default()),
+            refresh_spacing: REFRESH_SPACING,
             egress_spacing: REFRESH_EGRESS_SPACING,
         }
     }
@@ -418,6 +420,14 @@ impl CodexCredentialCatalogService {
         infra_cookies: Arc<crate::credential::InfraCookiePool>,
     ) -> Self {
         self.infra_cookies = infra_cookies;
+        self
+    }
+
+    /// 覆盖跨出口目录刷新的起始间隔（供测试注入确定性节奏）
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_refresh_spacing(mut self, spacing: Duration) -> Self {
+        self.refresh_spacing = spacing;
         self
     }
 

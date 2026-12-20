@@ -124,7 +124,7 @@ impl CodexCredentialCatalogService {
                 Some(account) => {
                     let egress = account
                         .outbound_proxy()
-                        .and_then(crate::credential::proxy_egress_key);
+                        .and_then(crate::credential::proxy_cookie_egress_key);
                     self.infra_cookies.retain_egress(account_id, egress);
                 }
                 None => self.infra_cookies.clear_account(account_id),
@@ -471,7 +471,7 @@ impl CodexCredentialCatalogService {
                 .and_then(crate::credential::proxy_egress_key);
             lanes.entry(egress).or_default().push(item);
         }
-        let mut pace = tokio::time::interval(REFRESH_SPACING);
+        let mut pace = tokio::time::interval(self.refresh_spacing.max(Duration::from_millis(1)));
         pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let pace = Arc::new(tokio::sync::Mutex::new(pace));
         let egress_spacing = self.egress_spacing;
@@ -502,6 +502,7 @@ impl CodexCredentialCatalogService {
         tokio::pin!(fetches);
         let mut batch = Vec::with_capacity(PUBLICATION_BATCH);
         let mut completed = 0_usize;
+        let mut saw_revision_conflict = false;
         let mut cycle_error = None;
         while let Some((scope, result)) = fetches.next().await {
             match result {
@@ -516,6 +517,24 @@ impl CodexCredentialCatalogService {
                         self.merge_observations(revision, std::mem::take(&mut batch))?;
                     }
                 }
+                Err(error)
+                    if matches!(
+                        error,
+                        CodexCredentialCatalogError::Credential(
+                            CredentialRepositoryError::RevisionConflict(_)
+                        )
+                    ) =>
+                {
+                    // 凭据在扫描期间被并发更新时跳过本轮并安排重扫，避免单账号冲突中止整轮刷新
+                    // 同步登记退避，防止仅 quota_observed_at 推进导致紧循环唤醒
+                    self.defer_account(revision, &scope, &entries, &error)?;
+                    saw_revision_conflict = true;
+                    tracing::info!(
+                        account_id = %scope.account_id,
+                        %error,
+                        "OpenAI account catalog refresh skipped after credential revision conflict"
+                    );
+                }
                 Err(error) if error.is_account_failure() => {
                     self.defer_account(revision, &scope, &entries, &error)?;
                 }
@@ -526,6 +545,9 @@ impl CodexCredentialCatalogService {
         }
         if !batch.is_empty() {
             self.merge_observations(revision, batch)?;
+        }
+        if saw_revision_conflict && cycle_error.is_none() {
+            self.schedule_refresh();
         }
         cycle_error.map_or(Ok(()), Err)
     }
