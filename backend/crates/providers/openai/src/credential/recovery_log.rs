@@ -18,6 +18,8 @@ pub(crate) enum CodexOAuthRecoveryOperation {
     ManualRefresh,
     /// 调度器触发的 RT 交换
     ScheduledRefresh,
+    /// 401 触发的即时或过期恢复 RT 交换
+    UnauthorizedRecovery,
     /// 授权码加 PKCE 的 token 交换
     AuthorizationCode,
 }
@@ -29,6 +31,7 @@ impl CodexOAuthRecoveryOperation {
             Self::ImportRefreshToken => "import_refresh_token",
             Self::ManualRefresh => "manual_refresh",
             Self::ScheduledRefresh => "scheduled_refresh",
+            Self::UnauthorizedRecovery => "unauthorized_recovery",
             Self::AuthorizationCode => "authorization_code",
         }
     }

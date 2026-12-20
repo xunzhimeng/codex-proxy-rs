@@ -1049,7 +1049,16 @@ async fn quota_endpoint_auth_rejections_do_not_reclassify_credentials_or_quota()
 async fn manual_quota_revocation_expires_only_the_access_token_and_preserves_diagnostics() {
     let store = Arc::new(MemoryAccountStore::default());
     let account_id = "acct_quota_rejection_detail";
-    create_account(&store, account_id).await;
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("token-quota-rejection-detail"),
+            verified_account: profile("chatgpt-quota-rejection-detail"),
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
     let account = store.account(account_id).expect("account");
     persist_quota_state(&store, &account, exhausted_quota(None)).await;
     let before = store.account(account_id).expect("account before rejection");
@@ -1320,6 +1329,7 @@ async fn quota_401_token_revoked_wakes_immediate_oauth_refresh_once() {
             crate::support::runtime_policy(),
         ),
     );
+    let diagnostics = Arc::new(crate::RecordingDiagnostics::default());
     let refresh = Arc::new(
         provider_openai::credential::CodexCredentialRefreshService::new(
             store.repository(),
@@ -1327,7 +1337,7 @@ async fn quota_401_token_revoked_wakes_immediate_oauth_refresh_once() {
             Arc::new(crate::support::TestLeaseCoordinator::default()),
             Arc::new(QuotaNoopCredentialState),
             crate::support::runtime_policy(),
-            Arc::new(crate::RecordingDiagnostics::default()),
+            diagnostics.clone(),
         ),
     );
     let quota = quota_service_with_base_url(
@@ -1360,6 +1370,14 @@ async fn quota_401_token_revoked_wakes_immediate_oauth_refresh_once() {
     assert_eq!(quota.synchronize().await.unwrap().revoked, 0);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(oauth_server.received_requests().await.unwrap().len(), 1);
+    let failures = diagnostics.0.lock().expect("diagnostics lock");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].operation, "unauthorized_recovery");
+    assert!(
+        failures[0].message.contains("[trigger_source=quota_poll]"),
+        "expected quota_poll trigger_source in diagnostic message, got {}",
+        failures[0].message
+    );
 }
 
 #[tokio::test]
@@ -1371,7 +1389,7 @@ async fn quota_401_token_revoked_skips_immediate_refresh_while_in_backoff() {
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({
             "detail": { "code": "token_revoked" }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&usage_server)
         .await;
     Mock::given(method("POST"))
@@ -1384,7 +1402,9 @@ async fn quota_401_token_revoked_skips_immediate_refresh_while_in_backoff() {
         .await;
 
     let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_quota_401_backoff").await;
+    let account_id = "acct_quota_401_backoff";
+    create_account(&store, account_id).await;
+    let before = store.account(account_id).expect("account before rejection");
     let refresher = Arc::new(
         provider_openai::credential::token_client::OpenAiTokenClient::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -1413,7 +1433,311 @@ async fn quota_401_token_revoked_skips_immediate_refresh_while_in_backoff() {
     );
     quota.bind_oauth_refresh(refresh, None);
 
-    assert_eq!(quota.synchronize().await.unwrap().revoked, 1);
+    let summary = quota.synchronize().await.unwrap();
+    assert_eq!(summary.revoked, 0);
+    assert_eq!(summary.stale, 1);
+    assert_eq!(
+        store.account(account_id).unwrap().access_token_expires_at(),
+        before.access_token_expires_at()
+    );
+    match quota.refresh_account(before.id()).await {
+        Err(CodexCredentialQuotaError::Upstream { status, code, .. }) => {
+            assert_eq!(status, Some(401));
+            assert_eq!(code.as_deref(), Some("token_revoked"));
+        }
+        other => panic!("expected upstream 401 token_revoked, got {other:?}"),
+    }
+    assert_eq!(
+        store.account(account_id).unwrap().access_token_expires_at(),
+        before.access_token_expires_at()
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(oauth_server.received_requests().await.unwrap().is_empty());
+}
+
+struct IdempotentExpireStore {
+    inner: Arc<MemoryAccountStore>,
+    expire_calls: std::sync::atomic::AtomicUsize,
+    before_expire: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[async_trait::async_trait]
+impl gateway_core::account::ProviderAccountStore for IdempotentExpireStore {
+    async fn load_account_catalogs(
+        &self,
+        provider: &gateway_core::routing::ProviderKind,
+    ) -> Result<Vec<gateway_core::account::StoredAccountCatalog>, gateway_core::error::StoreError>
+    {
+        self.inner.load_account_catalogs(provider).await
+    }
+
+    async fn save_account_catalog(
+        &self,
+        observation: &gateway_core::account::AccountCatalogObservation,
+        document: &[u8],
+    ) -> Result<bool, gateway_core::error::StoreError> {
+        self.inner.save_account_catalog(observation, document).await
+    }
+
+    async fn create_account(
+        &self,
+        account: gateway_core::account::NewProviderAccount,
+    ) -> Result<(), gateway_core::error::StoreError> {
+        self.inner.create_account(account).await
+    }
+
+    async fn get_account(
+        &self,
+        account: &gateway_core::account::ProviderAccountId,
+    ) -> Result<Option<ProviderAccount>, gateway_core::error::StoreError> {
+        self.inner.get_account(account).await
+    }
+
+    async fn list_accounts(&self) -> Result<Vec<ProviderAccount>, gateway_core::error::StoreError> {
+        self.inner.list_accounts().await
+    }
+
+    async fn list_for_provider(
+        &self,
+        provider: &gateway_core::routing::ProviderKind,
+        include_disabled: bool,
+    ) -> Result<Vec<ProviderAccount>, gateway_core::error::StoreError> {
+        self.inner
+            .list_for_provider(provider, include_disabled)
+            .await
+    }
+
+    async fn list_for_provider_accounts(
+        &self,
+        provider: &gateway_core::routing::ProviderKind,
+        account_ids: &[gateway_core::account::ProviderAccountId],
+    ) -> Result<Vec<ProviderAccount>, gateway_core::error::StoreError> {
+        self.inner
+            .list_for_provider_accounts(provider, account_ids)
+            .await
+    }
+
+    async fn list_refresh_candidates(
+        &self,
+        query: gateway_core::account::ProviderRefreshQuery,
+    ) -> Result<Vec<gateway_core::account::LoadedCredential>, gateway_core::error::StoreError> {
+        self.inner.list_refresh_candidates(query).await
+    }
+
+    async fn load_credential(
+        &self,
+        account: &gateway_core::account::ProviderAccountId,
+        expected_revision: gateway_core::account::CredentialRevision,
+    ) -> Result<gateway_core::account::LoadedCredential, gateway_core::error::StoreError> {
+        self.inner.load_credential(account, expected_revision).await
+    }
+
+    async fn load_current_credential(
+        &self,
+        account: &gateway_core::account::ProviderAccountId,
+    ) -> Result<gateway_core::account::LoadedCredential, gateway_core::error::StoreError> {
+        self.inner.load_current_credential(account).await
+    }
+
+    async fn compare_and_swap_credential(
+        &self,
+        update: gateway_core::account::CredentialCasUpdate,
+    ) -> Result<gateway_core::account::CredentialCasOutcome, gateway_core::error::StoreError> {
+        self.inner.compare_and_swap_credential(update).await
+    }
+
+    async fn get_quotas(
+        &self,
+        accounts: &[gateway_core::account::ProviderAccountId],
+    ) -> Result<Vec<gateway_core::account::QuotaObservation>, gateway_core::error::StoreError> {
+        self.inner.get_quotas(accounts).await
+    }
+
+    async fn compare_and_swap_quota(
+        &self,
+        observation: gateway_core::account::QuotaObservation,
+    ) -> Result<gateway_core::account::QuotaWriteOutcome, gateway_core::error::StoreError> {
+        self.inner.compare_and_swap_quota(observation).await
+    }
+
+    async fn touch_quota_observation(
+        &self,
+        touch: gateway_core::account::QuotaObservationTouch,
+    ) -> Result<gateway_core::account::QuotaWriteOutcome, gateway_core::error::StoreError> {
+        self.inner.touch_quota_observation(touch).await
+    }
+
+    async fn apply_quota_access(
+        &self,
+        change: gateway_core::account::QuotaAccessChange,
+    ) -> Result<gateway_core::account::QuotaWriteOutcome, gateway_core::error::StoreError> {
+        self.inner.apply_quota_access(change).await
+    }
+
+    async fn expire_access_token(
+        &self,
+        account: &ProviderAccount,
+        observed_at: SystemTime,
+    ) -> Result<bool, gateway_core::error::StoreError> {
+        self.expire_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(hook) = self
+            .before_expire
+            .lock()
+            .expect("before_expire lock")
+            .take()
+        {
+            hook();
+        }
+        let Some(current) = self.inner.get_account(account.id()).await? else {
+            return Ok(false);
+        };
+        if current.revision() != account.revision()
+            || current
+                .access_token_expires_at()
+                .is_some_and(|expires_at| expires_at <= observed_at)
+        {
+            return Ok(false);
+        }
+        self.inner.expire_access_token(account, observed_at).await
+    }
+
+    async fn apply_state_change(
+        &self,
+        change: AccountStateChange,
+    ) -> Result<(), gateway_core::error::StoreError> {
+        self.inner.apply_state_change(change).await
+    }
+
+    async fn update_account(
+        &self,
+        update: gateway_core::account::ProviderAccountUpdate,
+    ) -> Result<(), gateway_core::error::StoreError> {
+        self.inner.update_account(update).await
+    }
+
+    async fn set_enabled(
+        &self,
+        account: &gateway_core::account::ProviderAccountId,
+        enabled: bool,
+    ) -> Result<(), gateway_core::error::StoreError> {
+        self.inner.set_enabled(account, enabled).await
+    }
+
+    async fn delete_account(
+        &self,
+        account: &gateway_core::account::ProviderAccountId,
+    ) -> Result<(), gateway_core::error::StoreError> {
+        self.inner.delete_account(account).await
+    }
+}
+
+#[tokio::test]
+async fn quota_401_already_expired_without_backoff_still_wakes_immediate_refresh() {
+    let usage_server = MockServer::start().await;
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "detail": { "code": "token_revoked" }
+        })))
+        .expect(1)
+        .mount(&usage_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "code": "refresh_token_invalidated",
+                "message": "Your session has ended. Please log in again."
+            }
+        })))
+        .expect(1)
+        .mount(&oauth_server)
+        .await;
+
+    let inner = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_quota_401_already_expired";
+    let mut verified_account = profile("chatgpt-quota-401-already-expired");
+    verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    inner
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("token-quota-401-already-expired"),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+
+    let inner_for_hook = Arc::clone(&inner);
+    let wrapper = Arc::new(IdempotentExpireStore {
+        inner: Arc::clone(&inner),
+        expire_calls: std::sync::atomic::AtomicUsize::new(0),
+        before_expire: std::sync::Mutex::new(Some(Box::new(move || {
+            let account = inner_for_hook.account(account_id).expect("account");
+            let store = inner_for_hook;
+            let expired_at = SystemTime::now() - Duration::from_secs(10);
+            // 模拟另一条并发 401 已先将同一版本 AT 钳位至过期，使本次幂等 expire 返回 Ok(false)
+            futures::executor::block_on(store.expire_access_token(&account, expired_at))
+                .expect("simulate concurrent expiry");
+        }))),
+    });
+    let repository = provider_openai::credential::CodexCredentialRepository::new(wrapper.clone());
+    let refresher = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", oauth_server.uri()),
+            },
+            wire_profile(),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh = Arc::new(
+        provider_openai::credential::CodexCredentialRefreshService::new(
+            repository.clone(),
+            refresher,
+            Arc::new(crate::support::TestLeaseCoordinator::default()),
+            Arc::new(QuotaNoopCredentialState),
+            crate::support::runtime_policy(),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        ),
+    );
+    let quota = CodexCredentialQuotaService::new(
+        repository,
+        wire_profile(),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        usage_server.uri(),
+        Arc::new(crate::support::MemoryCooldownPort::new()),
+        crate::support::runtime_policy(),
+        Default::default(),
+    )
+    .with_initial_sync_delays(Arc::new(|| Duration::ZERO));
+    quota.bind_oauth_refresh(refresh, None);
+
+    let summary = quota.synchronize().await.unwrap();
+    assert_eq!(summary.revoked, 0);
+    assert_eq!(summary.stale, 1);
+    assert_eq!(
+        wrapper
+            .expire_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if inner.account(account_id).unwrap().credential_state() == CredentialState::Expired {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idempotent Ok(false) on already-expired AT without backoff must still wake refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(oauth_server.received_requests().await.unwrap().len(), 1);
 }

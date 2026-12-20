@@ -344,6 +344,23 @@ async fn revoked_access_token_moves_exhausted_account_into_error_list_until_rota
     assert_eq!(revoked.revision(), before.account.revision());
     assert!(revoked.quota().is_exhausted());
     assert!(revoked.access_token_expires_at().unwrap() <= SystemTime::now());
+    assert!(
+        !repository
+            .expire_access_token(&revoked, observed_at)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repository
+            .expire_access_token(&revoked, observed_at + Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    let after_idempotent = repository.get_account(&id).await.unwrap().unwrap();
+    assert_eq!(
+        after_idempotent.access_token_expires_at(),
+        revoked.access_token_expires_at()
+    );
     let page = admin_account_store(&database.pool)
         .list_accounts(
             AccountListQuery {

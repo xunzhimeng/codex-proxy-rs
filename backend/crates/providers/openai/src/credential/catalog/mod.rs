@@ -447,6 +447,28 @@ impl CodexCredentialCatalogService {
         let _ = self.oauth_refresh.set(refresh);
     }
 
+    fn spawn_refresh_wakeup(
+        &self,
+        refresh: &Arc<crate::credential::refresh::CodexCredentialRefreshService>,
+        account_id: ProviderAccountId,
+        scan_revision: Option<u64>,
+    ) {
+        let source = crate::credential::refresh::ImmediateRefreshSource::CatalogRefresh;
+        match scan_revision {
+            Some(rev) => {
+                refresh.spawn_immediate_refresh_for_catalog_scan(
+                    account_id,
+                    Arc::new(self.clone()),
+                    rev,
+                    source,
+                );
+            }
+            None => {
+                refresh.spawn_immediate_refresh(account_id, Some(Arc::new(self.clone())), source);
+            }
+        }
+    }
+
     async fn handle_unauthorized(
         &self,
         scope: &CodexCatalogScope,
@@ -468,6 +490,7 @@ impl CodexCredentialCatalogService {
                 return;
             }
         };
+        let source = crate::credential::refresh::ImmediateRefreshSource::CatalogRefresh;
         if account.provider().as_str() != "openai"
             || account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
             || !account.has_refresh_token()
@@ -480,6 +503,16 @@ impl CodexCredentialCatalogService {
                 .next_refresh_at()
                 .is_some_and(|retry_at| retry_at > observed_at)
         {
+            tracing::info!(
+                account_id = %account.id(),
+                credential_revision = account.revision().get(),
+                expected_revision = scope.revision.get(),
+                trigger_source = source.as_str(),
+                credential_state = ?account.credential_state(),
+                next_refresh_at = ?account.next_refresh_at().map(DateTime::<Utc>::from),
+                scan_revision = ?scan_revision,
+                "OpenAI catalog 401 refresh wake-up suppressed by credential state or backoff"
+            );
             return;
         }
         match self
@@ -488,22 +521,54 @@ impl CodexCredentialCatalogService {
             .expire_access_token(&account, observed_at)
             .await
         {
-            Ok(true) => match scan_revision {
-                Some(rev) => {
-                    refresh.spawn_immediate_refresh_for_catalog_scan(
-                        account.id().clone(),
-                        Arc::new(self.clone()),
-                        rev,
-                    );
+            Ok(true) => {
+                tracing::info!(
+                    account_id = %account.id(),
+                    credential_revision = account.revision().get(),
+                    trigger_source = source.as_str(),
+                    scan_revision = ?scan_revision,
+                    "OpenAI catalog returned 401; expired access token for refresh wake-up"
+                );
+                self.spawn_refresh_wakeup(refresh, account.id().clone(), scan_revision);
+            }
+            Ok(false) => match self.repository.store().get_account(account.id()).await {
+                Ok(Some(latest)) => {
+                    let check_at = SystemTime::now().max(observed_at);
+                    if latest.provider().as_str() == "openai"
+                        && latest.authentication_kind()
+                            == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                        && latest.has_refresh_token()
+                        && latest.revision() == scope.revision
+                        && matches!(
+                            latest.credential_state(),
+                            CredentialState::Ready | CredentialState::Unknown
+                        )
+                        && latest
+                            .access_token_expires_at()
+                            .is_some_and(|expires_at| expires_at <= check_at)
+                        && !latest
+                            .next_refresh_at()
+                            .is_some_and(|retry_at| retry_at > check_at)
+                    {
+                        tracing::info!(
+                            account_id = %latest.id(),
+                            credential_revision = latest.revision().get(),
+                            trigger_source = source.as_str(),
+                            scan_revision = ?scan_revision,
+                            "OpenAI catalog returned 401; access token already expired, waking immediate refresh"
+                        );
+                        self.spawn_refresh_wakeup(refresh, latest.id().clone(), scan_revision);
+                    }
                 }
-                None => {
-                    refresh.spawn_immediate_refresh(
-                        account.id().clone(),
-                        Some(Arc::new(self.clone())),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        account_id = %scope.account_id,
+                        %error,
+                        "OpenAI catalog 401 failed to reload account after idempotent access token expiry"
                     );
                 }
             },
-            Ok(false) => {}
             Err(error) => {
                 tracing::warn!(
                     account_id = %scope.account_id,
@@ -864,6 +929,17 @@ impl CodexCredentialCatalogService {
                 Ok(snapshot)
             }
             Err(error) => {
+                if let crate::transport::CodexClientError::Upstream { status, .. } = &error
+                    && status.as_u16() == 401
+                {
+                    tracing::info!(
+                        account_id = %account.id(),
+                        credential_revision = account.revision().get(),
+                        upstream_status = 401_u16,
+                        upstream_code = ?upstream_error_code(&error),
+                        "OpenAI catalog models request returned 401"
+                    );
+                }
                 if let crate::transport::CodexClientError::Upstream {
                     status,
                     set_cookie_headers,
@@ -892,6 +968,28 @@ impl CodexCredentialCatalogService {
             }
         }
     }
+}
+
+fn upstream_error_code(error: &crate::transport::CodexClientError) -> Option<String> {
+    let crate::transport::CodexClientError::Upstream { body, .. } = error else {
+        return None;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let code = value
+        .pointer("/error/code")
+        .or_else(|| value.pointer("/detail/code"))
+        .or_else(|| value.pointer("/code"))
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(code.to_owned())
 }
 
 fn model_ids(models: &[CodexCatalogModel]) -> Vec<String> {

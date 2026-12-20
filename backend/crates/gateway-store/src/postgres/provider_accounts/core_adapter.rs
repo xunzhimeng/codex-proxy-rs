@@ -544,7 +544,8 @@ impl ProviderAccountStore for PgProviderAccountRepository {
              set access_token_expires_at = least(access_token_expires_at, $3),
                  updated_at = greatest(now(), updated_at, $3)
              where id = $1 and credential_revision = $2
-               and (credential_observed_at is null or credential_observed_at <= $3)",
+               and (credential_observed_at is null or credential_observed_at <= $3)
+               and (access_token_expires_at is null or access_token_expires_at > $3)",
         )
         .bind(account.id().as_str())
         .bind(to_i64(account.revision().get()).map_err(core_store_error)?)

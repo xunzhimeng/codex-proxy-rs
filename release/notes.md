@@ -1,3 +1,31 @@
+# v3.67.11
+
+汇总 `405a919ed`（降低空闲轮询、单号版本冲突不拖垮整轮、代理 Cookie 隔离键细化与 401 清 Cookie）与 OAuth 刷新链路加固（`unauthorized_recovery` 触发源日志、即时刷新防截断丢 RT、畸形 `id_token` 不丢新 RT、`401 + invalid_grant` 停止 2h 空转、定时刷新同代理出口错峰及非数据面 401 退避门控与幂等性）。
+
+## 问题修复与改进
+
+- **OAuth 即时刷新防丢 RT 与错误分类加固**（`provider-openai`）：
+  - `IMMEDIATE_OAUTH_REFRESH_TIMEOUT` 由 `65s` 放宽至 `180s`，避免 `/oauth/token`（上限 `60s`）已返回新 RT 后被外层超时截断丢失写库
+  - 移除 `parse_token_pair` 中畸形 `id_token` 的硬拒单，改记 `warn` 并置 `id_token = None` 回退旧值，确保新 AT/RT 必先进入 `record_oauth_recovery` 再落盘
+  - `classify_refresh_failure` 将 `(400 | 401) + invalid_grant` 判为 `InvalidGrant` 立即停刷；保留 PR #915（`bccae7155`）对其他未知 code `401` 的 2h 有界恢复及 `error_description` 脱敏契约
+- **定时刷新同代理出口错峰与 `unauthorized_recovery` 区分**：
+  - `refresh_due_until` 按代理出口分桶串行并间隔 `1s`（跨出口并发，取消仅停新项与 sleep，已发交换继续写回）
+  - 已过期账号重试发送 `RefreshReason::UnauthorizedRecovery` 并独立记录 `CodexOAuthRecoveryOperation::UnauthorizedRecovery`；在途去重守卫改为 `trigger_source.is_none()`
+- **`unauthorized_recovery` 全链路触发源可观测性**：
+  - 5 条即时唤醒路径统一传递 `trigger_source`（`model_request`、`quota_poll`、`quota_read`、`catalog_refresh`、`plugin_report`，直接调用为 `unknown`），并在 `ops_events.message` 末尾追加 `[trigger_source=...]`；失败/退避日志补充 `upstream_code`，`/codex/models` 401 补充有界 ASCII `upstream_code` 日志
+- **非数据面 401 退避门控与 `expire_access_token` 幂等性**（`provider-openai`、`gateway-store`）：
+  - `quota/service.rs` 三处 401（`report_auth_rejection`、后台 `wham/usage` 轮询、按需读取）在调用 `expire_access_token` 前前置 `next_refresh_at` 退避判定，消除退避期误写库、虚增 `summary.revoked` 与矛盾日志
+  - `expire_access_token` SQL 增加 `(access_token_expires_at is null or access_token_expires_at > $3)`；`quota` 与 `catalog` 在 `Ok(false)` 分支重读校验同版本/已过期/无退避以保留合法唤醒通道
+  - `catalog` `handle_unauthorized` 退避/状态跳过补充 `tracing::info!`
+- **包含已提交的 `405a919ed`**：
+  - `CATALOG_REFRESH_AFTER` 由 `1h` 调整为 `6h`，跨出口起始间隔 `REFRESH_SPACING` 由 `10ms` 调整为 `500ms`；`quota_paused` 账号已知触限窗口 `reset_at` 时等待 `reset_at + QUOTA_RESET_GRACE` 后再复核
+  - 目录刷新遇到单账号 `RevisionConflict` 时跳过并登记退避，整轮完成后自动补扫
+  - 新增 `proxy_cookie_egress_key`（按完整代理 URL SHA-256 隔离 Cookie 桶），`CredentialExpired` 写入成功后清理内存 `infra_cookies`
+
+## 升级须知
+
+- 本版本无新增数据库迁移，无需额外配置变更。
+
 # v3.67.10
 
 补齐共享代理同 IP 全局避让与后台出口错峰、消除目录同轮 401 `ConcurrentUpdate` 误报、升级 `CLI_RELEASE` 至 `0.179.0`（保留 `client_metadata["originator"]` 既有按存在同步契约）、新增按 `(account_id, egress_key)` 隔离的内存基础设施 Cookie 池与持久化 Cookie 防抖，同时包含本地已合入的 HTTP/SSE 流空闲超时修复（`e6bfb5899`）。

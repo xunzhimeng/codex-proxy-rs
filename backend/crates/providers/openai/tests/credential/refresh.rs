@@ -1896,6 +1896,11 @@ async fn scheduled_refresh_skips_stale_batch_after_unauthorized_recovery_marks_e
     let failures = diagnostics.0.lock().expect("diagnostics lock");
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].operation, "unauthorized_recovery");
+    assert!(
+        failures[0].message.contains("[trigger_source=unknown]"),
+        "expected trigger_source tag in diagnostic message, got {}",
+        failures[0].message
+    );
 }
 
 #[tokio::test]
@@ -1990,4 +1995,232 @@ async fn scheduled_refresh_skips_stale_batch_on_banned_or_rescheduled_account() 
         );
         assert_eq!(refresher.calls(), 0, "mode={mode}");
     }
+}
+
+#[tokio::test]
+async fn refresh_due_serializes_same_proxy_egress_with_spacing_while_parallelizing_distinct_egresses()
+ {
+    use gateway_core::account::OutboundProxy;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    #[derive(Clone)]
+    struct TimingRecord {
+        proxy_key: String,
+        started: Instant,
+        finished: Instant,
+    }
+
+    struct RecordingProxyRefresher {
+        records: Arc<std::sync::Mutex<Vec<TimingRecord>>>,
+        per_proxy_cur: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+        per_proxy_max: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+        global_cur: Arc<AtomicUsize>,
+        global_max: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl TokenRefresher for RecordingProxyRefresher {
+        async fn refresh(&self, _refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
+            unreachable!("proxy-aware refresh_with_proxy_and_reason must be called")
+        }
+
+        async fn refresh_with_proxy_and_reason(
+            &self,
+            _refresh_token: &str,
+            proxy: Option<&OutboundProxy>,
+            _reason: provider_openai::credential::token_client::RefreshReason,
+        ) -> Result<TokenPair, RefreshFailure> {
+            let proxy_key = proxy
+                .and_then(|p| {
+                    let url = url::Url::parse(&p.endpoint()).ok()?;
+                    Some(format!(
+                        "{}:{}",
+                        url.host_str()?,
+                        url.port_or_known_default()?
+                    ))
+                })
+                .unwrap_or_else(|| "direct".to_owned());
+            let started = Instant::now();
+            let g = self.global_cur.fetch_add(1, Ordering::SeqCst) + 1;
+            self.global_max.fetch_max(g, Ordering::SeqCst);
+            {
+                let mut cur = self.per_proxy_cur.lock().unwrap();
+                let mut max = self.per_proxy_max.lock().unwrap();
+                let count = cur.entry(proxy_key.clone()).or_insert(0);
+                *count += 1;
+                let entry_max = max.entry(proxy_key.clone()).or_insert(0);
+                *entry_max = (*entry_max).max(*count);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let finished = Instant::now();
+            {
+                let mut cur = self.per_proxy_cur.lock().unwrap();
+                if let Some(count) = cur.get_mut(&proxy_key) {
+                    *count -= 1;
+                }
+            }
+            self.global_cur.fetch_sub(1, Ordering::SeqCst);
+            self.records.lock().unwrap().push(TimingRecord {
+                proxy_key,
+                started,
+                finished,
+            });
+            Ok(TokenPair {
+                access_token: Some("rotated-at".to_owned()),
+                refresh_token: Some("rotated-rt".to_owned()),
+                id_token: None,
+                expires_in: Some(3600),
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let proxy_1 = OutboundProxy::parse("http://127.0.0.1:28001").unwrap();
+    let proxy_2 = OutboundProxy::parse("http://127.0.0.1:28002").unwrap();
+    let expired = SystemTime::now() - Duration::from_secs(60);
+    for (id, proxy) in [
+        ("acct_ref_p1_a", &proxy_1),
+        ("acct_ref_p1_b", &proxy_1),
+        ("acct_ref_p2_a", &proxy_2),
+        ("acct_ref_p2_b", &proxy_2),
+    ] {
+        seed_refreshable_account(&store, id, expired, None).await;
+        store.set_egress(id, Some(proxy.clone()), None);
+    }
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let per_proxy_cur = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let per_proxy_max = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let global_cur = Arc::new(AtomicUsize::new(0));
+    let global_max = Arc::new(AtomicUsize::new(0));
+    let refresher = Arc::new(RecordingProxyRefresher {
+        records: Arc::clone(&records),
+        per_proxy_cur,
+        per_proxy_max: Arc::clone(&per_proxy_max),
+        global_cur,
+        global_max: Arc::clone(&global_max),
+    });
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        refresher,
+        Arc::new(RefreshLeases::default()),
+        Arc::new(RefreshCredentialState),
+        Arc::new(MutableRuntimePolicy {
+            policy: Mutex::new(
+                ProviderRefreshPolicy::try_new(
+                    Duration::from_secs(5 * 60),
+                    NonZeroU32::new(4).expect("positive concurrency"),
+                )
+                .expect("valid refresh policy"),
+            ),
+        }),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    )
+    .with_egress_spacing(Duration::from_millis(160));
+
+    let outcomes = service.refresh_due().await.expect("refresh due");
+    assert_eq!(outcomes.len(), 4);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, CodexCredentialRefreshOutcome::Refreshed { .. }))
+    );
+    {
+        let max = per_proxy_max.lock().unwrap();
+        for key in ["127.0.0.1:28001", "127.0.0.1:28002"] {
+            assert_eq!(
+                max.get(key).copied(),
+                Some(1),
+                "proxy {key} must be serialized"
+            );
+        }
+    }
+    assert!(
+        global_max.load(Ordering::SeqCst) >= 2,
+        "distinct egresses should refresh concurrently"
+    );
+    let captured = records.lock().unwrap();
+    for key in ["127.0.0.1:28001", "127.0.0.1:28002"] {
+        let mut lane: Vec<_> = captured.iter().filter(|r| r.proxy_key == key).collect();
+        lane.sort_by_key(|r| r.started);
+        assert_eq!(lane.len(), 2);
+        let gap = lane[1].started.saturating_duration_since(lane[0].finished);
+        assert!(
+            gap >= Duration::from_millis(120),
+            "expected egress {key} spacing gap >= 120ms, got {gap:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refresh_due_uses_unauthorized_recovery_reason_for_expired_accounts() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "rotated-at",
+            "refresh_token": "rotated-rt",
+            "expires_in": 3600
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(OpenAiTokenClient::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("test HTTP client"),
+            TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", server.uri()),
+            },
+            provider_openai::profile::CodexWireProfileState::new(Default::default()),
+            crate::support::runtime_policy(),
+        )),
+        Arc::new(RefreshLeases::default()),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    )
+    .with_egress_spacing(Duration::ZERO);
+
+    seed_refreshable_account(
+        &store,
+        "acct_due_expired",
+        SystemTime::now() - Duration::from_secs(60),
+        None,
+    )
+    .await;
+    let outcomes = service.refresh_due().await.expect("expired due refresh");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { account_id, .. }]
+            if account_id == "acct_due_expired"
+    ));
+
+    seed_refreshable_account(
+        &store,
+        "acct_due_proactive",
+        SystemTime::now() + Duration::from_secs(60),
+        None,
+    )
+    .await;
+    let outcomes = service.refresh_due().await.expect("proactive due refresh");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { account_id, .. }]
+            if account_id == "acct_due_proactive"
+    ));
+
+    let requests = server.received_requests().await.expect("received requests");
+    assert_eq!(requests.len(), 2);
+    let expired_body: serde_json::Value =
+        serde_json::from_slice(&requests[0].body).expect("expired JSON");
+    let proactive_body: serde_json::Value =
+        serde_json::from_slice(&requests[1].body).expect("proactive JSON");
+    assert_eq!(expired_body["refresh_reason"], "unauthorized_recovery");
+    assert_eq!(proactive_body["refresh_reason"], "proactive_expiry");
 }

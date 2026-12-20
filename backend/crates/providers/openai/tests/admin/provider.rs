@@ -3486,3 +3486,71 @@ async fn plugin_auth_rejection_expires_and_wakes_only_authoritative_matching_rev
     let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(body["refresh_reason"], "unauthorized_recovery");
 }
+
+#[tokio::test]
+async fn plugin_401_writeback_skips_expiry_and_refresh_while_in_backoff() {
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "should-not-happen"
+        })))
+        .expect(0)
+        .mount(&oauth_server)
+        .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_plugin_401_backoff";
+    let mut verified_account = profile("chatgpt-plugin-401-backoff");
+    verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("token-plugin-401-backoff"),
+            verified_account,
+            next_refresh_at: Some(Utc::now() + chrono::Duration::minutes(30)),
+            enabled: true,
+        })
+        .await;
+    let typed_id = ProviderAccountId::new(account_id).unwrap();
+    let original_expiry = store
+        .account(account_id)
+        .unwrap()
+        .access_token_expires_at()
+        .unwrap();
+
+    let mut config = valid_config();
+    config.config.auth.oauth_token_endpoint = format!("{}/oauth/token", oauth_server.uri());
+    let bundle = provider_openai::initialize(
+        config.config.clone(),
+        provider_ports_with(Arc::clone(&store), Arc::new(TestOAuthPending::default())),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("OpenAI bundle");
+    let rev1 = gateway_admin::model::Revision::new(1).unwrap();
+
+    assert!(
+        !bundle
+            .admin
+            .report_auth_rejection(
+                &typed_id,
+                rev1,
+                "https://chatgpt.com/backend-api/codex/responses",
+                401,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.account(account_id).unwrap().access_token_expires_at(),
+        Some(original_expiry)
+    );
+    assert_eq!(
+        store.account(account_id).unwrap().credential_state(),
+        CredentialState::Ready
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(oauth_server.received_requests().await.unwrap().is_empty());
+}

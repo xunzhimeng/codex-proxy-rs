@@ -219,27 +219,27 @@ async fn bounded_oauth_response_should_parse_the_official_rotated_token_fields()
 }
 
 #[tokio::test]
-async fn refresh_response_should_reject_a_malformed_rotated_id_token() {
+async fn refresh_response_should_drop_malformed_rotated_id_token_and_preserve_tokens() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "access_token": "access-rotated",
+            "refresh_token": "refresh-rotated",
             "id_token": "not-a-jwt"
         })))
         .expect(1)
         .mount(&server)
         .await;
 
-    let failure = client(&server)
+    let tokens = client(&server)
         .refresh("refresh-initial")
         .await
-        .expect_err("malformed ID token must not replace the stored token set");
+        .expect("malformed ID token must not discard rotated AT/RT before recovery logging");
 
-    assert!(matches!(
-        failure,
-        RefreshFailure::Transport { upstream: None, .. }
-    ));
+    assert_eq!(tokens.access_token.as_deref(), Some("access-rotated"));
+    assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-rotated"));
+    assert!(tokens.id_token.is_none());
 }
 
 #[tokio::test]
@@ -592,7 +592,17 @@ async fn http_400_invalid_grant_is_classified_as_invalid_grant_case_insensitivel
 #[tokio::test]
 async fn non_400_invalid_grant_remains_transient() {
     let body = r#"{"error":"invalid_grant"}"#;
-    for status in [401, 429, 500, 502, 503] {
+    let failure = refresh_failure(401, body).await;
+    let RefreshFailure::InvalidGrant { message, upstream } = failure else {
+        panic!("HTTP 401 invalid_grant must be terminal");
+    };
+    assert_eq!(message, None);
+    let upstream = upstream.expect("complete upstream failure");
+    assert_eq!(upstream.status(), 401);
+    assert_eq!(upstream.code(), Some("invalid_grant"));
+    assert_eq!(upstream.body(), body);
+
+    for status in [403, 429, 500, 502, 503] {
         let failure = refresh_failure(status, body).await;
         assert_transport_failure(&failure, status, None, body);
     }

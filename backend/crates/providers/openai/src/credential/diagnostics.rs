@@ -12,16 +12,16 @@ pub(crate) async fn record_refresh_failure(
     diagnostics: &dyn OperationalDiagnostics,
     account: &ProviderAccount,
     operation: &'static str,
+    trigger_source: Option<&'static str>,
     error: &RefreshFailure,
 ) {
     let account_id = account.id();
     let upstream = error.upstream();
-    let mut failure = OperationalFailure::new(
-        "oauth",
-        operation,
-        error.classification(),
-        error.to_string(),
-    );
+    let message = match trigger_source {
+        Some(source) => format!("{error} [trigger_source={source}]"),
+        None => error.to_string(),
+    };
+    let mut failure = OperationalFailure::new("oauth", operation, error.classification(), message);
     failure.provider_kind = Some(ProviderKind::new("openai").expect("static provider"));
     failure.account_id = Some(account_id.clone());
     failure.account_snapshot = Some(gateway_core::account::AccountHistorySnapshot::from_account(
@@ -35,7 +35,12 @@ pub(crate) async fn record_refresh_failure(
     let body = upstream.map(|value| RawUpstreamError::new(value.body()));
     failure.details = ErrorDetails::capture(Some(&source), body.as_ref(), error.redacted());
     if diagnostics.record_failure(failure).await.is_err() {
-        tracing::warn!(account_id = %account_id, operation, "OAuth diagnostic could not be recorded");
+        tracing::warn!(
+            account_id = %account_id,
+            operation,
+            trigger_source = ?trigger_source,
+            "OAuth diagnostic could not be recorded"
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 //! Codex AT/RT 刷新状态机；Redis lease + ProviderAccountStore CAS，无 SQL
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -44,7 +44,11 @@ const REFRESH_RECOVERY_DELAY: Duration = Duration::from_secs(10 * 60);
 const REFRESH_RECOVERY_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 /// 刷新成功后遇到并发版本冲突（如 Set-Cookie / 传输更新）时的最大补写重试次数
 const MAX_ROTATION_CAS_RETRIES: usize = 2;
-const IMMEDIATE_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(65);
+/// 单出口刷新串行错峰间隔，避免同代理多号同时到期或 401 时并发齐刷 auth.openai.com
+const REFRESH_EGRESS_SPACING: Duration = Duration::from_secs(1);
+/// 即时刷新外层安全网超时：需覆盖 lease 退避重试（1.2s）+ HTTP 交换（TOKEN_REQUEST_TIMEOUT=60s）
+/// + 本地恢复日志与数据库 CAS 补写重试，避免 `/oauth/token` 已轮换 RT 后被 65s 超时截断丢 token
+const IMMEDIATE_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(180);
 const IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(100),
     Duration::from_millis(300),
@@ -140,6 +144,7 @@ fn log_refresh_deferred(
     access_token_expires_at: Option<SystemTime>,
     attempt: u32,
     reason: &'static str,
+    trigger_source: Option<ImmediateRefreshSource>,
     upstream: Option<&RefreshUpstreamFailure>,
     retry_at: SystemTime,
 ) {
@@ -147,11 +152,9 @@ fn log_refresh_deferred(
         account_id = %account_id,
         attempt,
         reason,
-
+        trigger_source = ?trigger_source.map(ImmediateRefreshSource::as_str),
         upstream_status = ?upstream.map(RefreshUpstreamFailure::status),
-
-
-
+        upstream_code = ?upstream.and_then(RefreshUpstreamFailure::code),
         retry_at = %DateTime::<Utc>::from(retry_at),
         access_token_expires_at = ?access_token_expires_at.map(DateTime::<Utc>::from),
         recovery_deadline = ?refresh_recovery_deadline(access_token_expires_at)
@@ -160,9 +163,33 @@ fn log_refresh_deferred(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImmediateRefreshSource {
+    ModelRequest,
+    QuotaPoll,
+    QuotaRead,
+    CatalogRefresh,
+    PluginReport,
+    Unknown,
+}
+
+impl ImmediateRefreshSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelRequest => "model_request",
+            Self::QuotaPoll => "quota_poll",
+            Self::QuotaRead => "quota_read",
+            Self::CatalogRefresh => "catalog_refresh",
+            Self::PluginReport => "plugin_report",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 struct RefreshFailureContext<'a> {
     observed_at: SystemTime,
     reason: &'static str,
+    trigger_source: Option<ImmediateRefreshSource>,
     message: Option<String>,
     upstream: Option<&'a RefreshUpstreamFailure>,
 }
@@ -171,12 +198,14 @@ impl<'a> RefreshFailureContext<'a> {
     const fn new(
         observed_at: SystemTime,
         reason: &'static str,
+        trigger_source: Option<ImmediateRefreshSource>,
         message: Option<String>,
         upstream: Option<&'a RefreshUpstreamFailure>,
     ) -> Self {
         Self {
             observed_at,
             reason,
+            trigger_source,
             message,
             upstream,
         }
@@ -242,6 +271,7 @@ pub struct CodexCredentialRefreshService {
     runtime_policy: Arc<dyn ProviderRuntimePolicyPort>,
     diagnostics: Arc<dyn gateway_core::diagnostics::OperationalDiagnostics>,
     immediate_refresh_in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
+    egress_spacing: Duration,
 }
 
 impl CodexCredentialRefreshService {
@@ -261,7 +291,14 @@ impl CodexCredentialRefreshService {
             runtime_policy,
             diagnostics,
             immediate_refresh_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
+            egress_spacing: REFRESH_EGRESS_SPACING,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_egress_spacing(mut self, spacing: Duration) -> Self {
+        self.egress_spacing = spacing;
+        self
     }
 
     fn is_immediate_refresh_in_flight(&self, account_id: &ProviderAccountId) -> bool {
@@ -277,8 +314,9 @@ impl CodexCredentialRefreshService {
         self: &Arc<Self>,
         account_id: ProviderAccountId,
         catalog: Option<Arc<super::catalog::CodexCredentialCatalogService>>,
+        source: ImmediateRefreshSource,
     ) {
-        self.spawn_immediate_refresh_inner(account_id, catalog, None);
+        self.spawn_immediate_refresh_inner(account_id, catalog, None, source);
     }
 
     pub(crate) fn spawn_immediate_refresh_for_catalog_scan(
@@ -286,8 +324,9 @@ impl CodexCredentialRefreshService {
         account_id: ProviderAccountId,
         catalog: Arc<super::catalog::CodexCredentialCatalogService>,
         scan_revision: u64,
+        source: ImmediateRefreshSource,
     ) {
-        self.spawn_immediate_refresh_inner(account_id, Some(catalog), Some(scan_revision));
+        self.spawn_immediate_refresh_inner(account_id, Some(catalog), Some(scan_revision), source);
     }
 
     fn spawn_immediate_refresh_inner(
@@ -295,6 +334,7 @@ impl CodexCredentialRefreshService {
         account_id: ProviderAccountId,
         catalog: Option<Arc<super::catalog::CodexCredentialCatalogService>>,
         scan_revision: Option<u64>,
+        source: ImmediateRefreshSource,
     ) {
         struct InFlightGuard {
             in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
@@ -318,9 +358,21 @@ impl CodexCredentialRefreshService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !in_flight.insert(account_id.clone()) {
+                tracing::info!(
+                    account_id = %account_id,
+                    trigger_source = source.as_str(),
+                    scan_revision = ?scan_revision,
+                    "OpenAI immediate OAuth refresh wake-up coalesced with in-flight refresh"
+                );
                 return;
             }
         }
+        tracing::info!(
+            account_id = %account_id,
+            trigger_source = source.as_str(),
+            scan_revision = ?scan_revision,
+            "OpenAI immediate OAuth refresh scheduled"
+        );
         // 在 spawn 前构造 guard 并移入任务，即使任务在首次 poll 前被取消也能释放去重标记
         let in_flight_guard = InFlightGuard {
             in_flight: Arc::clone(&self.immediate_refresh_in_flight),
@@ -332,7 +384,9 @@ impl CodexCredentialRefreshService {
             let outcome = tokio::time::timeout(IMMEDIATE_OAUTH_REFRESH_TIMEOUT, async {
                 let mut retry_delays = IMMEDIATE_OAUTH_REFRESH_LEASE_RETRY_DELAYS.into_iter();
                 loop {
-                    let result = refresh.refresh_account_now(&account_id).await;
+                    let result = refresh
+                        .refresh_account_now_with_source(&account_id, source)
+                        .await;
                     if matches!(
                         result,
                         Ok(Some(CodexCredentialRefreshOutcome::LeaseUnavailable { .. }))
@@ -373,12 +427,14 @@ impl CodexCredentialRefreshService {
                     {
                         tracing::warn!(
                             account_id = %account_id,
+                            trigger_source = source.as_str(),
                             error = %error,
                             "OpenAI immediate OAuth refresh catalog invalidation failed"
                         );
                     }
                     tracing::info!(
                         account_id = %account_id,
+                        trigger_source = source.as_str(),
                         ?outcome,
                         "OpenAI immediate OAuth refresh wake-up completed"
                     );
@@ -387,6 +443,7 @@ impl CodexCredentialRefreshService {
                 Ok(Err(error)) => {
                     tracing::warn!(
                         account_id = %account_id,
+                        trigger_source = source.as_str(),
                         error = %error,
                         "OpenAI immediate OAuth refresh wake-up failed"
                     );
@@ -394,6 +451,7 @@ impl CodexCredentialRefreshService {
                 Err(_) => {
                     tracing::warn!(
                         account_id = %account_id,
+                        trigger_source = source.as_str(),
                         timeout_ms = IMMEDIATE_OAUTH_REFRESH_TIMEOUT.as_millis(),
                         "OpenAI immediate OAuth refresh wake-up timed out"
                     );
@@ -413,6 +471,15 @@ impl CodexCredentialRefreshService {
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<Option<CodexCredentialRefreshOutcome>, CodexCredentialRefreshError> {
+        self.refresh_account_now_with_source(account_id, ImmediateRefreshSource::Unknown)
+            .await
+    }
+
+    pub(crate) async fn refresh_account_now_with_source(
+        &self,
+        account_id: &ProviderAccountId,
+        source: ImmediateRefreshSource,
+    ) -> Result<Option<CodexCredentialRefreshOutcome>, CodexCredentialRefreshError> {
         let policy = self.runtime_policy.load_refresh_policy().await?;
         let loaded = match self
             .repository
@@ -428,6 +495,12 @@ impl CodexCredentialRefreshService {
                         | gateway_core::error::StoreErrorKind::InvalidState
                 ) =>
             {
+                tracing::info!(
+                    account_id = %account_id,
+                    trigger_source = source.as_str(),
+                    skip_reason = "invalid_credential_state",
+                    "OpenAI immediate OAuth refresh skipped"
+                );
                 return Ok(None);
             }
             Err(error) => return Err(CredentialRepositoryError::from(error).into()),
@@ -439,6 +512,13 @@ impl CodexCredentialRefreshService {
                 CredentialState::Unknown | CredentialState::Ready
             )
         {
+            tracing::info!(
+                account_id = %account_id,
+                trigger_source = source.as_str(),
+                skip_reason = "ineligible_account_state",
+                credential_state = ?loaded.account.credential_state(),
+                "OpenAI immediate OAuth refresh skipped"
+            );
             return Ok(None);
         }
         let now = SystemTime::now();
@@ -447,6 +527,12 @@ impl CodexCredentialRefreshService {
             .access_token_expires_at()
             .is_some_and(|expires_at| expires_at <= now)
         {
+            tracing::info!(
+                account_id = %account_id,
+                trigger_source = source.as_str(),
+                skip_reason = "access_token_not_expired",
+                "OpenAI immediate OAuth refresh skipped"
+            );
             return Ok(None);
         }
         if loaded
@@ -454,6 +540,13 @@ impl CodexCredentialRefreshService {
             .next_refresh_at()
             .is_some_and(|retry_at| retry_at > now)
         {
+            tracing::info!(
+                account_id = %account_id,
+                trigger_source = source.as_str(),
+                skip_reason = "backoff_active",
+                next_refresh_at = ?loaded.account.next_refresh_at().map(DateTime::<Utc>::from),
+                "OpenAI immediate OAuth refresh skipped"
+            );
             return Ok(None);
         }
         let CodexRuntimeCredential {
@@ -461,9 +554,21 @@ impl CodexCredentialRefreshService {
             ..
         } = self.repository.decode_runtime_credential(&loaded)?
         else {
+            tracing::info!(
+                account_id = %account_id,
+                trigger_source = source.as_str(),
+                skip_reason = "non_oauth_credential",
+                "OpenAI immediate OAuth refresh skipped"
+            );
             return Ok(None);
         };
         if secret.refresh_token.is_none() {
+            tracing::info!(
+                account_id = %account_id,
+                trigger_source = source.as_str(),
+                skip_reason = "missing_refresh_token",
+                "OpenAI immediate OAuth refresh skipped"
+            );
             return Ok(None);
         }
         let outcome = self
@@ -474,6 +579,7 @@ impl CodexCredentialRefreshService {
                 },
                 policy,
                 RefreshReason::UnauthorizedRecovery,
+                Some(source),
             )
             .await?;
         Ok(Some(outcome))
@@ -493,27 +599,62 @@ impl CodexCredentialRefreshService {
         };
         let (policy, due, mut outcomes) = batch?;
         outcomes.reserve(due.len());
-        // 停止领取新账号，已发出的令牌交换继续写回
-        let candidates = due.into_iter().take_while(|_| !cancellation.is_cancelled());
-        let refreshed = stream::iter(candidates.map(|credential| async move {
-            let account_id = credential.account.id().to_string();
-            let reason = if credential.account.access_token_expires_at().is_some() {
-                RefreshReason::ProactiveExpiry
-            } else {
-                RefreshReason::Scheduled
-            };
-            let snapshot =
-                gateway_core::account::AccountHistorySnapshot::from_account(&credential.account);
-            (
-                account_id,
-                self.refresh_one_with_policy(credential, policy, reason)
-                    .await,
-                snapshot,
-            )
-        }))
-        .buffer_unordered(policy.concurrency().get() as usize)
-        .collect::<Vec<_>>()
-        .await;
+        // 停止领取新账号，已发出的令牌交换继续写回；
+        // 按出站代理出口分桶：同一出口严格串行并保持 egress_spacing 间隔，
+        // 不同出口并发受 policy.concurrency() 限制
+        let now = SystemTime::now();
+        let mut lanes: BTreeMap<Option<(String, u16)>, Vec<DueCodexCredential>> = BTreeMap::new();
+        for credential in due {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let egress = credential
+                .account
+                .outbound_proxy()
+                .and_then(crate::credential::proxy_egress_key);
+            lanes.entry(egress).or_default().push(credential);
+        }
+        let egress_spacing = self.egress_spacing;
+        let concurrency = policy.concurrency().get() as usize;
+        let refreshed = stream::iter(lanes.into_values())
+            .map(|lane| {
+                stream::unfold(
+                    (lane.into_iter(), false),
+                    move |(mut items, wait)| async move {
+                        if cancellation.is_cancelled() {
+                            return None;
+                        }
+                        let credential = items.next()?;
+                        if wait && !egress_spacing.is_zero() {
+                            cancellation
+                                .run_until_cancelled(tokio::time::sleep(egress_spacing))
+                                .await?;
+                        }
+                        if cancellation.is_cancelled() {
+                            return None;
+                        }
+                        let account_id = credential.account.id().to_string();
+                        let reason = match credential.account.access_token_expires_at() {
+                            Some(expires_at) if expires_at <= now => {
+                                RefreshReason::UnauthorizedRecovery
+                            }
+                            Some(_) => RefreshReason::ProactiveExpiry,
+                            None => RefreshReason::Scheduled,
+                        };
+                        let snapshot = gateway_core::account::AccountHistorySnapshot::from_account(
+                            &credential.account,
+                        );
+                        let result = self
+                            .refresh_one_with_policy(credential, policy, reason, None)
+                            .await;
+                        Some(((account_id, result, snapshot), (items, true)))
+                    },
+                )
+                .boxed()
+            })
+            .flatten_unordered(Some(concurrency))
+            .collect::<Vec<_>>()
+            .await;
         for (account_id, result, snapshot) in refreshed {
             match result {
                 Ok(outcome) => outcomes.push(outcome),
@@ -546,11 +687,10 @@ impl CodexCredentialRefreshService {
         due: DueCodexCredential,
         policy: ProviderRefreshPolicy,
         reason: RefreshReason,
+        trigger_source: Option<ImmediateRefreshSource>,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
         let account_id = due.account.id().to_string();
-        if reason != RefreshReason::UnauthorizedRecovery
-            && self.is_immediate_refresh_in_flight(due.account.id())
-        {
+        if trigger_source.is_none() && self.is_immediate_refresh_in_flight(due.account.id()) {
             return Ok(CodexCredentialRefreshOutcome::LeaseUnavailable { account_id });
         }
         let capacity = self
@@ -640,15 +780,21 @@ impl CodexCredentialRefreshService {
             )
             .await;
         if let Err(failure) = &refresh_result {
-            let operation = match reason {
-                RefreshReason::UnauthorizedRecovery => "unauthorized_recovery",
-                RefreshReason::Scheduled | RefreshReason::ProactiveExpiry => "scheduled_refresh",
-                RefreshReason::Forced => "forced_refresh",
+            let operation = if trigger_source.is_some() {
+                "unauthorized_recovery"
+            } else {
+                match reason {
+                    RefreshReason::UnauthorizedRecovery
+                    | RefreshReason::Scheduled
+                    | RefreshReason::ProactiveExpiry => "scheduled_refresh",
+                    RefreshReason::Forced => "forced_refresh",
+                }
             };
             super::diagnostics::record_refresh_failure(
                 self.diagnostics.as_ref(),
                 &due.account,
                 operation,
+                trigger_source.map(ImmediateRefreshSource::as_str),
                 failure,
             )
             .await;
@@ -665,6 +811,7 @@ impl CodexCredentialRefreshService {
                         RefreshFailureContext::new(
                             observed_at,
                             "refresh_recovery_window_exhausted",
+                            trigger_source,
                             message,
                             upstream,
                         ),
@@ -682,6 +829,7 @@ impl CodexCredentialRefreshService {
                         RefreshFailureContext::new(
                             observed_at,
                             "refresh_recovery_window_exhausted",
+                            trigger_source,
                             message,
                             upstream,
                         ),
@@ -692,7 +840,10 @@ impl CodexCredentialRefreshService {
             };
         }
         match refresh_result {
-            Ok(tokens) => self.persist_success(due, tokens, observed_at).await,
+            Ok(tokens) => {
+                self.persist_success(due, tokens, observed_at, reason, trigger_source)
+                    .await
+            }
             Err(RefreshFailure::InvalidGrant { message, upstream }) => {
                 self.persist_terminal(
                     &due.account,
@@ -701,6 +852,7 @@ impl CodexCredentialRefreshService {
                     RefreshFailureContext::new(
                         observed_at,
                         "refresh_invalid_grant",
+                        trigger_source,
                         message,
                         upstream.as_deref(),
                     ),
@@ -716,6 +868,7 @@ impl CodexCredentialRefreshService {
                     RefreshFailureContext::new(
                         observed_at,
                         "account_banned",
+                        trigger_source,
                         message,
                         upstream.as_deref(),
                     ),
@@ -725,7 +878,13 @@ impl CodexCredentialRefreshService {
             }
             Err(RefreshFailure::RetryableTransport { message, .. }) => {
                 if self
-                    .defer_refresh(&due.account, "transport-not-sent", Some(&message), None)
+                    .defer_refresh(
+                        &due.account,
+                        "transport-not-sent",
+                        trigger_source,
+                        Some(&message),
+                        None,
+                    )
                     .await?
                 {
                     Ok(CodexCredentialRefreshOutcome::Transient { account_id })
@@ -742,6 +901,7 @@ impl CodexCredentialRefreshService {
                     .defer_refresh(
                         &due.account,
                         "transport-ambiguous",
+                        trigger_source,
                         message.as_deref(),
                         upstream.as_deref(),
                     )
@@ -819,6 +979,8 @@ impl CodexCredentialRefreshService {
         due: DueCodexCredential,
         tokens: TokenPair,
         observed_at: SystemTime,
+        reason: RefreshReason,
+        trigger_source: Option<ImmediateRefreshSource>,
     ) -> Result<CodexCredentialRefreshOutcome, CodexCredentialRefreshError> {
         let consumed_refresh_token = due.secret.refresh_token.clone();
         let rotated_access_expires_at = tokens
@@ -827,8 +989,13 @@ impl CodexCredentialRefreshService {
             .filter(|value| !value.trim().is_empty())
             .map(|_| tokens.access_token_expiration(observed_at));
         let initial_secret = build_rotated_secret(due.secret, &tokens);
+        let recovery_operation = if reason == RefreshReason::UnauthorizedRecovery {
+            CodexOAuthRecoveryOperation::UnauthorizedRecovery
+        } else {
+            CodexOAuthRecoveryOperation::ScheduledRefresh
+        };
         record_oauth_recovery(
-            CodexOAuthRecoveryOperation::ScheduledRefresh,
+            recovery_operation,
             Some(due.account.id().as_str()),
             initial_secret.access_token.expose_secret(),
             initial_secret
@@ -866,6 +1033,7 @@ impl CodexCredentialRefreshService {
                     tracing::info!(
                         account_id = %target_account.id(),
                         credential_revision = revision.get(),
+                        trigger_source = ?trigger_source.map(ImmediateRefreshSource::as_str),
                         access_token_expires_at = ?access_token_expires_at.map(DateTime::<Utc>::from),
                         refresh_retry_not_before = ?next_refresh_at.map(DateTime::<Utc>::from),
                         "OpenAI OAuth refresh succeeded"
@@ -980,6 +1148,7 @@ impl CodexCredentialRefreshService {
         let RefreshFailureContext {
             observed_at,
             reason,
+            trigger_source,
             message,
             upstream,
         } = failure;
@@ -1006,11 +1175,9 @@ impl CodexCredentialRefreshService {
                     account_id = %account.id(),
                     ?credential_state,
                     reason,
-
+                    trigger_source = ?trigger_source.map(ImmediateRefreshSource::as_str),
                     upstream_status = ?upstream.map(RefreshUpstreamFailure::status),
-
-
-
+                    upstream_code = ?upstream.and_then(RefreshUpstreamFailure::code),
                     access_token_expires_at = ?account.access_token_expires_at()
                         .map(DateTime::<Utc>::from),
                     recovery_deadline = ?refresh_recovery_deadline(account.access_token_expires_at())
@@ -1032,6 +1199,7 @@ impl CodexCredentialRefreshService {
         &self,
         account: &ProviderAccount,
         reason: &'static str,
+        trigger_source: Option<ImmediateRefreshSource>,
         upstream_message: Option<&str>,
         upstream: Option<&RefreshUpstreamFailure>,
     ) -> Result<bool, CodexCredentialRefreshError> {
@@ -1067,6 +1235,7 @@ impl CodexCredentialRefreshService {
                     account.access_token_expires_at(),
                     attempt,
                     reason,
+                    trigger_source,
                     upstream,
                     retry_at,
                 );

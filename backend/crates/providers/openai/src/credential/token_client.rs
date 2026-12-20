@@ -866,19 +866,20 @@ async fn read_bounded_response(
     Ok((status, body))
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("OpenAI OAuth ID token claims are invalid")]
-struct InvalidRefreshClaims;
-
 fn parse_token_pair(body: &[u8]) -> Result<TokenPair, gateway_core::error::ErrorSource> {
-    let tokens = serde_json::from_slice::<RefreshTokenResponse>(body)
+    let mut tokens = serde_json::from_slice::<RefreshTokenResponse>(body)
         .map_err(gateway_core::error::ErrorSource::new)?;
+    // 刷新落库路径不依赖新 id_token 的 claim；畸形 id_token 不得阻断新 RT 先落恢复日志与数据库，
+    // 仅丢弃本次畸形 id_token 并告警，由调用方保留现有 id_token（不记录 token 原文）。
     if tokens
         .id_token
         .as_deref()
         .is_some_and(|token| super::types::parse_chatgpt_jwt_claims(token).is_err())
     {
-        return Err(InvalidRefreshClaims.into());
+        tracing::warn!(
+            "OpenAI OAuth refresh returned an unparseable id_token; keeping existing id_token to preserve rotated tokens"
+        );
+        tokens.id_token = None;
     }
     Ok(TokenPair {
         access_token: tokens.access_token,
@@ -906,11 +907,12 @@ fn classify_refresh_failure(status: StatusCode, body: &[u8]) -> RefreshFailure {
         .as_ref()
         .and_then(RefreshErrorResponse::code)
         .map(str::to_ascii_lowercase);
-    // 与官方 Codex 一致：除明确的 RT 失效码外，HTTP 400 + invalid_grant 也视为永久失效
+    // 与官方 Codex 一致：除明确的 RT 失效码外，HTTP 400/401 + invalid_grant 也视为永久失效；
+    // 其余 401 仍保留 PR #915（bccae7155）的有界恢复窗口，429/5xx + invalid_grant 仍保持 Transport
     if matches!(
         normalized_code.as_deref(),
         Some("refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated")
-    ) || (status == StatusCode::BAD_REQUEST
+    ) || (matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)
         && normalized_code.as_deref() == Some("invalid_grant"))
     {
         return RefreshFailure::InvalidGrant {

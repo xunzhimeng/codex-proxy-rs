@@ -98,6 +98,7 @@ impl CodexCredentialAdminService {
                     self.diagnostics.as_ref(),
                     &current.account,
                     "manual_refresh",
+                    None,
                     &error,
                 )
                 .await;

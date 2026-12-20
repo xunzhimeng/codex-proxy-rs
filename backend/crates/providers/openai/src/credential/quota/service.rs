@@ -62,6 +62,36 @@ fn is_authoritative_openai_url(base_url: &str, target_url: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn is_in_refresh_backoff(account: &ProviderAccount, observed_at: SystemTime) -> bool {
+    account
+        .next_refresh_at()
+        .is_some_and(|retry_at| retry_at > observed_at)
+}
+
+fn eligible_for_immediate_refresh(account: &ProviderAccount) -> bool {
+    account.provider().as_str() == "openai"
+        && account.authentication_kind() == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+        && account.has_refresh_token()
+        && matches!(
+            account.credential_state(),
+            CredentialState::Ready | CredentialState::Unknown
+        )
+}
+
+fn log_suppressed_refresh_wakeup(
+    account: &ProviderAccount,
+    source: crate::credential::refresh::ImmediateRefreshSource,
+) {
+    tracing::info!(
+        account_id = %account.id(),
+        credential_revision = account.revision().get(),
+        trigger_source = source.as_str(),
+        credential_state = ?account.credential_state(),
+        next_refresh_at = ?account.next_refresh_at().map(chrono::DateTime::<chrono::Utc>::from),
+        "OpenAI 401 refresh wake-up suppressed by credential state or backoff"
+    );
+}
+
 impl CodexCredentialQuotaService {
     pub(super) async fn global_profile_client(
         &self,
@@ -121,21 +151,40 @@ impl CodexCredentialQuotaService {
         let _ = self.oauth_refresh.set((refresh, catalog));
     }
 
-    fn trigger_oauth_refresh(&self, account: &ProviderAccount, observed_at: SystemTime) {
-        if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
-            || !account.has_refresh_token()
-            || !matches!(
-                account.credential_state(),
-                CredentialState::Ready | CredentialState::Unknown
-            )
-            || account
-                .next_refresh_at()
-                .is_some_and(|retry_at| retry_at > observed_at)
-        {
+    fn trigger_oauth_refresh(
+        &self,
+        account: &ProviderAccount,
+        observed_at: SystemTime,
+        source: crate::credential::refresh::ImmediateRefreshSource,
+    ) {
+        if !eligible_for_immediate_refresh(account) || is_in_refresh_backoff(account, observed_at) {
+            log_suppressed_refresh_wakeup(account, source);
             return;
         }
         if let Some((refresh, catalog)) = self.oauth_refresh.get() {
-            refresh.spawn_immediate_refresh(account.id().clone(), catalog.clone());
+            refresh.spawn_immediate_refresh(account.id().clone(), catalog.clone(), source);
+        }
+    }
+
+    async fn confirm_already_expired_for_wakeup(
+        &self,
+        account: &ProviderAccount,
+        observed_at: SystemTime,
+    ) -> Result<Option<(ProviderAccount, SystemTime)>, gateway_core::error::StoreError> {
+        let Some(latest) = self.store.get_account(account.id()).await? else {
+            return Ok(None);
+        };
+        let check_at = SystemTime::now().max(observed_at);
+        if latest.revision() == account.revision()
+            && eligible_for_immediate_refresh(&latest)
+            && latest
+                .access_token_expires_at()
+                .is_some_and(|expires_at| expires_at <= check_at)
+            && !is_in_refresh_backoff(&latest, check_at)
+        {
+            Ok(Some((latest, check_at)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -153,26 +202,51 @@ impl CodexCredentialQuotaService {
         let Some(account) = self.store.get_account(account_id).await? else {
             return Ok(false);
         };
-        if account.provider().as_str() != "openai"
-            || account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
-            || !account.has_refresh_token()
-            || account.revision() != expected_revision
-            || !matches!(
-                account.credential_state(),
-                CredentialState::Ready | CredentialState::Unknown
-            )
-        {
+        if !eligible_for_immediate_refresh(&account) || account.revision() != expected_revision {
             return Ok(false);
         }
         let observed_at = SystemTime::now();
+        let source = crate::credential::refresh::ImmediateRefreshSource::PluginReport;
+        if is_in_refresh_backoff(&account, observed_at) {
+            log_suppressed_refresh_wakeup(&account, source);
+            return Ok(false);
+        }
         let expired = self
             .store
             .expire_access_token(&account, observed_at)
             .await?;
         if expired {
-            self.trigger_oauth_refresh(&account, observed_at);
+            let target_path = reqwest::Url::parse(target_url)
+                .ok()
+                .map(|url| url.path().to_owned());
+            tracing::info!(
+                account_id = %account.id(),
+                credential_revision = account.revision().get(),
+                trigger_source = source.as_str(),
+                target_path = ?target_path,
+                "OpenAI plugin reported authoritative 401; expired access token for refresh wake-up"
+            );
+            self.trigger_oauth_refresh(&account, observed_at, source);
+            return Ok(true);
         }
-        Ok(expired)
+        if let Some((latest, check_at)) = self
+            .confirm_already_expired_for_wakeup(&account, observed_at)
+            .await?
+        {
+            let target_path = reqwest::Url::parse(target_url)
+                .ok()
+                .map(|url| url.path().to_owned());
+            tracing::info!(
+                account_id = %latest.id(),
+                credential_revision = latest.revision().get(),
+                trigger_source = source.as_str(),
+                target_path = ?target_path,
+                "OpenAI plugin reported authoritative 401; access token already expired, waking immediate refresh"
+            );
+            self.trigger_oauth_refresh(&latest, check_at, source);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// 注入首查随机延迟采样器（测试用确定性节奏）；生产默认均匀
@@ -432,15 +506,58 @@ impl CodexCredentialQuotaService {
                             }
                         }
                         Some(QuotaEndpointFailure::AccessTokenRevoked) => {
-                            match self.store.expire_access_token(&account, observed_at).await {
-                                Ok(true) => {
-                                    summary.revoked += 1;
-                                    self.trigger_oauth_refresh(&account, observed_at);
-                                }
-                                Ok(false) => summary.stale += 1,
-                                Err(error) => {
-                                    summary.transient += 1;
-                                    tracing::warn!(account_id = %account.id(), %error, "OpenAI access token expiry write failed");
+                            let source =
+                                crate::credential::refresh::ImmediateRefreshSource::QuotaPoll;
+                            if is_in_refresh_backoff(&account, observed_at) {
+                                summary.stale += 1;
+                                log_suppressed_refresh_wakeup(&account, source);
+                            } else {
+                                match self.store.expire_access_token(&account, observed_at).await {
+                                    Ok(true) => {
+                                        summary.revoked += 1;
+                                        tracing::info!(
+                                            account_id = %account.id(),
+                                            credential_revision = account.revision().get(),
+                                            trigger_source = source.as_str(),
+                                            "OpenAI quota poll returned 401 token_revoked; expired access token for refresh wake-up"
+                                        );
+                                        self.trigger_oauth_refresh(&account, observed_at, source);
+                                    }
+                                    Ok(false) => {
+                                        match self
+                                            .confirm_already_expired_for_wakeup(
+                                                &account,
+                                                observed_at,
+                                            )
+                                            .await
+                                        {
+                                            Ok(Some((latest, check_at))) => {
+                                                summary.stale += 1;
+                                                tracing::info!(
+                                                    account_id = %latest.id(),
+                                                    credential_revision = latest.revision().get(),
+                                                    trigger_source = source.as_str(),
+                                                    "OpenAI quota poll returned 401 token_revoked; access token already expired, waking immediate refresh"
+                                                );
+                                                self.trigger_oauth_refresh(
+                                                    &latest, check_at, source,
+                                                );
+                                            }
+                                            Ok(None) => summary.stale += 1,
+                                            Err(error) => {
+                                                summary.transient += 1;
+                                                tracing::warn!(
+                                                    account_id = %account.id(),
+                                                    %error,
+                                                    "OpenAI quota poll failed to reload account after idempotent access token expiry"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        summary.transient += 1;
+                                        tracing::warn!(account_id = %account.id(), %error, "OpenAI access token expiry write failed");
+                                    }
                                 }
                             }
                         }
@@ -617,12 +734,32 @@ impl CodexCredentialQuotaService {
                         .await?;
                     }
                     Some(QuotaEndpointFailure::AccessTokenRevoked) => {
-                        if self
+                        let source = crate::credential::refresh::ImmediateRefreshSource::QuotaRead;
+                        if is_in_refresh_backoff(&account, observed_at) {
+                            log_suppressed_refresh_wakeup(&account, source);
+                        } else if self
                             .store
                             .expire_access_token(&account, observed_at)
                             .await?
                         {
-                            self.trigger_oauth_refresh(&account, observed_at);
+                            tracing::info!(
+                                account_id = %account.id(),
+                                credential_revision = account.revision().get(),
+                                trigger_source = source.as_str(),
+                                "OpenAI quota read returned 401 token_revoked; expired access token for refresh wake-up"
+                            );
+                            self.trigger_oauth_refresh(&account, observed_at, source);
+                        } else if let Some((latest, check_at)) = self
+                            .confirm_already_expired_for_wakeup(&account, observed_at)
+                            .await?
+                        {
+                            tracing::info!(
+                                account_id = %latest.id(),
+                                credential_revision = latest.revision().get(),
+                                trigger_source = source.as_str(),
+                                "OpenAI quota read returned 401 token_revoked; access token already expired, waking immediate refresh"
+                            );
+                            self.trigger_oauth_refresh(&latest, check_at, source);
                         }
                     }
                     Some(QuotaEndpointFailure::Credential { state, reason }) => {

@@ -371,6 +371,8 @@ impl CodexCredentialSelector {
                 .record_rejection(account.id(), account.revision(), now);
             tracing::info!(
                 account_id = %account.id(),
+                credential_revision = account.revision().get(),
+                trigger_source = crate::credential::refresh::ImmediateRefreshSource::ModelRequest.as_str(),
                 "OpenAI access token rejected before expiry; deferring to OAuth refresh"
             );
             return Ok(CredentialExpiryAction::TriggerRefresh);
@@ -380,6 +382,8 @@ impl CodexCredentialSelector {
         let state = if retain_for_refresh {
             tracing::info!(
                 account_id = %account.id(),
+                credential_revision = account.revision().get(),
+                trigger_source = crate::credential::refresh::ImmediateRefreshSource::ModelRequest.as_str(),
                 access_token_expires_at = ?expires_at
                     .map(chrono::DateTime::<chrono::Utc>::from),
                 recovery_deadline = ?refresh_recovery_deadline(expires_at)
@@ -411,7 +415,11 @@ impl CodexCredentialSelector {
 
     fn trigger_oauth_refresh(&self, account_id: ProviderAccountId) {
         if let Some(refresh) = self.oauth_refresh.as_ref() {
-            refresh.spawn_immediate_refresh(account_id, Some(std::sync::Arc::clone(&self.catalog)));
+            refresh.spawn_immediate_refresh(
+                account_id,
+                Some(std::sync::Arc::clone(&self.catalog)),
+                crate::credential::refresh::ImmediateRefreshSource::ModelRequest,
+            );
         }
     }
 
