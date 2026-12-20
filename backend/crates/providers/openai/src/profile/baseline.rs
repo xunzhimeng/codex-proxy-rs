@@ -116,23 +116,3 @@ pub(super) const LINUX_ARTIFACTS: [DesktopArtifact; 2] = [
         etag: "\"0x8DF58B03C18E8C6\"",
     },
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_release_tracks_0_179_0_without_modifying_desktop_baselines() {
-        assert_eq!(CLI_RELEASE.version, "0.179.0");
-        assert_eq!(CLI_RELEASE.verified_at_millis, 1_797_548_826_769);
-        assert_eq!(
-            CLI_RELEASE
-                .verified_at()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "2026-12-17T23:07:06.769Z"
-        );
-        assert_eq!(MACOS_RELEASE.core.version, "0.177.4");
-        assert_eq!(WINDOWS_RELEASE.core.version, "0.177.4");
-        assert_eq!(LINUX_RELEASE.core.version, "0.177.4");
-    }
-}

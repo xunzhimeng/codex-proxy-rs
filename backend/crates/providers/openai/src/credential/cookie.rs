@@ -14,9 +14,12 @@ const MAX_SET_COOKIE_HEADERS: usize = 32;
 const MAX_SET_COOKIE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_SET_COOKIE_TOTAL_BYTES: usize = 64 * 1024;
 pub(super) const MAX_COOKIE_HEADER_BYTES: usize = 16 * 1024;
+#[doc(hidden)]
+pub const MAX_COOKIE_HEADER_BYTES_FOR_TEST: usize = MAX_COOKIE_HEADER_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CookieHeaderError {
+#[doc(hidden)]
+pub enum CookieHeaderError {
     InvalidCookie,
     TooLarge,
 }
@@ -58,7 +61,8 @@ fn build_cookie_header_from_iter<'a>(
 
 /// 按官方域名、协议、路径与过期时间过滤后构造后台辅助请求的 Cookie 头；
 /// 遇到非法或超长 Cookie 显式告警并跳过回放，避免后台轮询泄露或静默吞错
-pub(in crate::credential) fn replay_cookie_header(
+#[doc(hidden)]
+pub fn replay_cookie_header(
     cookies: &[RuntimeCodexCookie],
     target_url: &str,
 ) -> Option<SecretString> {
@@ -405,80 +409,4 @@ pub(super) fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool
         || request_path
             .strip_prefix(cookie_path)
             .is_some_and(|suffix| cookie_path.ends_with('/') || suffix.starts_with('/'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn runtime_cookie(
-        name: &str,
-        value: &str,
-        domain: &str,
-        secure: bool,
-        expires_at: Option<DateTime<Utc>>,
-    ) -> RuntimeCodexCookie {
-        RuntimeCodexCookie {
-            name: name.to_owned(),
-            value: SecretString::from(value.to_owned()),
-            domain: domain.to_owned(),
-            path: "/".to_owned(),
-            host_only: false,
-            secure,
-            expires_at,
-        }
-    }
-
-    #[test]
-    fn replay_cookie_header_filters_expired_insecure_and_foreign_urls() {
-        let future = Some(Utc::now() + TimeDelta::hours(1));
-        let past = Some(Utc::now() - TimeDelta::seconds(5));
-        let cookies = vec![
-            runtime_cookie("oai-did", "did-ok", "chatgpt.com", true, future),
-            runtime_cookie("cf_clearance", "cf-expired", "chatgpt.com", true, past),
-            runtime_cookie("__cf_bm", "bm-http", "chatgpt.com", true, future),
-        ];
-
-        let official =
-            replay_cookie_header(&cookies, "https://chatgpt.com/backend-api/codex/models")
-                .expect("official HTTPS should replay non-expired cookies");
-        assert_eq!(official.expose_secret(), "oai-did=did-ok; __cf_bm=bm-http");
-
-        assert!(
-            replay_cookie_header(&cookies, "http://chatgpt.com/backend-api/codex/models").is_none(),
-            "secure cookies must not replay over HTTP"
-        );
-        assert!(
-            replay_cookie_header(&cookies, "https://example.com/backend-api/codex/models")
-                .is_none(),
-            "cookies must not replay to foreign hosts"
-        );
-    }
-
-    #[test]
-    fn replay_cookie_header_omits_invalid_and_oversized_cookies() {
-        let invalid = vec![runtime_cookie(
-            "oai-did",
-            "bad;value",
-            "chatgpt.com",
-            true,
-            None,
-        )];
-        assert!(
-            replay_cookie_header(&invalid, "https://chatgpt.com/backend-api/wham/usage").is_none()
-        );
-
-        let oversized_val = "a".repeat(MAX_COOKIE_HEADER_BYTES + 1);
-        let oversized = vec![runtime_cookie(
-            "cf_clearance",
-            &oversized_val,
-            "chatgpt.com",
-            true,
-            None,
-        )];
-        assert!(
-            replay_cookie_header(&oversized, "https://chatgpt.com/backend-api/wham/usage")
-                .is_none()
-        );
-    }
 }

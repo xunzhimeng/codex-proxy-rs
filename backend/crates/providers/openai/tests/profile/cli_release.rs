@@ -317,3 +317,31 @@ async fn cli_partial_cache_failure_retries_the_same_release_without_republishing
             .all(|(_, count)| *count == 1)
     );
 }
+
+#[test]
+fn cli_release_tracks_0_179_0_without_modifying_desktop_baselines() {
+    use provider_openai::profile::selection::{ClientKind, ClientPlatform};
+    use provider_openai::profile::{CodexWireProfile, CodexWireProfileState};
+
+    let state = CodexWireProfileState::new(CodexWireProfile::default());
+    let cli = state
+        .client_release(ClientKind::Cli, ClientPlatform::Macos, "arm64")
+        .expect("seeded CLI release");
+    assert_eq!(cli.codex_version, "0.179.0");
+    assert_eq!(
+        cli.verified_at
+            .expect("verified_at")
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "2026-12-17T23:07:06.769Z"
+    );
+    assert_eq!(CodexWireProfile::default().codex_version, "0.177.4");
+    for platform in [ClientPlatform::Windows, ClientPlatform::Linux] {
+        assert_eq!(
+            state
+                .client_release(ClientKind::Desktop, platform, "x86_64")
+                .expect("seeded desktop release")
+                .codex_version,
+            "0.177.4"
+        );
+    }
+}

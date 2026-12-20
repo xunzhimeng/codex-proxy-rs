@@ -12,7 +12,8 @@ use uuid::Uuid;
 const ROUTING_COOKIE_NAMES: [&str; 2] = ["__oailb", "__cflb"];
 
 #[derive(Clone)]
-pub(crate) struct ChatGptRoutingAffinity {
+#[doc(hidden)]
+pub struct ChatGptRoutingAffinity {
     id: Uuid,
     url: Url,
     jar: Arc<Jar>,
@@ -27,7 +28,7 @@ impl fmt::Debug for ChatGptRoutingAffinity {
 }
 
 impl ChatGptRoutingAffinity {
-    pub(crate) fn from_response(endpoint: &str, headers: &HeaderMap) -> Option<Self> {
+    pub fn from_response(endpoint: &str, headers: &HeaderMap) -> Option<Self> {
         let url = cookie_url(endpoint)?;
         let mut cookies = Vec::with_capacity(2);
         for name in ROUTING_COOKIE_NAMES {
@@ -60,7 +61,7 @@ impl ChatGptRoutingAffinity {
         self.id
     }
 
-    pub(crate) fn apply(&self, endpoint: &str, headers: &mut HeaderMap) {
+    pub fn apply(&self, endpoint: &str, headers: &mut HeaderMap) {
         let Some(url) = cookie_url(endpoint) else {
             return;
         };

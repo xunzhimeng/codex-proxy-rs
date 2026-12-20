@@ -812,7 +812,8 @@ impl CodexBackendClient {
     }
 
     /// 解析当前请求生效的 HTTP/SSE 空闲超时（显式配置 > 连接池 `stream_idle_timeout_ms` > 默认 300 秒）
-    pub(in crate::transport) fn effective_http_stream_idle_timeout(&self) -> Duration {
+    #[doc(hidden)]
+    pub fn effective_http_stream_idle_timeout(&self) -> Duration {
         self.stream_idle_timeout
             .filter(|timeout| !timeout.is_zero())
             .or_else(|| {
@@ -1330,89 +1331,5 @@ pub(in crate::transport) fn websocket_origin_key(base_url: &str) -> String {
     match custom_ca_env_cache_key() {
         Some(tls_profile) => format!("{origin}\0{tls_profile}"),
         None => origin,
-    }
-}
-
-#[cfg(test)]
-mod stream_idle_timeout_tests {
-    use super::*;
-    use crate::transport::websocket::CodexWebSocketPoolConfig;
-    use tokio::io::AsyncWriteExt;
-
-    fn test_client() -> CodexBackendClient {
-        CodexBackendClient::new(
-            Client::new(),
-            "https://chatgpt.com/backend-api/codex",
-            CodexWireProfileState::new(crate::profile::CodexWireProfile::default()),
-        )
-    }
-
-    #[test]
-    fn http_stream_idle_timeout_inherits_pool_setting_and_allows_explicit_override() {
-        let base = test_client();
-        assert_eq!(
-            base.effective_http_stream_idle_timeout(),
-            UPSTREAM_STREAM_IDLE_TIMEOUT
-        );
-
-        let pool = Arc::new(CodexWebSocketPool::with_config(CodexWebSocketPoolConfig {
-            maintenance_interval: None,
-            stream_idle_timeout: Some(Duration::from_secs(900)),
-            ..CodexWebSocketPoolConfig::default()
-        }));
-        let with_pool = base.with_websocket_pool(pool);
-        assert_eq!(
-            with_pool.effective_http_stream_idle_timeout(),
-            Duration::from_secs(900)
-        );
-
-        let overridden = with_pool
-            .clone()
-            .with_stream_idle_timeout(Some(Duration::from_secs(1200)));
-        assert_eq!(
-            overridden.effective_http_stream_idle_timeout(),
-            Duration::from_secs(1200)
-        );
-
-        // Zero explicit timeout falls back cleanly instead of timing out immediately.
-        let zero_override = with_pool.with_stream_idle_timeout(Some(Duration::ZERO));
-        assert_eq!(
-            zero_override.effective_http_stream_idle_timeout(),
-            Duration::from_secs(900)
-        );
-    }
-
-    #[tokio::test]
-    async fn http_sse_stream_enforces_configured_idle_timeout() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
-                )
-                .await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-
-        let response = Client::new()
-            .get(format!("http://{addr}/responses"))
-            .send()
-            .await
-            .unwrap();
-        let custom_timeout = Duration::from_millis(80);
-        let mut stream = super::super::stream::http_sse_stream(
-            response,
-            gateway_core::diagnostics::TraceContext::new("test-idle-timeout"),
-            None,
-            custom_timeout,
-        );
-        let err = stream.next().await.expect("timeout item").unwrap_err();
-        assert!(
-            matches!(err, CodexClientError::StreamIdleTimeout { timeout } if timeout == custom_timeout),
-            "unexpected error: {err:?}"
-        );
-        server.abort();
     }
 }

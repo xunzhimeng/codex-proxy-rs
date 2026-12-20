@@ -53,9 +53,11 @@ pub use codec::{
     CodexRuntimeCredential,
 };
 pub(crate) use cookie::build_cookie_header as build_cookie_header_checked;
-pub(in crate::credential) use cookie::replay_cookie_header;
 pub use cookie::{CodexCookiePolicy, CookiePolicyError};
-pub(crate) use infra_cookies::InfraCookiePool;
+#[doc(hidden)]
+pub use cookie::{MAX_COOKIE_HEADER_BYTES_FOR_TEST, replay_cookie_header};
+#[doc(hidden)]
+pub use infra_cookies::InfraCookiePool;
 pub use oauth::{
     CodexOAuthAdmin, CodexOAuthAdminError, CodexOAuthAdminService, CodexOAuthAuthorizationStarted,
     CodexOAuthPendingClaimOutcome, CodexOAuthPendingStore, CodexOAuthPendingStoreError,

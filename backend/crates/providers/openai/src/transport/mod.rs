@@ -16,6 +16,8 @@ pub mod protocol;
 pub mod request;
 pub mod reset_credits;
 pub(crate) mod response_meta;
+#[doc(hidden)]
+pub use routing_affinity::ChatGptRoutingAffinity;
 pub(crate) mod routing_affinity;
 pub(crate) mod session;
 pub mod subscription;

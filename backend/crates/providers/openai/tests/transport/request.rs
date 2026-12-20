@@ -847,3 +847,62 @@ fn observability_semantics_should_use_the_transparent_openai_payload() {
     assert_eq!(semantics.reasoning_preset, Some("ultra"));
     assert!(semantics.compact);
 }
+
+#[test]
+fn scope_request_to_account_sets_effective_originator_in_client_metadata() {
+    use gateway_protocol::openai::CodexGuardianRole;
+    use provider_openai::transport::protocol::responses::CodexResponsesRequest;
+    use provider_openai::transport::request::{RequestAccountScope, scope_request_to_account};
+
+    let mut req = CodexResponsesRequest::from_body(Map::from_iter([(
+        "model".to_owned(),
+        Value::String("gpt-5.4".to_owned()),
+    )]));
+    scope_request_to_account(
+        &mut req,
+        "install-1",
+        Some("codex_cli_rs"),
+        RequestAccountScope::Same,
+        None,
+    );
+    assert_eq!(
+        req.client_metadata().and_then(|v| v.get("originator")),
+        Some(&Value::String("codex_cli_rs".to_owned()))
+    );
+    assert_eq!(
+        req.client_metadata()
+            .and_then(|v| v.get("x-codex-installation-id")),
+        Some(&Value::String("install-1".to_owned()))
+    );
+
+    let mut passthrough_req = CodexResponsesRequest::from_body(Map::from_iter([(
+        "model".to_owned(),
+        Value::String("gpt-5.4".to_owned()),
+    )]));
+    scope_request_to_account(
+        &mut passthrough_req,
+        "install-1",
+        None,
+        RequestAccountScope::Same,
+        None,
+    );
+    assert!(
+        passthrough_req
+            .client_metadata()
+            .and_then(|v| v.get("originator"))
+            .is_none()
+    );
+
+    let mut sampler_req = CodexResponsesRequest::from_body(Map::from_iter([(
+        "model".to_owned(),
+        Value::String("gpt-5.4".to_owned()),
+    )]));
+    scope_request_to_account(
+        &mut sampler_req,
+        "install-1",
+        Some("Codex Desktop"),
+        RequestAccountScope::Same,
+        Some(CodexGuardianRole::Classifier),
+    );
+    assert!(sampler_req.client_metadata().is_none());
+}
