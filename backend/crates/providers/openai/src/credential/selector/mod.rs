@@ -85,14 +85,18 @@ impl EgressActivityState {
         }
     }
 
+    pub(super) fn has_other_active(&self, excluded: &ProviderAccountId) -> bool {
+        self.active
+            .iter()
+            .any(|(id, count)| *count > 0 && id != excluded)
+    }
+
     pub(super) fn has_other_active_or_recent(
         &self,
         excluded: &ProviderAccountId,
         now: Instant,
     ) -> bool {
-        self.active
-            .iter()
-            .any(|(id, count)| *count > 0 && id != excluded)
+        self.has_other_active(excluded)
             || self.recent.iter().any(|(id, ts)| {
                 id != excluded && now.saturating_duration_since(*ts) < EGRESS_ACTIVITY_RECENT_WINDOW
             })
@@ -146,6 +150,7 @@ pub struct CodexCredentialSelector {
     active_egress: Arc<Mutex<lru::LruCache<(String, u16), EgressActivityState>>>,
     session_auth_failures: Mutex<lru::LruCache<ProviderSessionAffinityKey, SessionAuthFailure>>,
     next_session_auth_failure_generation: AtomicU64,
+    infra_cookies: Arc<super::InfraCookiePool>,
     oauth_refresh: Option<Arc<CodexCredentialRefreshService>>,
 }
 
@@ -210,8 +215,35 @@ impl CodexCredentialSelector {
                     .expect("positive capacity"),
             )),
             next_session_auth_failure_generation: AtomicU64::new(1),
+            infra_cookies: Arc::new(super::InfraCookiePool::default()),
             oauth_refresh: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_infra_cookies(mut self, infra_cookies: Arc<super::InfraCookiePool>) -> Self {
+        self.infra_cookies = infra_cookies;
+        self
+    }
+
+    pub(crate) fn capture_infra_cookies(
+        &self,
+        account: &gateway_core::account::ProviderAccount,
+        response_origin: &url::Url,
+        headers: &[String],
+    ) {
+        self.infra_cookies
+            .capture(account, response_origin, headers);
+    }
+
+    pub(crate) fn merge_outbound_cookie_header(
+        &self,
+        account: &gateway_core::account::ProviderAccount,
+        target_url: &url::Url,
+        persistent: Option<secrecy::SecretString>,
+    ) -> Result<Option<secrecy::SecretString>, super::cookie::CookieHeaderError> {
+        self.infra_cookies
+            .merge_cookie_header(persistent, account, target_url)
     }
 
     /// 挂载 401 后即时非阻塞 OAuth 刷新唤醒服务（受刷新租约与单账号在途去重保护）

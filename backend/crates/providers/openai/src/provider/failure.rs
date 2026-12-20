@@ -467,34 +467,36 @@ pub(super) async fn apply_failure(
     if failure.capture_response_cookies
         && !failure.http_unauthorized
         && !failure.set_cookie_headers.is_empty()
-        && let Err(error) = context
-            .selector
-            .capture_response_cookies(
-                account,
-                failure
-                    .response_origin
-                    .as_ref()
-                    .unwrap_or(context.response_origin),
-                &failure.set_cookie_headers,
-            )
-            .await
     {
-        match error {
-            // 失败响应同样受版本保护，不能重放旧 Cookie 覆盖较新的凭据
-            CredentialSelectionError::RevisionConflict(_) => {
-                tracing::debug!(
-                    account_id = %account.id(),
-                    credential_revision = account.revision().get(),
-                    "Skipped OpenAI response cookies after credential revision changed"
-                );
-            }
-            error => {
-                tracing::warn!(
-                    account_id = %account.id(),
-                    credential_revision = account.revision().get(),
-                    error = %error,
-                    "Failed to persist OpenAI response cookies"
-                );
+        let origin = failure
+            .response_origin
+            .as_ref()
+            .unwrap_or(context.response_origin);
+        context
+            .selector
+            .capture_infra_cookies(account, origin, &failure.set_cookie_headers);
+        if let Err(error) = context
+            .selector
+            .capture_response_cookies(account, origin, &failure.set_cookie_headers)
+            .await
+        {
+            match error {
+                // 失败响应同样受版本保护，不能重放旧 Cookie 覆盖较新的凭据
+                CredentialSelectionError::RevisionConflict(_) => {
+                    tracing::debug!(
+                        account_id = %account.id(),
+                        credential_revision = account.revision().get(),
+                        "Skipped OpenAI response cookies after credential revision changed"
+                    );
+                }
+                error => {
+                    tracing::warn!(
+                        account_id = %account.id(),
+                        credential_revision = account.revision().get(),
+                        error = %error,
+                        "Failed to persist OpenAI response cookies"
+                    );
+                }
             }
         }
     }

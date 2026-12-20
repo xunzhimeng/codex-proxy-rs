@@ -17,6 +17,15 @@ pub const MAX_CODEX_USAGE_BODY_BYTES: usize = 1024 * 1024;
 impl CodexBackendClient {
     /// 获取 Codex usage JSON
     pub async fn fetch_usage(&self, context: CodexRequestContext<'_>) -> CodexClientResult<Value> {
+        let (value, _, _) = self.fetch_usage_with_cookies(context).await?;
+        Ok(value)
+    }
+
+    /// 获取 Codex usage JSON 及响应 origin / `Set-Cookie` 头，供按账号隔离的内存基础设施 Cookie 池更新
+    pub(crate) async fn fetch_usage_with_cookies(
+        &self,
+        context: CodexRequestContext<'_>,
+    ) -> CodexClientResult<(Value, Option<url::Url>, Vec<String>)> {
         let headers = self.account_request_headers(context)?;
         let request = |base_url| {
             self.client
@@ -27,7 +36,10 @@ impl CodexBackendClient {
             .send_account_request(request(&self.base_url), request(&self.official_base_url))
             .await?;
         let status = response.status();
-        let diagnostics = response_meta::diagnostics(Some(status.as_u16()), response.headers());
+        let response_origin = response.url().clone();
+        let set_cookie_headers = response_meta::set_cookie_headers(response.headers());
+        let diagnostics = response_meta::diagnostics(Some(status.as_u16()), response.headers())
+            .with_response_origin(Some(response_origin.clone()));
         let retry_after_seconds = retry_after_seconds(response.headers(), None);
         let body = read_capped_response_body(response, MAX_CODEX_USAGE_BODY_BYTES).await?;
         if body.limit_exceeded() {
@@ -41,7 +53,7 @@ impl CodexBackendClient {
                 body: "upstream usage response exceeded the body limit".to_owned(),
                 client_response: None,
                 diagnostics: Box::new(diagnostics),
-                set_cookie_headers: Vec::new(),
+                set_cookie_headers,
                 rate_limit_headers: Vec::new(),
                 transport: super::client::CodexBackendTransport::HttpSse,
                 transport_metrics: Box::default(),
@@ -58,7 +70,7 @@ impl CodexBackendClient {
                 body,
                 client_response: None,
                 diagnostics: Box::new(diagnostics),
-                set_cookie_headers: Vec::new(),
+                set_cookie_headers,
                 rate_limit_headers: Vec::new(),
                 transport: super::client::CodexBackendTransport::HttpSse,
                 transport_metrics: Box::default(),
@@ -67,14 +79,16 @@ impl CodexBackendClient {
         }
 
         match serde_json::from_str::<Value>(&body) {
-            Ok(parsed) if is_usage_response(&parsed) => Ok(parsed),
+            Ok(parsed) if is_usage_response(&parsed) => {
+                Ok((parsed, Some(response_origin), set_cookie_headers))
+            }
             _ => Err(CodexClientError::Upstream {
                 status: StatusCode::BAD_GATEWAY,
                 retry_after_seconds: None,
                 body: format!("invalid usage response: {}", truncate_for_error(&body)),
                 client_response: None,
                 diagnostics: Box::new(diagnostics),
-                set_cookie_headers: Vec::new(),
+                set_cookie_headers,
                 rate_limit_headers: Vec::new(),
                 transport: super::client::CodexBackendTransport::HttpSse,
                 transport_metrics: Box::default(),

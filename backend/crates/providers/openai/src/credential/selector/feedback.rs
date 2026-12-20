@@ -241,6 +241,7 @@ impl CodexCredentialSelector {
             }
             // Cloudflare 挑战：内存退避表（记录风险计数），不写账号事实
             CodexAccountFailure::CloudflareChallenge { retry_after } => {
+                self.infra_cookies.clear_account(account.id());
                 let delay = self
                     .feedback()
                     .challenge_delay(account.id(), now, retry_after);
@@ -252,6 +253,7 @@ impl CodexCredentialSelector {
             }
             // Cloudflare 路径被封：连续超阈值才置 Invalid；否则内存退避
             CodexAccountFailure::CloudflarePathBlocked => {
+                self.infra_cookies.clear_account(account.id());
                 if self.feedback().path_block_reached_limit(account.id(), now) {
                     self.apply_credential_state(
                         account,
@@ -598,6 +600,7 @@ impl CodexCredentialSelector {
                     rejected: headers.len(),
                 });
             };
+            let before = cookies.clone();
             for input in parsed.inputs {
                 let scope = self.cookie_policy.validate_capture(
                     &input.response_origin,
@@ -621,6 +624,12 @@ impl CodexCredentialSelector {
                         expires_at: input.expires_at,
                     });
                 }
+            }
+            if cookies_materially_equal(&before, cookies) {
+                return Ok(CodexCookieCaptureOutcome {
+                    credential_revision: None,
+                    rejected: parsed.rejected,
+                });
             }
             let revision = self.persist_cookie_data(data).await?;
             Ok(CodexCookieCaptureOutcome {
@@ -686,10 +695,11 @@ impl CodexCredentialSelector {
             if cookies.is_empty() {
                 return Ok(());
             }
+            let before = cookies.clone();
             match recovery {
                 CookieRecovery::ExpireAt(expires_at) => {
                     let expires_at = chrono::DateTime::<chrono::Utc>::from(expires_at);
-                    for cookie in cookies {
+                    for cookie in cookies.iter_mut() {
                         cookie.expires_at = Some(
                             cookie
                                 .expires_at
@@ -699,6 +709,9 @@ impl CodexCredentialSelector {
                 }
                 CookieRecovery::Clear => cookies.clear(),
             }
+            if cookies_materially_equal(&before, cookies) {
+                return Ok(());
+            }
             self.persist_cookie_data(data).await?;
             Ok(())
         }
@@ -706,6 +719,39 @@ impl CodexCredentialSelector {
         release_credential_mutation_guard(account.id(), guard, "apply_cookie_recovery").await;
         result
     }
+}
+
+fn cookie_identity_key(
+    cookie: &CodexCookie,
+) -> (
+    &str,
+    &str,
+    &str,
+    bool,
+    bool,
+    &str,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    (
+        cookie.name.as_str(),
+        cookie.domain.as_str(),
+        cookie.path.as_str(),
+        cookie.host_only,
+        cookie.secure,
+        cookie.value.as_str(),
+        cookie.expires_at,
+    )
+}
+
+fn cookies_materially_equal(before: &[CodexCookie], after: &[CodexCookie]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut left: Vec<_> = before.iter().map(cookie_identity_key).collect();
+    let mut right: Vec<_> = after.iter().map(cookie_identity_key).collect();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
 }
 
 async fn release_credential_mutation_guard(

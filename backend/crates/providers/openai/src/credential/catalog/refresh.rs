@@ -88,6 +88,23 @@ impl CodexCredentialCatalogService {
         &self,
         accounts: &[ProviderAccountId],
     ) -> Result<(), CodexCredentialCatalogError> {
+        self.invalidate_accounts_inner(accounts, None).await
+    }
+
+    pub(in crate::credential) async fn invalidate_accounts_for_scan(
+        &self,
+        accounts: &[ProviderAccountId],
+        scan_revision: u64,
+    ) -> Result<(), CodexCredentialCatalogError> {
+        self.invalidate_accounts_inner(accounts, Some(scan_revision))
+            .await
+    }
+
+    async fn invalidate_accounts_inner(
+        &self,
+        accounts: &[ProviderAccountId],
+        origin_scan_revision: Option<u64>,
+    ) -> Result<(), CodexCredentialCatalogError> {
         let ids = accounts.iter().collect::<BTreeSet<_>>();
         let current = self
             .repository
@@ -95,9 +112,26 @@ impl CodexCredentialCatalogService {
             .await
             .inspect_err(|_| self.schedule_refresh())?;
         self.snapshot_after_cookies(&current).await?;
-        let current = current
+        let now = SystemTime::now();
+        let active_by_id: BTreeMap<_, _> = current
             .iter()
-            .filter(|a| eligible_catalog_account(a, SystemTime::now()))
+            .filter(|a| eligible_catalog_account(a, now))
+            .map(|a| (a.id(), a))
+            .collect();
+        // 账号被删除/禁用/失效或更换代理出口时立即清理内存基础设施 Cookie 桶
+        for account_id in accounts {
+            match active_by_id.get(account_id) {
+                Some(account) => {
+                    let egress = account
+                        .outbound_proxy()
+                        .and_then(crate::credential::proxy_egress_key);
+                    self.infra_cookies.retain_egress(account_id, egress);
+                }
+                None => self.infra_cookies.clear_account(account_id),
+            }
+        }
+        let current = active_by_id
+            .into_values()
             .map(|a| (CodexCatalogScope::for_account(a), ()))
             .collect::<BTreeMap<_, _>>();
         let _writer = self
@@ -109,11 +143,23 @@ impl CodexCredentialCatalogService {
                 .cache
                 .write()
                 .map_err(|_| CodexCredentialCatalogError::Cache)?;
-            cache.revision = cache.revision.wrapping_add(1);
+            let previous_revision = cache.revision;
+            let next_revision = previous_revision.wrapping_add(1);
+            cache.revision = next_revision;
+            // 若该失效由当前进行中的 refresh_catalogs() 自身 401 唤醒，
+            // 且此前未夹杂任何外部失效，则推进本轮连续版本记录并标记已失效账号
+            if let Some(scan_rev) = origin_scan_revision
+                && let Some(active) = cache.active_scan_invalidations.as_mut()
+                && active.base_revision == scan_rev
+                && active.latest_revision == previous_revision
+            {
+                active.latest_revision = next_revision;
+                active.accounts.extend(accounts.iter().cloned());
+            }
             cache.refreshes.retain(|scope, _| {
                 !ids.contains(&scope.account_id) || keep_scanned_scope(scope, &current)
             });
-            cache.revision
+            next_revision
         };
         if let Some(snapshot) = self.cached()? {
             let keep = |scope: &CodexCatalogScope| {
@@ -212,15 +258,29 @@ impl CodexCredentialCatalogService {
             .publication
             .lock()
             .map_err(|_| CodexCredentialCatalogError::Cache)?;
-        if self.state_revision()? != revision {
-            return Err(CodexCredentialCatalogError::ConcurrentUpdate);
-        }
+        let (publish_revision, skip_accounts) = {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|_| CodexCredentialCatalogError::Cache)?;
+            let Some((publish_revision, skip)) = cache.effective_scan_revision(revision) else {
+                return Err(CodexCredentialCatalogError::ConcurrentUpdate);
+            };
+            (publish_revision, skip.cloned())
+        };
         let mut entries = self
             .cached()?
             .map(|snapshot| snapshot.entries.clone())
             .unwrap_or_default();
+        let mut merged_any = false;
         for (write, entry) in batch {
             let scope = write.publication_scope()?;
+            if skip_accounts
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&scope.account_id))
+            {
+                continue;
+            }
             if has_newer_entry(&scope, &entries) {
                 continue;
             }
@@ -229,9 +289,13 @@ impl CodexCredentialCatalogService {
                 .is_none_or(|old| old.observed_at < entry.observed_at)
             {
                 entries.insert(scope, Arc::new(entry));
+                merged_any = true;
             }
         }
-        self.publish(revision, entries)
+        if !merged_any && skip_accounts.is_some() {
+            return Ok(());
+        }
+        self.publish(publish_revision, entries)
     }
 
     fn publish(&self, revision: u64, entries: Entries) -> Result<(), CodexCredentialCatalogError> {
@@ -371,24 +435,70 @@ impl CodexCredentialCatalogService {
             return Ok(());
         }
         let client = self.discovery_client().await?;
+        struct ScanGuard<'a> {
+            cache: &'a RwLock<CatalogCacheState>,
+        }
+        impl Drop for ScanGuard<'_> {
+            fn drop(&mut self) {
+                self.cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_scan_invalidations = None;
+            }
+        }
+        let _scan_guard = {
+            let mut cache = self
+                .cache
+                .write()
+                .map_err(|_| CodexCredentialCatalogError::Cache)?;
+            if cache.revision != revision {
+                return Err(CodexCredentialCatalogError::ConcurrentUpdate);
+            }
+            cache.active_scan_invalidations = Some(ActiveScanInvalidations {
+                base_revision: revision,
+                latest_revision: revision,
+                accounts: BTreeSet::new(),
+            });
+            ScanGuard { cache: &self.cache }
+        };
+        // 按出站代理出口分桶：同一出口严格串行并保持 egress_spacing 间隔，
+        // 不同出口并发受 REFRESH_CONCURRENCY 限制且起始时间受 REFRESH_SPACING 节流
+        let mut lanes: BTreeMap<Option<(String, u16)>, Vec<_>> = BTreeMap::new();
+        for item in due {
+            let egress = item
+                .1
+                .outbound_proxy()
+                .and_then(crate::credential::proxy_egress_key);
+            lanes.entry(egress).or_default().push(item);
+        }
         let mut pace = tokio::time::interval(REFRESH_SPACING);
         pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let starts = stream::unfold(pace, |mut clock| async move {
-            clock.tick().await;
-            Some(((), clock))
-        });
-        let fetches = stream::iter(due)
-            .zip(starts)
-            .map(|((scope, account, etag, mode), ())| {
+        let pace = Arc::new(tokio::sync::Mutex::new(pace));
+        let egress_spacing = self.egress_spacing;
+        let fetches = stream::iter(lanes.into_values())
+            .map(|lane| {
                 let client = &client;
-                async move {
-                    let result = self
-                        .fetch_observation(client, &account, &scope, etag, mode)
-                        .await;
-                    (scope, result)
-                }
+                let pace = Arc::clone(&pace);
+                stream::unfold((lane.into_iter(), false), move |(mut items, wait)| {
+                    let pace = Arc::clone(&pace);
+                    async move {
+                        let (scope, account, etag, mode) = items.next()?;
+                        if wait && !egress_spacing.is_zero() {
+                            tokio::time::sleep(egress_spacing).await;
+                        }
+                        {
+                            let mut clock = pace.lock().await;
+                            clock.tick().await;
+                        }
+                        let result = self
+                            .fetch_observation(client, &account, &scope, etag, mode, Some(revision))
+                            .await;
+                        Some(((scope, result), (items, true)))
+                    }
+                })
+                .boxed()
             })
-            .buffer_unordered(REFRESH_CONCURRENCY);
+            .flatten_unordered(Some(REFRESH_CONCURRENCY));
         tokio::pin!(fetches);
         let mut batch = Vec::with_capacity(PUBLICATION_BATCH);
         let mut completed = 0_usize;
@@ -431,8 +541,11 @@ impl CodexCredentialCatalogService {
             .cache
             .write()
             .map_err(|_| CodexCredentialCatalogError::Cache)?;
-        if cache.revision != revision {
+        let Some((_, skip_accounts)) = cache.effective_scan_revision(revision) else {
             return Err(CodexCredentialCatalogError::ConcurrentUpdate);
+        };
+        if skip_accounts.is_some_and(|ids| ids.contains(&scope.account_id)) {
+            return Ok(());
         }
         // 手动刷新可能在后台请求期间发布了新目录，迟到的失败不能恢复旧退避
         if cache

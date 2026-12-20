@@ -69,6 +69,7 @@ fn local_service(
         server.uri(),
         delays,
     )
+    .with_egress_spacing(Duration::ZERO)
 }
 
 #[tokio::test]
@@ -194,6 +195,118 @@ async fn initial_sync_batch_cap_bounds_first_round() {
         "剩余候选在后续轮次补齐"
     );
     assert_eq!(usage_requests(&server).await, 150);
+}
+
+#[tokio::test]
+async fn quota_sync_interleaves_and_staggers_accounts_sharing_outbound_proxy() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn spawn_usage_proxy(
+        label: &'static str,
+        records: Arc<
+            std::sync::Mutex<
+                Vec<(
+                    &'static str,
+                    String,
+                    tokio::time::Instant,
+                    tokio::time::Instant,
+                )>,
+            >,
+        >,
+    ) -> gateway_core::account::OutboundProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::to_vec(&usage_ok()).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let records = Arc::clone(&records);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    let mut account_header = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("chatgpt-account-id")
+                        {
+                            account_header = val.trim().to_owned();
+                        }
+                    }
+                    let started = tokio::time::Instant::now();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let finished = tokio::time::Instant::now();
+                    records
+                        .lock()
+                        .unwrap()
+                        .push((label, account_header, started, finished));
+                    let mut socket = reader.into_inner();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        gateway_core::account::OutboundProxy::parse(&format!("http://127.0.0.1:{}", addr.port()))
+            .unwrap()
+    }
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let proxy_1 = spawn_usage_proxy("p1", Arc::clone(&records)).await;
+    let proxy_2 = spawn_usage_proxy("p2", Arc::clone(&records)).await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for (id, proxy) in [
+        ("acct_q_p1_a", &proxy_1),
+        ("acct_q_p1_b", &proxy_1),
+        ("acct_q_p2_a", &proxy_2),
+        ("acct_q_p2_b", &proxy_2),
+    ] {
+        create_account(&store, id).await;
+        store.set_egress(id, Some(proxy.clone()), None);
+    }
+
+    let service = quota_service_with_initial_delays(
+        &store,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        "http://quota-origin.invalid".to_owned(),
+        zero_delays(),
+    )
+    .with_egress_spacing(Duration::from_millis(160));
+    let summary = service.synchronize().await.expect("quota sync");
+    assert_eq!(summary.updated, 4);
+
+    let captured = records.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert_ne!(
+        captured[0].0, captured[1].0,
+        "consecutive quota fetches should interleave across distinct egresses"
+    );
+    for label in ["p1", "p2"] {
+        let mut lane: Vec<_> = captured.iter().filter(|r| r.0 == label).collect();
+        lane.sort_by_key(|r| r.2);
+        assert_eq!(lane.len(), 2);
+        let gap = lane[1].2.saturating_duration_since(lane[0].3);
+        assert!(
+            gap >= Duration::from_millis(120),
+            "expected quota egress {label} spacing gap >= 120ms, got {gap:?} ({} -> {})",
+            lane[0].1,
+            lane[1].1
+        );
+    }
 }
 
 #[tokio::test]

@@ -4785,3 +4785,237 @@ async fn unavailable_migration_avoids_cross_group_busy_shared_proxy() {
     assert_eq!(fallback.account_id().as_str(), "acct_team_shared");
     drop(plus_lease);
 }
+
+#[tokio::test]
+async fn burst_guard_does_not_push_new_session_back_onto_busy_shared_proxy() {
+    let proxy_shared =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.70:8080").unwrap();
+    let proxy_idle_a =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.71:8080").unwrap();
+    let proxy_idle_b =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.72:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_other", "tok-bg-other");
+    create_account(&store, "acct_first", "tok-bg-a");
+    create_account(&store, "acct_second", "tok-bg-b");
+    store.set_egress("acct_other", Some(proxy_shared.clone()), None);
+    store.set_egress("acct_first", Some(proxy_idle_a), None);
+    store.set_egress("acct_second", Some(proxy_shared), None);
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        let make = |in_flight, recent| gateway_core::account::AccountRuntimeSignals {
+            in_flight,
+            recent_requests: recent,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: Some(10_000),
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        };
+        // acct_first 在空闲出口但达到高 RPM 突发阈值（in_flight=0 避免触发冷启动上限 2）；
+        // acct_second 非突发但所在共享代理正被 acct_other 占用
+        signals.insert(ProviderAccountId::new("acct_first").unwrap(), make(0, 10));
+        signals.insert(ProviderAccountId::new("acct_second").unwrap(), make(0, 0));
+    }
+
+    let selector = selector(&store, leases);
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    // 使用 RoundRobin 以直接验证 guard_new_session_burst 位于 spread_selected_egress 之前的顺序语义，
+    // 排除 Smart 策略下负载分差超过容忍上限的干扰
+    let policy =
+        AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(5).unwrap());
+    let make_attempt = |req_id: &str, key_id: &str, scope: Arc<FrozenAccountScope>| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new(key_id).unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            policy,
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    let other_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt("req_bg_other", "key_group_1", scope_for(&["acct_other"])),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("hold shared proxy");
+
+    // 只有空闲突发 acct_first 和繁忙非突发 acct_second：不得反踩回繁忙共享代理 acct_second
+    let two_way = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_bg_two_way",
+                "key_group_2",
+                scope_for(&["acct_first", "acct_second"]),
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("two-way select");
+    assert_eq!(two_way.account_id().as_str(), "acct_first");
+    drop(two_way);
+
+    // 增加空闲且非突发的 acct_third：必须优先选中兼顾空闲出口与非突发的 acct_third
+    create_account(&store, "acct_third", "tok-bg-c");
+    store.set_egress("acct_third", Some(proxy_idle_b), None);
+    let three_way = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_bg_three_way",
+                "key_group_2",
+                scope_for(&["acct_first", "acct_second", "acct_third"]),
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("three-way select");
+    assert_eq!(three_way.account_id().as_str(), "acct_third");
+    drop(three_way);
+    drop(other_lease);
+}
+
+#[tokio::test]
+async fn ip_spreading_prefers_recent_only_proxy_over_actively_colliding_proxy() {
+    let proxy_active =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.80:8080").unwrap();
+    let proxy_recent =
+        gateway_core::account::OutboundProxy::parse("http://198.51.100.81:8080").unwrap();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_plus_active", "tok-ro-active");
+    create_account(&store, "acct_plus_recent", "tok-ro-recent");
+    create_account(&store, "acct_first", "tok-ro-a");
+    create_account(&store, "acct_second", "tok-ro-b");
+    store.set_egress("acct_plus_active", Some(proxy_active.clone()), None);
+    store.set_egress("acct_plus_recent", Some(proxy_recent.clone()), None);
+    store.set_egress("acct_first", Some(proxy_active), None);
+    store.set_egress("acct_second", Some(proxy_recent), None);
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        let make = |quota| gateway_core::account::AccountRuntimeSignals {
+            in_flight: 0,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: Some(quota),
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        };
+        signals.insert(ProviderAccountId::new("acct_first").unwrap(), make(10_000));
+        signals.insert(ProviderAccountId::new("acct_second").unwrap(), make(9_500));
+    }
+
+    let selector = selector(&store, leases);
+    let url = Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap();
+    let policy = AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap());
+    let make_attempt = |req_id: &str, key_id: &str, scope: Arc<FrozenAccountScope>| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new(key_id).unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            policy,
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // acct_plus_recent 使用后释放（仅在 60s 近期窗口内）；acct_plus_active 持续占用（在途并发）
+    let recent_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_ro_recent",
+                "key_plus",
+                scope_for(&["acct_plus_recent"]),
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("recent lease");
+    drop(recent_lease);
+    let active_lease = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_ro_active",
+                "key_plus",
+                scope_for(&["acct_plus_active"]),
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("active lease");
+
+    // 无完全空闲出口时，必须退让到仅近期活跃的 acct_second 而非并发撞 IP 的 acct_first
+    let selected = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_ro_pick",
+                "key_team",
+                scope_for(&["acct_first", "acct_second"]),
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("pick recent-only");
+    assert_eq!(selected.account_id().as_str(), "acct_second");
+    drop(selected);
+
+    // 停用 acct_second 后仍软回退至 acct_first，不得拒单
+    store
+        .set_enabled(&ProviderAccountId::new("acct_second").unwrap(), false)
+        .await
+        .unwrap();
+    let fallback = selector
+        .select(&SelectCodexCredential {
+            protocol: gateway_protocol::openai::OPENAI_PROTOCOL,
+            upstream_model: "gpt-5.4",
+            request_url: &url,
+            attempt: &make_attempt(
+                "req_ro_fallback",
+                "key_team",
+                scope_for(&["acct_first", "acct_second"]),
+            ),
+            session_affinity_key: None,
+        })
+        .await
+        .expect("soft fallback to active proxy");
+    assert_eq!(fallback.account_id().as_str(), "acct_first");
+    drop(active_lease);
+}

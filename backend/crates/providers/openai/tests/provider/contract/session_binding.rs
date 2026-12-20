@@ -5065,6 +5065,228 @@ async fn overflow_filters_equal_weight_before_global_best_and_handles_concurrenc
 }
 
 #[tokio::test]
+async fn temporary_overflow_spreads_away_from_cross_group_busy_shared_proxy() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let sse_body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ovf_egress\",\"model\":\"gpt-5.4\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ovf_egress\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+    );
+    let spawn_sse_proxy = |hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>| {
+        let sse_body = sse_body.to_owned();
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let sse_body = sse_body.clone();
+                    let hold = hold.clone();
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(socket);
+                        let mut content_length = 0_usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if content_length > 0 {
+                            use tokio::io::AsyncReadExt;
+                            let mut buf = vec![0_u8; content_length];
+                            let _ = reader.read_exact(&mut buf).await;
+                        }
+                        if let Some((started, release)) = hold {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        let mut socket = reader.into_inner();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            sse_body.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(sse_body.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            gateway_core::account::OutboundProxy::parse(&format!(
+                "http://127.0.0.1:{}",
+                addr.port()
+            ))
+            .unwrap()
+        }
+    };
+
+    let plus_started = Arc::new(tokio::sync::Notify::new());
+    let plus_release = Arc::new(tokio::sync::Notify::new());
+    let proxy_primary = spawn_sse_proxy(None).await;
+    let proxy_shared =
+        spawn_sse_proxy(Some((Arc::clone(&plus_started), Arc::clone(&plus_release)))).await;
+    let proxy_idle = spawn_sse_proxy(None).await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in [
+        "acct_plus_active",
+        "acct_subagent_a",
+        "acct_subagent_shared",
+        "acct_subagent_idle",
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(3), AccountWeight::DEFAULT);
+    }
+    store.set_egress("acct_plus_active", Some(proxy_shared.clone()), None);
+    store.set_egress("acct_subagent_a", Some(proxy_primary), None);
+    store.set_egress("acct_subagent_shared", Some(proxy_shared), None);
+    store.set_egress("acct_subagent_idle", Some(proxy_idle), None);
+
+    let make_scope = |ids: &[&str]| {
+        Arc::new(FrozenAccountScope::new(
+            Arc::new(RuntimeAccountDirectory::new(
+                ids.iter()
+                    .map(|id| {
+                        (
+                            ProviderAccountId::new(*id).unwrap(),
+                            RuntimeAccount::new(
+                                ProviderKind::new("openai").unwrap(),
+                                BTreeSet::new(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )),
+            ClientRoutingScope::all_accounts(),
+        ))
+    };
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let primary_id = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let shared_id = ProviderAccountId::new("acct_subagent_shared").unwrap();
+    let idle_id = ProviderAccountId::new("acct_subagent_idle").unwrap();
+    let key = test_root_affinity_key("root-ovf-egress", "key_team");
+    affinity
+        .bind(
+            &ProviderKind::new("openai").unwrap(),
+            &key,
+            &primary_id,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        let make = |in_flight, quota| gateway_core::account::AccountRuntimeSignals {
+            in_flight,
+            recent_requests: 0,
+            last_started_at: None,
+            quota_reset_at: None,
+            shift_usage: None,
+            quota_reset_windows: None,
+            quota_remaining_rank: Some(quota),
+            cooldown: None,
+            failure_rate_basis_points: None,
+            first_output_latency_ms: None,
+        };
+        // 主账号 in_flight=1 触发 Hit 撞号 TemporaryOverflow（未满 3 并发上限，仍留在 candidates 中）；
+        // acct_subagent_shared 分数略高于 acct_subagent_idle 且在分差容忍范围内
+        signals.insert(primary_id.clone(), make(1, 10_000));
+        signals.insert(shared_id.clone(), make(0, 9_800));
+        signals.insert(idle_id.clone(), make(0, 9_500));
+    }
+
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        "http://overflow-origin.invalid".to_owned(),
+        leases,
+    );
+    let make_ctx = |req_id: &str, key_id: &str, scope: Arc<FrozenAccountScope>| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new(key_id).unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(3).unwrap())
+                .with_account_affinity(AccountAffinity::Strict)
+                .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                    max_waiting: 4,
+                    timeout: Duration::from_millis(200),
+                }),
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 另一分组 acct_plus_active 持住共享代理在途连接
+    let plus_task = tokio::spawn({
+        let provider = Arc::clone(&provider);
+        let plus_scope = make_scope(&["acct_plus_active"]);
+        async move {
+            let mut stream = provider
+                .execute(
+                    make_codex_req("root-plus-hold", "child-plus", false, "gpt-5.4", &["auto"]),
+                    make_ctx("req_ovf_plus", "key_plus", plus_scope),
+                )
+                .await
+                .unwrap();
+            while let Some(event) = stream.next().await {
+                event.expect("plus stream event");
+            }
+        }
+    });
+    plus_started.notified().await;
+
+    // 临时溢出必须避开繁忙共享代理 acct_subagent_shared，且不得反跳回未满载的 acct_subagent_a
+    let team_scope = make_scope(&[
+        "acct_subagent_a",
+        "acct_subagent_shared",
+        "acct_subagent_idle",
+    ]);
+    let mut overflow = provider
+        .execute(
+            make_codex_req("root-ovf-egress", "child-ovf", true, "gpt-5.4", &["auto"]),
+            make_ctx("req_ovf_team", "key_team", team_scope),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overflow.metadata().provider_account_id(), &idle_id);
+    while let Some(event) = overflow.next().await {
+        event.expect("overflow event");
+    }
+    plus_release.notify_one();
+    plus_task.await.unwrap();
+    assert_eq!(
+        affinity
+            .load(&ProviderKind::new("openai").unwrap(), &key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&primary_id),
+        "TemporaryOverflow egress spread must leave root binding untouched"
+    );
+}
+
+#[tokio::test]
 async fn temporary_overflow_401_does_not_lock_parent_root_session() {
     use gateway_core::account::{
         AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,

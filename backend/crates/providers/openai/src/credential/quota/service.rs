@@ -105,6 +105,9 @@ impl CodexCredentialQuotaService {
                     INITIAL_QUOTA_SYNC_MAX_START_DELAY,
                 )
             }),
+            egress_spacing: QUOTA_EGRESS_SPACING,
+            last_egress_at: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            infra_cookies: Arc::new(super::super::InfraCookiePool::default()),
             oauth_refresh: OnceLock::new(),
         }
     }
@@ -177,6 +180,21 @@ impl CodexCredentialQuotaService {
     #[doc(hidden)]
     pub fn with_initial_sync_delays(mut self, delays: CodexInitialSyncDelays) -> Self {
         self.initial_sync_delays = delays;
+        self
+    }
+
+    /// 覆盖同出站代理出口的后台额度刷新错峰间隔（供测试注入确定性节奏）
+    #[doc(hidden)]
+    pub fn with_egress_spacing(mut self, spacing: Duration) -> Self {
+        self.egress_spacing = spacing;
+        self
+    }
+
+    pub(crate) fn with_infra_cookies(
+        mut self,
+        infra_cookies: Arc<super::super::InfraCookiePool>,
+    ) -> Self {
+        self.infra_cookies = infra_cookies;
         self
     }
 
@@ -318,7 +336,33 @@ impl CodexCredentialQuotaService {
                 return other.transpose().map(|_| summary);
             }
         };
+        // 按出站代理出口轮转交错排列，避免连续请求打在同一共享代理 IP 上
+        let accounts = interleave_accounts_by_egress(accounts);
         for account in accounts {
+            let egress_key = account
+                .outbound_proxy()
+                .and_then(crate::credential::proxy_egress_key);
+            if !self.egress_spacing.is_zero() {
+                let wait = {
+                    let last = self
+                        .last_egress_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    last.get(&egress_key).and_then(|prev| {
+                        let next_at = *prev + self.egress_spacing;
+                        next_at.checked_duration_since(tokio::time::Instant::now())
+                    })
+                };
+                if let Some(delay) = wait
+                    && !delay.is_zero()
+                    && cancellation
+                        .run_until_cancelled(tokio::time::sleep(delay))
+                        .await
+                        .is_none()
+                {
+                    break;
+                }
+            }
             let observed_at = SystemTime::now();
             // 查询及其重试可以取消，已取得的额度事实继续完成本账号写入
             let Some(usage) = cancellation
@@ -327,6 +371,10 @@ impl CodexCredentialQuotaService {
             else {
                 break;
             };
+            self.last_egress_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(egress_key, tokio::time::Instant::now());
             match usage {
                 Ok(FetchedCodexQuota { account, value }) => {
                     // 单账号解析或落库失败只影响该账号；其余账号继续同步
@@ -741,7 +789,9 @@ impl CodexCredentialQuotaService {
             account: account.clone(),
             credential,
         };
-        let result = fetch_usage_with_5xx_retry(client, &prepared).await;
+        let result =
+            fetch_usage_with_5xx_retry(client, &prepared, &self.base_url, &self.infra_cookies)
+                .await;
         match result {
             Ok(value) => Ok(FetchedCodexQuota {
                 account: prepared.account,
@@ -760,9 +810,37 @@ impl CodexCredentialQuotaService {
     }
 }
 
+fn interleave_accounts_by_egress(accounts: Vec<ProviderAccount>) -> Vec<ProviderAccount> {
+    let mut buckets: BTreeMap<Option<(String, u16)>, std::collections::VecDeque<ProviderAccount>> =
+        BTreeMap::new();
+    for account in accounts {
+        let key = account
+            .outbound_proxy()
+            .and_then(crate::credential::proxy_egress_key);
+        buckets.entry(key).or_default().push_back(account);
+    }
+    let mut ordered =
+        Vec::with_capacity(buckets.values().map(std::collections::VecDeque::len).sum());
+    loop {
+        let mut progressed = false;
+        for queue in buckets.values_mut() {
+            if let Some(account) = queue.pop_front() {
+                ordered.push(account);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    ordered
+}
+
 async fn fetch_usage_once(
     client: &CodexBackendClient,
     prepared: &PreparedCodexRuntimeCredential,
+    base_url: &str,
+    infra_cookies: &super::super::InfraCookiePool,
 ) -> Result<Value, CodexQuotaFetchAttemptError> {
     let authorization = prepared
         .credential
@@ -770,17 +848,70 @@ async fn fetch_usage_once(
         .authorization_header()
         .map_err(|_| CodexQuotaFetchAttemptError::InvalidCredential)?;
     let request_id = format!("quota_{}", Uuid::now_v7().simple());
-    client
+    let target_url = crate::transport::usage_endpoint_url(base_url);
+    let parsed_target = url::Url::parse(&target_url).ok();
+    let persistent_cookie =
+        crate::credential::replay_cookie_header(&prepared.credential.cookies, &target_url);
+    let cookie_header = match parsed_target.as_ref() {
+        Some(url) => match infra_cookies.merge_cookie_header(
+            persistent_cookie.clone(),
+            &prepared.account,
+            url,
+        ) {
+            Ok(merged) => merged,
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %prepared.account.id(),
+                    ?error,
+                    "OpenAI quota infra cookie merge rejected"
+                );
+                persistent_cookie
+            }
+        },
+        None => persistent_cookie,
+    };
+    let installation_id = (!prepared.credential.installation_id.is_empty())
+        .then_some(prepared.credential.installation_id.as_str());
+    let mut context = CodexRequestContext::auxiliary(
+        authorization.expose_secret(),
+        prepared.account.upstream_account_id(),
+        &request_id,
+        installation_id,
+    );
+    context.cookie_header = cookie_header.as_ref().map(ExposeSecret::expose_secret);
+    let fetched = client
         .for_account(&prepared.account)
         .map_err(CodexQuotaFetchAttemptError::Upstream)?
-        .fetch_usage(CodexRequestContext::auxiliary(
-            authorization.expose_secret(),
-            prepared.account.upstream_account_id(),
-            &request_id,
-            None,
-        ))
-        .await
-        .map_err(CodexQuotaFetchAttemptError::Upstream)
+        .fetch_usage_with_cookies(context)
+        .await;
+    match fetched {
+        Ok((value, response_origin, set_cookie_headers)) => {
+            if !set_cookie_headers.is_empty()
+                && let Some(origin) = response_origin.as_ref().or(parsed_target.as_ref())
+            {
+                infra_cookies.capture(&prepared.account, origin, &set_cookie_headers);
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            if let CodexClientError::Upstream {
+                status,
+                set_cookie_headers,
+                diagnostics,
+                ..
+            } = &error
+                && !matches!(status.as_u16(), 401 | 403 | 404)
+                && !set_cookie_headers.is_empty()
+                && let Some(origin) = diagnostics
+                    .response_origin
+                    .as_ref()
+                    .or(parsed_target.as_ref())
+            {
+                infra_cookies.capture(&prepared.account, origin, set_cookie_headers);
+            }
+            Err(CodexQuotaFetchAttemptError::Upstream(error))
+        }
+    }
 }
 
 /// 对 5xx 上游拒绝做有限次指数退避重试（1s/2s），吞掉瞬时抖动
@@ -789,10 +920,12 @@ async fn fetch_usage_once(
 async fn fetch_usage_with_5xx_retry(
     client: &CodexBackendClient,
     prepared: &PreparedCodexRuntimeCredential,
+    base_url: &str,
+    infra_cookies: &super::super::InfraCookiePool,
 ) -> Result<Value, CodexQuotaFetchAttemptError> {
     let mut attempt = 0_u32;
     loop {
-        let result = fetch_usage_once(client, prepared).await;
+        let result = fetch_usage_once(client, prepared, base_url, infra_cookies).await;
         let retryable = match &result {
             Ok(_) => false,
             Err(CodexQuotaFetchAttemptError::Upstream(CodexClientError::Upstream {

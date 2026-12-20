@@ -94,6 +94,8 @@ const INITIAL_QUOTA_SYNC_MAX_START_DELAY: Duration = Duration::from_secs(10 * 60
 // 5xx 上游拒绝的短退避重试预算；指数退避 1s/2s，吞掉瞬时抖动
 const QUOTA_FETCH_5XX_MAX_RETRIES: u32 = 2;
 const QUOTA_FETCH_5XX_BASE_DELAY: Duration = Duration::from_secs(1);
+// 同一出站代理出口的后台 wham/usage 探测至少间隔 1s，避免多账号同秒集中锤同一 IP
+const QUOTA_EGRESS_SPACING: Duration = Duration::from_secs(1);
 const WARMUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WARMUP_STREAM_MAX_BYTES: usize = 256 * 1024;
 
@@ -191,6 +193,9 @@ pub struct CodexCredentialQuotaService {
     reset_consume_locks: ResetCreditLocks,
     /// 首查随机延迟采样器；测试注入固定值获得确定性节奏。
     initial_sync_delays: CodexInitialSyncDelays,
+    egress_spacing: Duration,
+    last_egress_at: Arc<std::sync::Mutex<BTreeMap<Option<(String, u16)>, tokio::time::Instant>>>,
+    infra_cookies: Arc<super::InfraCookiePool>,
     oauth_refresh: OnceLock<(
         Arc<super::refresh::CodexCredentialRefreshService>,
         Option<Arc<super::catalog::CodexCredentialCatalogService>>,

@@ -47,6 +47,8 @@ const CATALOG_FAILURE_BACKOFF_MAX: Duration = Duration::from_hours(1);
 const REFRESH_CONCURRENCY: usize = 32;
 // 同时到期或导入大量账号时也限制起始速率，不能把连接并发上限当作请求速率上限
 const REFRESH_SPACING: Duration = Duration::from_millis(10);
+// 同一出站代理出口串行执行并至少间隔 1s，避免多账号同秒并发锤同一 IP
+const REFRESH_EGRESS_SPACING: Duration = Duration::from_secs(1);
 // 小账号池直接在内存复核，避免为少数账号增加数据库联表
 const MIN_CATALOG_PUSHDOWN: usize = 128;
 const PUBLICATION_BATCH: usize = 128;
@@ -332,6 +334,12 @@ enum CatalogFetchMode {
     Recovery,
 }
 
+struct ActiveScanInvalidations {
+    base_revision: u64,
+    latest_revision: u64,
+    accounts: BTreeSet<ProviderAccountId>,
+}
+
 #[derive(Default)]
 struct CatalogCacheState {
     restored: bool,
@@ -341,6 +349,23 @@ struct CatalogCacheState {
     refreshes: BTreeMap<CodexCatalogScope, AccountCatalogRefresh>,
     pending_writes: BTreeMap<CodexCatalogScope, cookies::PendingWrites>,
     cookie_updates: BTreeMap<CodexCatalogScope, tokio::sync::watch::Receiver<()>>,
+    // 仅记录当前进行中的 refresh_catalogs() 自身 401 触发的局部失效；
+    // 任何外部失效仍破坏 revision 连续性并保持 ConcurrentUpdate 保护
+    active_scan_invalidations: Option<ActiveScanInvalidations>,
+}
+
+impl CatalogCacheState {
+    fn effective_scan_revision(
+        &self,
+        expected: u64,
+    ) -> Option<(u64, Option<&BTreeSet<ProviderAccountId>>)> {
+        if self.revision == expected {
+            return Some((self.revision, None));
+        }
+        let active = self.active_scan_invalidations.as_ref()?;
+        (active.base_revision == expected && active.latest_revision == self.revision)
+            .then_some((self.revision, Some(&active.accounts)))
+    }
 }
 
 #[derive(Clone)]
@@ -357,6 +382,8 @@ pub struct CodexCredentialCatalogService {
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     publication: Arc<std::sync::Mutex<()>>,
     oauth_refresh: Arc<OnceLock<Arc<crate::credential::refresh::CodexCredentialRefreshService>>>,
+    infra_cookies: Arc<crate::credential::InfraCookiePool>,
+    egress_spacing: Duration,
 }
 
 impl CodexCredentialCatalogService {
@@ -381,7 +408,25 @@ impl CodexCredentialCatalogService {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             publication: Default::default(),
             oauth_refresh: Arc::new(OnceLock::new()),
+            infra_cookies: Arc::new(crate::credential::InfraCookiePool::default()),
+            egress_spacing: REFRESH_EGRESS_SPACING,
         }
+    }
+
+    pub(crate) fn with_infra_cookies(
+        mut self,
+        infra_cookies: Arc<crate::credential::InfraCookiePool>,
+    ) -> Self {
+        self.infra_cookies = infra_cookies;
+        self
+    }
+
+    /// 覆盖同出站代理出口的目录刷新错峰间隔（供测试注入确定性节奏）
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_egress_spacing(mut self, spacing: Duration) -> Self {
+        self.egress_spacing = spacing;
+        self
     }
 
     /// 绑定目录查询命中 HTTP 401 后的即时非阻塞 OAuth 刷新唤醒服务
@@ -392,7 +437,12 @@ impl CodexCredentialCatalogService {
         let _ = self.oauth_refresh.set(refresh);
     }
 
-    async fn handle_unauthorized(&self, scope: &CodexCatalogScope, observed_at: SystemTime) {
+    async fn handle_unauthorized(
+        &self,
+        scope: &CodexCatalogScope,
+        observed_at: SystemTime,
+        scan_revision: Option<u64>,
+    ) {
         let Some(refresh) = self.oauth_refresh.get() else {
             return;
         };
@@ -428,9 +478,21 @@ impl CodexCredentialCatalogService {
             .expire_access_token(&account, observed_at)
             .await
         {
-            Ok(true) => {
-                refresh.spawn_immediate_refresh(account.id().clone(), Some(Arc::new(self.clone())));
-            }
+            Ok(true) => match scan_revision {
+                Some(rev) => {
+                    refresh.spawn_immediate_refresh_for_catalog_scan(
+                        account.id().clone(),
+                        Arc::new(self.clone()),
+                        rev,
+                    );
+                }
+                None => {
+                    refresh.spawn_immediate_refresh(
+                        account.id().clone(),
+                        Some(Arc::new(self.clone())),
+                    );
+                }
+            },
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(
@@ -557,7 +619,7 @@ impl CodexCredentialCatalogService {
         let client = self.discovery_client().await?;
         let revision = self.state_revision()?;
         let (catalog, write, entry) = self
-            .fetch_observation(&client, &account, &scope, None, mode)
+            .fetch_observation(&client, &account, &scope, None, mode, None)
             .await?;
         if eligible_catalog_account(&account, SystemTime::now())
             && let Err(error) = self.merge_observations(revision, vec![(write, entry)])
@@ -577,6 +639,7 @@ impl CodexCredentialCatalogService {
         scope: &CodexCatalogScope,
         etag: Option<String>,
         mode: CatalogFetchMode,
+        scan_revision: Option<u64>,
     ) -> Result<(CodexAccountCatalog, CatalogWrite<'a>, AccountEntry), CodexCredentialCatalogError>
     {
         let observed_at = SystemTime::now();
@@ -590,7 +653,8 @@ impl CodexCredentialCatalogService {
                         ..
                     }
                 ) {
-                    self.handle_unauthorized(scope, observed_at).await;
+                    self.handle_unauthorized(scope, observed_at, scan_revision)
+                        .await;
                 }
                 return Err(error);
             }
@@ -737,35 +801,86 @@ impl CodexCredentialCatalogService {
         {
             client = client.with_messages_api_base_url(&auth.configuration.base_url);
         }
-        let fetch = client.fetch_models_with_context(
-            CodexRequestContext::auxiliary(
-                authorization.expose_secret(),
-                account.upstream_account_id(),
-                &request_id,
-                None,
-            ),
-            None,
+        let target_url = crate::transport::endpoint_url(&self.base_url, "codex/models");
+        let parsed_target = url::Url::parse(&target_url).ok();
+        let persistent_cookie =
+            crate::credential::replay_cookie_header(&credential.cookies, &target_url);
+        let cookie_header = match parsed_target.as_ref() {
+            Some(url) => match self.infra_cookies.merge_cookie_header(
+                persistent_cookie.clone(),
+                account,
+                url,
+            ) {
+                Ok(merged) => merged,
+                Err(error) => {
+                    tracing::warn!(
+                        account_id = %account.id(),
+                        ?error,
+                        "OpenAI catalog infra cookie merge rejected"
+                    );
+                    persistent_cookie
+                }
+            },
+            None => persistent_cookie,
+        };
+        let installation_id =
+            (!credential.installation_id.is_empty()).then_some(credential.installation_id.as_str());
+        let mut context = CodexRequestContext::auxiliary(
+            authorization.expose_secret(),
+            account.upstream_account_id(),
+            &request_id,
+            installation_id,
         );
-        match mode {
-            CatalogFetchMode::Discovery => {
-                tokio::time::timeout_at(deadline, fetch)
+        context.cookie_header = cookie_header.as_ref().map(ExposeSecret::expose_secret);
+        let fetch = client.fetch_models_with_context_and_cookies(context, None);
+        let fetched =
+            match mode {
+                CatalogFetchMode::Discovery => tokio::time::timeout_at(deadline, fetch)
                     .await
                     .map_err(|_| CodexCredentialCatalogError::Upstream {
                         detail: "model catalog timed out".to_owned(),
                         status: None,
-                    })?
-            }
-            CatalogFetchMode::Recovery => fetch.await,
-        }
-        .map_err(|error| CodexCredentialCatalogError::Upstream {
-            status: match &error {
-                crate::transport::CodexClientError::Upstream { status, .. } => {
-                    Some(status.as_u16())
+                    })?,
+                CatalogFetchMode::Recovery => fetch.await,
+            };
+        match fetched {
+            Ok((snapshot, set_cookie_headers)) => {
+                if !set_cookie_headers.is_empty()
+                    && let Some(origin) = parsed_target.as_ref()
+                {
+                    self.infra_cookies
+                        .capture(account, origin, &set_cookie_headers);
                 }
-                _ => None,
-            },
-            detail: error.to_string(),
-        })
+                Ok(snapshot)
+            }
+            Err(error) => {
+                if let crate::transport::CodexClientError::Upstream {
+                    status,
+                    set_cookie_headers,
+                    diagnostics,
+                    ..
+                } = &error
+                    && !matches!(status.as_u16(), 401 | 403 | 404)
+                    && !set_cookie_headers.is_empty()
+                    && let Some(origin) = diagnostics
+                        .response_origin
+                        .as_ref()
+                        .or(parsed_target.as_ref())
+                {
+                    self.infra_cookies
+                        .capture(account, origin, set_cookie_headers);
+                }
+                Err(CodexCredentialCatalogError::Upstream {
+                    status: match &error {
+                        crate::transport::CodexClientError::Upstream { status, .. } => {
+                            Some(status.as_u16())
+                        }
+                        _ => None,
+                    },
+                    detail: error.to_string(),
+                })
+            }
+        }
     }
 }
 

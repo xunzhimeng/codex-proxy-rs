@@ -81,7 +81,8 @@ async fn matching_etag_renews_only_its_account_until_the_next_change_or_expiry()
             .mount(&server)
             .await;
     }
-    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
     service.restore().await.unwrap();
     assert!(!service.observe_response_etag(&active, old_tag).unwrap());
     service.refresh_catalogs().await.unwrap();
@@ -154,7 +155,8 @@ async fn simultaneous_periodic_refreshes_share_the_completed_scan() {
         .expect(64)
         .mount(&server)
         .await;
-    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
     tokio::try_join!(
         service.refresh_catalogs(),
         service.refresh_catalogs(),
@@ -254,7 +256,8 @@ async fn failed_catalog_write_keeps_the_snapshot_and_retries_without_account_bac
         .expect(3)
         .mount(&server)
         .await;
-    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
     service.refresh_catalogs().await.unwrap();
     service.observe_response_etag(&account, "updated").unwrap();
     store.fail_catalog_write.store(true, Ordering::SeqCst);
@@ -300,7 +303,8 @@ async fn manual_catalog_recovery_releases_backoff_and_keeps_a_newer_etag() {
         .expect(4)
         .mount(&server)
         .await;
-    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
     service.refresh_catalogs().await.unwrap();
     assert!(service.observe_response_etag(&account, "v2").unwrap());
     assert!(
@@ -344,7 +348,8 @@ async fn periodic_failure_arms_an_idle_catalog_worker_without_an_etag() {
         .expect(1)
         .mount(&server)
         .await;
-    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache())
+        .with_egress_spacing(Duration::ZERO);
     let wake = service.wait_for_refresh();
     tokio::pin!(wake);
     tokio::select! {
@@ -696,5 +701,375 @@ async fn catalog_401_expires_access_token_and_wakes_immediate_refresh_while_500_
     assert_eq!(
         store_500.account(id_500).unwrap().credential_state(),
         gateway_core::account::CredentialState::Ready
+    );
+}
+
+#[derive(Clone)]
+struct ProxyRecord {
+    proxy: &'static str,
+    account_header: String,
+    started: tokio::time::Instant,
+    finished: tokio::time::Instant,
+}
+
+async fn spawn_recording_http_proxy(
+    label: &'static str,
+    body: Vec<u8>,
+    delay: Duration,
+    records: Arc<std::sync::Mutex<Vec<ProxyRecord>>>,
+    max_in_flight: Arc<AtomicUsize>,
+    global_in_flight: Arc<AtomicUsize>,
+    global_max_in_flight: Arc<AtomicUsize>,
+) -> gateway_core::account::OutboundProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let local_in_flight = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let body = body.clone();
+            let records = Arc::clone(&records);
+            let local_in_flight = Arc::clone(&local_in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let global_in_flight = Arc::clone(&global_in_flight);
+            let global_max_in_flight = Arc::clone(&global_max_in_flight);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(socket);
+                let mut account_header = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("chatgpt-account-id")
+                    {
+                        account_header = val.trim().to_owned();
+                    }
+                }
+                let started = tokio::time::Instant::now();
+                let local_cur = local_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(local_cur, Ordering::SeqCst);
+                let global_cur = global_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                global_max_in_flight.fetch_max(global_cur, Ordering::SeqCst);
+
+                tokio::time::sleep(delay).await;
+                let finished = tokio::time::Instant::now();
+
+                local_in_flight.fetch_sub(1, Ordering::SeqCst);
+                global_in_flight.fetch_sub(1, Ordering::SeqCst);
+                records.lock().unwrap().push(ProxyRecord {
+                    proxy: label,
+                    account_header,
+                    started,
+                    finished,
+                });
+
+                let mut socket = reader.into_inner();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    gateway_core::account::OutboundProxy::parse(&format!("http://127.0.0.1:{}", addr.port()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn catalog_refresh_staggers_same_egress_and_runs_distinct_egresses_concurrently() {
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let p1_max = Arc::new(AtomicUsize::new(0));
+    let p2_max = Arc::new(AtomicUsize::new(0));
+    let global_cur = Arc::new(AtomicUsize::new(0));
+    let global_max = Arc::new(AtomicUsize::new(0));
+    let proxy_1 = spawn_recording_http_proxy(
+        "p1",
+        OFFICIAL_FIXTURE.to_vec(),
+        Duration::from_millis(80),
+        Arc::clone(&records),
+        Arc::clone(&p1_max),
+        Arc::clone(&global_cur),
+        Arc::clone(&global_max),
+    )
+    .await;
+    let proxy_2 = spawn_recording_http_proxy(
+        "p2",
+        OFFICIAL_FIXTURE.to_vec(),
+        Duration::from_millis(80),
+        Arc::clone(&records),
+        Arc::clone(&p2_max),
+        Arc::clone(&global_cur),
+        Arc::clone(&global_max),
+    )
+    .await;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for (id, proxy) in [
+        ("acct_cat_p1_a", &proxy_1),
+        ("acct_cat_p1_b", &proxy_1),
+        ("acct_cat_p2_a", &proxy_2),
+        ("acct_cat_p2_b", &proxy_2),
+    ] {
+        seed_account(&store, id).await;
+        store.set_egress(id, Some(proxy.clone()), None);
+    }
+
+    let service = service_with_catalog_cache(
+        &store,
+        "http://catalog-origin.invalid".to_owned(),
+        catalog_cache(),
+    )
+    .with_egress_spacing(Duration::from_millis(160));
+    service.restore().await.unwrap();
+    service.refresh_catalogs().await.unwrap();
+
+    assert_eq!(
+        p1_max.load(Ordering::SeqCst),
+        1,
+        "proxy 1 must be serialized"
+    );
+    assert_eq!(
+        p2_max.load(Ordering::SeqCst),
+        1,
+        "proxy 2 must be serialized"
+    );
+    assert!(
+        global_max.load(Ordering::SeqCst) >= 2,
+        "distinct egresses should still refresh concurrently"
+    );
+
+    let captured = records.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    for label in ["p1", "p2"] {
+        let mut lane: Vec<_> = captured.iter().filter(|r| r.proxy == label).collect();
+        lane.sort_by_key(|r| r.started);
+        assert_eq!(lane.len(), 2);
+        let gap = lane[1].started.saturating_duration_since(lane[0].finished);
+        assert!(
+            gap >= Duration::from_millis(120),
+            "expected egress {label} spacing gap >= 120ms, got {gap:?} (accounts {} -> {})",
+            lane[0].account_header,
+            lane[1].account_header
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_refresh_self_401_invalidation_avoids_concurrent_update_while_external_still_fails()
+{
+    use gateway_core::account::AccountCatalogObservation;
+
+    // 第一部分：同轮 refresh_catalogs() 内 acct_revoked 触发 401 -> 立即刷新 -> 终态失效，
+    // 在 acct_scan_ok 尚未返回前就完成 invalidate_accounts_for_scan 并驱逐 acct_scan_revoked；
+    // 随后 acct_scan_ok 返回时不得报错 ConcurrentUpdate，且 acct_revoked 不得被复活或重新退避
+    let models_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .and(header("chatgpt-account-id", "chatgpt-acct_scan_revoked"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": {"code": "token_revoked"}
+        })))
+        .mount(&models_server)
+        .await;
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": {"code": "refresh_token_invalidated", "message": "revoked"}
+        })))
+        .mount(&oauth_server)
+        .await;
+
+    // acct_scan_ok 走独立代理出口，确保与直连的 acct_scan_revoked 并发执行；
+    // 代理在收到放行信号前挂起响应，保证自失效严格发生在 acct_scan_ok 合并之前
+    let ok_started = Arc::new(tokio::sync::Notify::new());
+    let ok_release = Arc::new(tokio::sync::Notify::new());
+    let ok_proxy = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_started = Arc::clone(&ok_started);
+        let ok_release = Arc::clone(&ok_release);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            ok_started.notify_one();
+            ok_release.notified().await;
+            let mut socket = reader.into_inner();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                OFFICIAL_FIXTURE.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(OFFICIAL_FIXTURE).await;
+            let _ = socket.shutdown().await;
+        });
+        gateway_core::account::OutboundProxy::parse(&format!("http://127.0.0.1:{}", addr.port()))
+            .unwrap()
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let mut verified_revoked = profile("chatgpt-acct_scan_revoked");
+    verified_revoked.access_token_expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_scan_revoked".to_owned(),
+            name: "acct_scan_revoked".to_owned(),
+            secret: secret("tok-scan-revoked"),
+            verified_account: verified_revoked,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let revoked_account = store.account("acct_scan_revoked").unwrap();
+    // 预置旧目录（超过 1h 已到期），验证自失效确实会在同轮中立即驱逐旧条目
+    let stale_document = [&[0_u8][..], OFFICIAL_FIXTURE].concat();
+    assert!(
+        store
+            .save_account_catalog(
+                &AccountCatalogObservation {
+                    account_id: revoked_account.id().clone(),
+                    revision: revoked_account.revision(),
+                    plan: revoked_account.plan_type().map(str::to_owned),
+                    observed_at: std::time::SystemTime::now() - Duration::from_mins(61),
+                    etag: None,
+                },
+                &stale_document,
+            )
+            .await
+            .unwrap()
+    );
+    let ok_account = seed_account(&store, "acct_scan_ok").await;
+    store.set_egress("acct_scan_ok", Some(ok_proxy), None);
+
+    let refresher = Arc::new(
+        provider_openai::credential::token_client::OpenAiTokenClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            provider_openai::credential::token_client::TokenClientConfig {
+                client_id: "test-public-client".to_owned(),
+                token_endpoint: format!("{}/oauth/token", oauth_server.uri()),
+            },
+            CodexWireProfileState::new(CodexWireProfile::default()),
+            crate::support::runtime_policy(),
+        ),
+    );
+    let refresh = Arc::new(
+        provider_openai::credential::CodexCredentialRefreshService::new(
+            store.repository(),
+            refresher,
+            Arc::new(crate::support::TestLeaseCoordinator::default()),
+            Arc::new(CatalogNoopCredentialState),
+            crate::support::runtime_policy(),
+            Arc::new(crate::RecordingDiagnostics::default()),
+        ),
+    );
+    let catalog = Arc::new(
+        service_with_catalog_cache(&store, models_server.uri(), catalog_cache())
+            .with_egress_spacing(Duration::ZERO),
+    );
+    catalog.bind_oauth_refresh(refresh);
+    catalog.restore().await.unwrap();
+    assert!(
+        catalog
+            .cached()
+            .unwrap()
+            .unwrap()
+            .account_models(&revoked_account)
+            .is_some()
+    );
+
+    let scan = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.refresh_catalogs().await }
+    });
+    ok_started.notified().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let evicted = catalog
+            .cached()
+            .unwrap()
+            .is_none_or(|snap| snap.account_models(&revoked_account).is_none());
+        let expired = store
+            .account("acct_scan_revoked")
+            .unwrap()
+            .credential_state()
+            == gateway_core::account::CredentialState::Expired;
+        if evicted && expired {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "immediate OAuth refresh should evict revoked catalog entry while scan is still active"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ok_release.notify_one();
+    scan.await
+        .unwrap()
+        .expect("self-triggered 401 invalidation must not raise ConcurrentUpdate");
+
+    let snapshot = catalog.cached().unwrap().expect("snapshot published");
+    assert!(
+        snapshot.account_models(&ok_account).is_some(),
+        "healthy peer catalog must still be published"
+    );
+    assert!(
+        snapshot.account_models(&revoked_account).is_none(),
+        "revoked account must remain evicted"
+    );
+
+    // 第二部分：外部并发 invalidate_accounts 仍须触发 ConcurrentUpdate 保护
+    let ext_server = MockServer::start().await;
+    let ext_started = Arc::new(tokio::sync::Notify::new());
+    let ext_started_hook = Arc::clone(&ext_started);
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .respond_with(move |_: &Request| {
+            ext_started_hook.notify_one();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(200))
+                .set_body_raw(OFFICIAL_FIXTURE.to_vec(), "application/json")
+        })
+        .mount(&ext_server)
+        .await;
+    let ext_store = Arc::new(MemoryAccountStore::default());
+    seed_account(&ext_store, "acct_ext_ok").await;
+    let ext_other = seed_account(&ext_store, "acct_ext_other").await;
+    let ext_catalog = Arc::new(
+        service_with_catalog_cache(&ext_store, ext_server.uri(), catalog_cache())
+            .with_egress_spacing(Duration::ZERO),
+    );
+    ext_catalog.restore().await.unwrap();
+    let inv = tokio::spawn({
+        let ext_catalog = Arc::clone(&ext_catalog);
+        let ext_other_id = ext_other.id().clone();
+        async move {
+            ext_started.notified().await;
+            ext_catalog.invalidate_accounts(&[ext_other_id]).await
+        }
+    });
+    let err = ext_catalog.refresh_catalogs().await;
+    inv.await.unwrap().unwrap();
+    assert!(
+        matches!(err, Err(CodexCredentialCatalogError::ConcurrentUpdate)),
+        "external invalidation must still return ConcurrentUpdate, got {err:?}"
     );
 }

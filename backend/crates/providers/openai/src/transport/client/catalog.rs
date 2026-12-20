@@ -29,6 +29,18 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
         client_version: Option<&str>,
     ) -> CodexClientResult<CodexModelCatalogSnapshot> {
+        let (snapshot, _) = self
+            .fetch_models_with_context_and_cookies(context, client_version)
+            .await?;
+        Ok(snapshot)
+    }
+
+    /// 读取模型目录并一并返回响应的 `Set-Cookie` 头，供按账号隔离的内存基础设施 Cookie 池更新
+    pub(crate) async fn fetch_models_with_context_and_cookies(
+        &self,
+        context: CodexRequestContext<'_>,
+        client_version: Option<&str>,
+    ) -> CodexClientResult<(CodexModelCatalogSnapshot, Vec<String>)> {
         let profile = self.profile.snapshot();
         let query = match self.protocol {
             OpenAiUpstreamProtocol::Codex | OpenAiUpstreamProtocol::ResponsesApi => (
@@ -37,25 +49,24 @@ impl CodexBackendClient {
             ),
             OpenAiUpstreamProtocol::MessagesApi => ("limit", "1000"),
         };
-        let (body, etag) = match self.fetch_models_page(context, &profile, &[query]).await {
-            Err(CodexClientError::Upstream {
-                status, ref body, ..
-            }) if self.protocol == OpenAiUpstreamProtocol::ResponsesApi
-                && rejects_catalog_version(status, body) =>
-            {
-                self.fetch_models_page(context, &profile, &[]).await?
-            }
-            result => result?,
-        };
-        match self.protocol {
-            OpenAiUpstreamProtocol::Codex => Ok(parse_codex_model_catalog(&body, etag.as_deref())?),
-            OpenAiUpstreamProtocol::ResponsesApi => {
-                Ok(super::super::catalog::parse_api_model_catalog(
-                    &body,
-                    etag.as_deref(),
-                    self.protocol,
-                )?)
-            }
+        let (body, etag, mut set_cookie_headers) =
+            match self.fetch_models_page(context, &profile, &[query]).await {
+                Err(CodexClientError::Upstream {
+                    status, ref body, ..
+                }) if self.protocol == OpenAiUpstreamProtocol::ResponsesApi
+                    && rejects_catalog_version(status, body) =>
+                {
+                    self.fetch_models_page(context, &profile, &[]).await?
+                }
+                result => result?,
+            };
+        let snapshot = match self.protocol {
+            OpenAiUpstreamProtocol::Codex => parse_codex_model_catalog(&body, etag.as_deref())?,
+            OpenAiUpstreamProtocol::ResponsesApi => super::super::catalog::parse_api_model_catalog(
+                &body,
+                etag.as_deref(),
+                self.protocol,
+            )?,
             OpenAiUpstreamProtocol::MessagesApi => {
                 let mut page = body;
                 let mut models = Vec::new();
@@ -82,19 +93,22 @@ impl CodexBackendClient {
                     if !cursors.insert(cursor.to_owned()) {
                         return Err(super::super::CodexModelCatalogError::InvalidWire.into());
                     }
-                    (page, _) = self
+                    let (next_page, _, next_cookies) = self
                         .fetch_models_page(context, &profile, &[query, ("after_id", cursor)])
                         .await?;
+                    page = next_page;
+                    set_cookie_headers.extend(next_cookies);
                 }
                 let body = serde_json::to_vec(&serde_json::json!({"data":models}))
                     .map_err(|_| super::super::CodexModelCatalogError::InvalidWire)?;
-                Ok(super::super::catalog::parse_api_model_catalog(
+                super::super::catalog::parse_api_model_catalog(
                     &body,
                     etag.as_deref(),
                     self.protocol,
-                )?)
+                )?
             }
-        }
+        };
+        Ok((snapshot, set_cookie_headers))
     }
 
     async fn fetch_models_page(
@@ -102,7 +116,7 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
         profile: &CodexWireProfile,
         query: &[(&str, &str)],
-    ) -> CodexClientResult<(bytes::Bytes, Option<String>)> {
+    ) -> CodexClientResult<(bytes::Bytes, Option<String>, Vec<String>)> {
         let path = match self.protocol {
             OpenAiUpstreamProtocol::Codex => "codex/models",
             OpenAiUpstreamProtocol::ResponsesApi | OpenAiUpstreamProtocol::MessagesApi => "models",
@@ -167,7 +181,7 @@ impl CodexBackendClient {
                 send_phase: CodexUpstreamSendPhase::AfterPayload,
             });
         }
-        Ok((body.freeze(), etag))
+        Ok((body.freeze(), etag, set_cookie_headers))
     }
 }
 

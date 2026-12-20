@@ -7,8 +7,6 @@ use crate::credential::CodexSelectionModel;
 use crate::transport::CodexTransportDecision;
 use gateway_core::operation::RawJsonPayload;
 
-const MAX_COOKIE_HEADER_BYTES: usize = 16 * 1024;
-
 impl CodexProvider {
     pub(super) async fn execute_selected_generate(
         self: Arc<Self>,
@@ -246,9 +244,23 @@ impl CodexProvider {
                 &mut upstream_request,
             );
         }
+        let effective_profile = client.profile_state().snapshot();
+        let effective_originator = if effective_profile.passthrough {
+            upstream_request
+                .passthrough_headers
+                .get("originator")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        } else {
+            let originator = effective_profile.originator.trim();
+            (!originator.is_empty()).then(|| originator.to_owned())
+        };
         scope_request_to_account(
             &mut upstream_request,
             &installation_id,
+            effective_originator.as_deref(),
             account_scope,
             effective_guardian,
         );
@@ -1280,61 +1292,8 @@ pub(super) fn codex_request_context<'a>(
 pub(super) fn build_cookie_header(
     cookies: &[RuntimeCodexCookie],
 ) -> Result<Option<SecretString>, ProviderError> {
-    if cookies.is_empty() {
-        return Ok(None);
-    }
-    let mut header = String::new();
-    for cookie in cookies {
-        let value = cookie.value.expose_secret();
-        if !valid_cookie_name(&cookie.name)
-            || value.is_empty()
-            || value.chars().any(char::is_control)
-            || value.contains(';')
-        {
-            return Err(provider_error(
-                ProviderErrorKind::Protocol,
-                UpstreamSendState::NotSent,
-            ));
-        }
-        if !header.is_empty() {
-            header.push_str("; ");
-        }
-        header.push_str(&cookie.name);
-        header.push('=');
-        header.push_str(value);
-        if header.len() > MAX_COOKIE_HEADER_BYTES {
-            return Err(provider_error(
-                ProviderErrorKind::Protocol,
-                UpstreamSendState::NotSent,
-            ));
-        }
-    }
-    Ok(Some(SecretString::from(header)))
-}
-
-fn valid_cookie_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 256
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    crate::credential::build_cookie_header_checked(cookies)
+        .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))
 }
 
 async fn create_response_attempt(
@@ -1422,7 +1381,14 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
             upstream_model: None,
         };
         let active_account = request.lease.account().clone();
-        let cookie_header = build_cookie_header(request.lease.cookies())?;
+        let cookie_header = request
+            .selector
+            .merge_outbound_cookie_header(
+                &active_account,
+                &request.response_origin,
+                build_cookie_header(request.lease.cookies())?,
+            )
+            .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let authorization = request
             .lease
             .authentication()
@@ -1518,21 +1484,32 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                 true,
             )
             .await;
-            if !response.set_cookie_headers.is_empty()
-                && let Err(error) = request
+            if !response.set_cookie_headers.is_empty() {
+                let origin = response
+                    .diagnostics
+                    .response_origin
+                    .as_ref()
+                    .unwrap_or(&request.response_origin);
+                request.selector.capture_infra_cookies(
+                    &active_account,
+                    origin,
+                    &response.set_cookie_headers,
+                );
+                if let Err(error) = request
                     .selector
                     .capture_response_cookies(
                         &active_account,
-                        response.diagnostics.response_origin.as_ref().unwrap_or(&request.response_origin),
+                        origin,
                         &response.set_cookie_headers,
                     )
                     .await
-            {
-                tracing::warn!(
-                    account_id = %active_account.id(),
-                    error = %error,
-                    "Failed to persist OpenAI provider endpoint response cookies"
-                );
+                {
+                    tracing::warn!(
+                        account_id = %active_account.id(),
+                        error = %error,
+                        "Failed to persist OpenAI provider endpoint response cookies"
+                    );
+                }
             }
         }
 
@@ -1619,7 +1596,13 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             upstream_model: Some(&upstream_model),
         };
         let mut active_account = lease.account().clone();
-        let cookie_header = build_cookie_header(lease.cookies())?;
+        let cookie_header = selector
+            .merge_outbound_cookie_header(
+                &active_account,
+                &response_origin,
+                build_cookie_header(lease.cookies())?,
+            )
+            .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let authorization = lease
             .authentication()
             .authorization_header()
@@ -1762,10 +1745,16 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         if allows_account_state_mutation
             && !response.set_cookie_headers.is_empty()
         {
+            let origin = response
+                .diagnostics
+                .response_origin
+                .as_ref()
+                .unwrap_or(&response_origin);
+            selector.capture_infra_cookies(&active_account, origin, &response.set_cookie_headers);
             match selector
                 .capture_response_cookies(
                     &active_account,
-                    response.diagnostics.response_origin.as_ref().unwrap_or(&response_origin),
+                    origin,
                     &response.set_cookie_headers,
                 )
                 .await

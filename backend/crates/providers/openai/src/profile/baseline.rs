@@ -57,10 +57,10 @@ pub(super) struct DesktopArtifact {
     pub etag: &'static str,
 }
 
-// 官方 npm 稳定版本及六个平台依赖，核验于 2026-12-13T11:33:38Z
+// 官方 npm 稳定版本及六个平台依赖，发布于 2026-12-17T23:07:06.769Z
 pub(super) const CLI_RELEASE: CoreRelease = CoreRelease {
-    version: "0.177.4",
-    verified_at_millis: 1_797_161_618_000,
+    version: "0.179.0",
+    verified_at_millis: 1_797_548_826_769,
 };
 
 // macOS arm64 ZIP；核验于 2026-12-13T11:34:03Z
@@ -116,3 +116,23 @@ pub(super) const LINUX_ARTIFACTS: [DesktopArtifact; 2] = [
         etag: "\"0x8DF58B03C18E8C6\"",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_release_tracks_0_179_0_without_modifying_desktop_baselines() {
+        assert_eq!(CLI_RELEASE.version, "0.179.0");
+        assert_eq!(CLI_RELEASE.verified_at_millis, 1_797_548_826_769);
+        assert_eq!(
+            CLI_RELEASE
+                .verified_at()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "2026-12-17T23:07:06.769Z"
+        );
+        assert_eq!(MACOS_RELEASE.core.version, "0.177.4");
+        assert_eq!(WINDOWS_RELEASE.core.version, "0.177.4");
+        assert_eq!(LINUX_RELEASE.core.version, "0.177.4");
+    }
+}

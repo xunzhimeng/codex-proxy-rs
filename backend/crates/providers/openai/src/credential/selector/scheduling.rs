@@ -2022,24 +2022,6 @@ impl CodexCredentialSelector {
                             )
                         )
                 });
-                let selection = {
-                    let egress_now = Instant::now();
-                    let egress_guard = self
-                        .active_egress
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    spread_selected_egress(
-                        selection,
-                        selection_reason,
-                        &candidates,
-                        &context,
-                        diagnostic,
-                        pinned_account.is_some(),
-                        has_bound_session,
-                        &egress_guard,
-                        egress_now,
-                    )
-                };
                 let selection = guard_new_session_burst(
                     selection,
                     &candidates,
@@ -2049,6 +2031,27 @@ impl CodexCredentialSelector {
                     has_bound_session,
                     &cold_ramping,
                 );
+                let selection = {
+                    let egress_now = Instant::now();
+                    let egress_guard = self
+                        .active_egress
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    spread_selected_egress(
+                        selection,
+                        selection_reason,
+                        bound_account
+                            .filter(|_| selection_reason == SelectionReason::TemporaryOverflow),
+                        &candidates,
+                        &context,
+                        diagnostic,
+                        pinned_account.is_some(),
+                        has_bound_session,
+                        &cold_ramping,
+                        &egress_guard,
+                        egress_now,
+                    )
+                };
                 let temporary_overflow = selection_reason == SelectionReason::TemporaryOverflow;
                 request.attempt.trace().account_selection(
                     &candidates,
@@ -3144,12 +3147,7 @@ fn retry_account_snapshot(
     }
 }
 
-fn proxy_egress_key(proxy: &gateway_core::account::OutboundProxy) -> Option<(String, u16)> {
-    let url = Url::parse(&proxy.endpoint()).ok()?;
-    let host = url.host_str()?.to_ascii_lowercase();
-    let port = url.port_or_known_default()?;
-    Some((host, port))
-}
+use crate::credential::proxy_egress_key;
 
 const NEW_SESSION_BURST_IN_FLIGHT: u32 = 2;
 const NEW_SESSION_BURST_RECENT_REQUESTS: u64 = 10;
@@ -3210,25 +3208,33 @@ fn select_equal_weight_alternate<'a>(
     within_smart_score_gap(primary, alt.candidate(), context).then_some(alt)
 }
 
-/// 新选号及不可用迁移（如 429/禁用/失效）时对共享出站代理做跨分组软性分散：
+/// 新选号、不可用迁移（如 429/禁用/失效）及临时溢出时对共享出站代理做跨分组软性分散：
 /// 不突破权重、健康绑定亲和、固定账号、插件选号或容量约束；
-/// 若同权重下没有空闲出口候选，则回退保留原选择
+/// 置于 `guard_new_session_burst` 之后执行，优先选择空闲出口且非突发、已过冷启动的同权替代；
+/// 若所有同权候选在 60s 窗口内均繁忙/近期活跃，且当前选中出口正被其他账号并发占用，
+/// 则优先退让到仅近期活跃（无并发撞 IP）的同权替代；仍无替代时保留原选择以维持可用性
 #[expect(clippy::too_many_arguments)]
 fn spread_selected_egress<'a>(
     selection: Option<AccountSelection<'a>>,
     selection_reason: SelectionReason,
+    excluded_primary: Option<&ProviderAccountId>,
     candidates: &'a [AccountCandidate],
     context: &AccountSelectionContext,
     diagnostic: bool,
     has_pinned: bool,
     has_bound_session: bool,
+    cold_ramping: &HashSet<ProviderAccountId>,
     global_egress: &lru::LruCache<(String, u16), super::EgressActivityState>,
     now: Instant,
 ) -> Option<AccountSelection<'a>> {
     let allow_spread = !diagnostic
         && !has_pinned
         && context.policy.strategy() != RotationStrategy::Sticky
-        && (!has_bound_session || selection_reason == SelectionReason::UnavailableMigration);
+        && (!has_bound_session
+            || matches!(
+                selection_reason,
+                SelectionReason::UnavailableMigration | SelectionReason::TemporaryOverflow
+            ));
     if !allow_spread {
         return selection;
     }
@@ -3261,20 +3267,76 @@ fn spread_selected_egress<'a>(
                 .peek(egress)
                 .is_some_and(|state| state.has_other_active_or_recent(account_id, now))
     };
-    if !egress_busy_for_other(&selected_egress, selected.candidate().account.id()) {
+    let egress_active_for_other =
+        |egress: &(String, u16), account_id: &ProviderAccountId| -> bool {
+            let local_other_active = candidates.iter().any(|candidate| {
+                candidate.account.id() != account_id
+                    && candidate.signals.in_flight > 0
+                    && candidate
+                        .account
+                        .outbound_proxy()
+                        .and_then(proxy_egress_key)
+                        .as_ref()
+                        == Some(egress)
+            });
+            local_other_active
+                || global_egress
+                    .peek(egress)
+                    .is_some_and(|state| state.has_other_active(account_id))
+        };
+    let selected_id = selected.candidate().account.id();
+    if !egress_busy_for_other(&selected_egress, selected_id) {
         return Some(selected);
     }
-    if let Some(alt) =
-        select_equal_weight_alternate(candidates, context, selected.candidate(), |candidate| {
-            candidate
-                .account
-                .outbound_proxy()
-                .and_then(proxy_egress_key)
-                .is_some_and(|key| egress_busy_for_other(&key, candidate.account.id()))
-        })
-    {
-        return Some(alt);
+    let is_excluded_primary = |candidate: &AccountCandidate| {
+        excluded_primary.is_some_and(|primary_id| candidate.account.id() == primary_id)
+    };
+    let is_busy_egress = |candidate: &AccountCandidate| {
+        candidate
+            .account
+            .outbound_proxy()
+            .and_then(proxy_egress_key)
+            .is_some_and(|key| egress_busy_for_other(&key, candidate.account.id()))
+    };
+    let is_active_egress = |candidate: &AccountCandidate| {
+        candidate
+            .account
+            .outbound_proxy()
+            .and_then(proxy_egress_key)
+            .is_some_and(|key| egress_active_for_other(&key, candidate.account.id()))
+    };
+    // 第一至第三优先级：完全避开繁忙/近期活跃出口（优先兼顾非突发与已过冷启动）
+    for (avoid_burst, avoid_ramping) in [(true, true), (true, false), (false, false)] {
+        if let Some(alt) =
+            select_equal_weight_alternate(candidates, context, selected.candidate(), |candidate| {
+                is_excluded_primary(candidate)
+                    || is_busy_egress(candidate)
+                    || (avoid_burst && is_bursting_candidate(candidate))
+                    || (avoid_ramping && cold_ramping.contains(candidate.account.id()))
+            })
+        {
+            return Some(alt);
+        }
     }
+    // 第四优先级：仅当原出口存在并发在途碰撞时，退让至无并发碰撞（仅近期活跃）的同权出口
+    if egress_active_for_other(&selected_egress, selected_id) {
+        for (avoid_burst, avoid_ramping) in [(true, true), (false, false)] {
+            if let Some(alt) = select_equal_weight_alternate(
+                candidates,
+                context,
+                selected.candidate(),
+                |candidate| {
+                    is_excluded_primary(candidate)
+                        || is_active_egress(candidate)
+                        || (avoid_burst && is_bursting_candidate(candidate))
+                        || (avoid_ramping && cold_ramping.contains(candidate.account.id()))
+                },
+            ) {
+                return Some(alt);
+            }
+        }
+    }
+    // 无合法同权替代时软回退保留原选择：避免突破权重、Smart 分差或容量约束，也不因共享代理繁忙而无故拒单
     Some(selected)
 }
 

@@ -109,7 +109,13 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
             allows_account_state_mutation,
             upstream_model: Some(&upstream_model),
         };
-        let cookie_header = build_cookie_header(lease.cookies())?;
+        let cookie_header = selector
+            .merge_outbound_cookie_header(
+                &active_account,
+                &response_origin,
+                build_cookie_header(lease.cookies())?,
+            )
+            .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let authorization = lease
             .authentication()
             .authorization_header()
@@ -300,13 +306,20 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
 
             if allows_account_state_mutation {
                 if !turn.set_cookie_headers.is_empty() {
+                    let origin = turn
+                        .diagnostics
+                        .response_origin
+                        .as_ref()
+                        .unwrap_or(&response_origin);
+                    selector.capture_infra_cookies(
+                        &active_account,
+                        origin,
+                        &turn.set_cookie_headers,
+                    );
                     match selector
                         .capture_response_cookies(
                             &active_account,
-                            turn.diagnostics
-                                .response_origin
-                                .as_ref()
-                                .unwrap_or(&response_origin),
+                            origin,
                             &turn.set_cookie_headers,
                         )
                         .await

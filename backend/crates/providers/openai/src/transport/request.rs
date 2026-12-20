@@ -636,13 +636,15 @@ pub(crate) fn clear_cross_account_trace_and_turn_state(request: &mut CodexRespon
 /// 把客户端正文收敛到当前 lease 的账号身份边界
 ///
 /// 真实 account ID 由随后构造的 `CodexRequestContext` 注入请求头；installation ID
-/// 按 Core 调用路径写入 `client_metadata["x-codex-installation-id"]`，并替换原有兼容字段
+/// 按 Core 调用路径写入 `client_metadata["x-codex-installation-id"]`，并替换原有兼容字段；
+/// `originator` 对齐本次真实出站 `originator` 请求头（`rust-v0.179.0` `responses_metadata.rs`）
 /// 绝不接受客户端提供的认证 token、cookie 或账号身份
 /// `input` 是 Responses 的可回放会话正文，
 /// item ID、encrypted content 和 compaction 都必须原样保留
 pub(crate) fn scope_request_to_account(
     request: &mut CodexResponsesRequest,
     installation_id: &str,
+    originator: Option<&str>,
     account_scope: RequestAccountScope,
     guardian: Option<CodexGuardianRole>,
 ) {
@@ -719,13 +721,22 @@ pub(crate) fn scope_request_to_account(
                 // 扩展只是客户端关联信息，不能加入各层共用的清理名单
                 metadata.remove("parent_response_id");
             }
-            // Guardian 专用采样客户端自行构建 metadata，不补充缺失的安装字段
+            // Guardian 专用采样客户端自行构建 metadata，不补充缺失的安装字段或 originator
             if !guardian.is_some_and(CodexGuardianRole::uses_sampler_transport)
                 || metadata.contains_key("x-codex-installation-id")
             {
                 metadata.insert(
                     "x-codex-installation-id".to_owned(),
                     Value::String(installation_id.to_owned()),
+                );
+            }
+            if let Some(originator) = originator.map(str::trim).filter(|value| !value.is_empty())
+                && (!guardian.is_some_and(CodexGuardianRole::uses_sampler_transport)
+                    || metadata.contains_key("originator"))
+            {
+                metadata.insert(
+                    "originator".to_owned(),
+                    Value::String(originator.to_owned()),
                 );
             }
             replace_existing_metadata_field(
@@ -1052,4 +1063,66 @@ fn context_string(context: &Map<String, Value>, field: &str) -> Option<String> {
         .get(field)
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_request_to_account_sets_effective_originator_in_client_metadata() {
+        let mut req = CodexResponsesRequest::from_body(Map::from_iter([(
+            "model".to_owned(),
+            Value::String("gpt-5.4".to_owned()),
+        )]));
+        scope_request_to_account(
+            &mut req,
+            "install-1",
+            Some("codex_cli_rs"),
+            RequestAccountScope::Same,
+            None,
+        );
+        assert_eq!(
+            req.client_metadata().and_then(|v| v.get("originator")),
+            Some(&Value::String("codex_cli_rs".to_owned()))
+        );
+        assert_eq!(
+            req.client_metadata()
+                .and_then(|v| v.get("x-codex-installation-id")),
+            Some(&Value::String("install-1".to_owned()))
+        );
+
+        // passthrough 缺省 originator 时不伪造字段，并保留显式覆盖语义
+        let mut passthrough_req = CodexResponsesRequest::from_body(Map::from_iter([(
+            "model".to_owned(),
+            Value::String("gpt-5.4".to_owned()),
+        )]));
+        scope_request_to_account(
+            &mut passthrough_req,
+            "install-1",
+            None,
+            RequestAccountScope::Same,
+            None,
+        );
+        assert!(
+            passthrough_req
+                .client_metadata()
+                .and_then(|v| v.get("originator"))
+                .is_none()
+        );
+
+        // Guardian 专用采样客户端不补齐缺失的 originator
+        let mut sampler_req = CodexResponsesRequest::from_body(Map::from_iter([(
+            "model".to_owned(),
+            Value::String("gpt-5.4".to_owned()),
+        )]));
+        scope_request_to_account(
+            &mut sampler_req,
+            "install-1",
+            Some("Codex Desktop"),
+            RequestAccountScope::Same,
+            Some(CodexGuardianRole::Classifier),
+        );
+        assert!(sampler_req.client_metadata().is_none());
+    }
 }

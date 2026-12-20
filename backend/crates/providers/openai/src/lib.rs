@@ -141,26 +141,33 @@ pub async fn initialize(
     platform_releases.restore().await;
     let repository = CodexCredentialRepository::new(Arc::clone(&accounts));
     let websocket_pool = Arc::new(CodexWebSocketPool::default());
-    let catalog = Arc::new(CodexCredentialCatalogService::new(
-        repository.clone(),
-        profile.clone(),
-        http.clone(),
-        config.base_url().to_owned(),
-        ports.catalog_cache(),
-        ports.runtime_policy(),
-    ));
+    let infra_cookies = Arc::new(credential::InfraCookiePool::default());
+    let catalog = Arc::new(
+        CodexCredentialCatalogService::new(
+            repository.clone(),
+            profile.clone(),
+            http.clone(),
+            config.base_url().to_owned(),
+            ports.catalog_cache(),
+            ports.runtime_policy(),
+        )
+        .with_infra_cookies(Arc::clone(&infra_cookies)),
+    );
     if let Err(error) = catalog.restore().await {
         tracing::warn!(%error,"OpenAI model catalog could not be restored");
     }
-    let quota = Arc::new(CodexCredentialQuotaService::new(
-        repository.clone(),
-        profile.clone(),
-        http.clone(),
-        config.base_url().to_owned(),
-        ports.cooldowns(),
-        Arc::clone(&runtime_policy),
-        config.timezone,
-    ));
+    let quota = Arc::new(
+        CodexCredentialQuotaService::new(
+            repository.clone(),
+            profile.clone(),
+            http.clone(),
+            config.base_url().to_owned(),
+            ports.cooldowns(),
+            Arc::clone(&runtime_policy),
+            config.timezone,
+        )
+        .with_infra_cookies(Arc::clone(&infra_cookies)),
+    );
     let profile_statistics = Arc::new(CodexCredentialProfileService::new(
         repository.clone(),
         profile.clone(),
@@ -198,7 +205,8 @@ pub async fn initialize(
         Arc::clone(&account_feedback),
         CodexCookiePolicy::official().map_err(|_| OpenAiInitializeError::CookiePolicy)?,
         upstream_info,
-    );
+    )
+    .with_infra_cookies(infra_cookies);
     if config.oauth_refresh_enabled() {
         selector = selector.with_oauth_refresh(Arc::clone(&refresh));
         quota.bind_oauth_refresh(Arc::clone(&refresh), Some(Arc::clone(&catalog)));

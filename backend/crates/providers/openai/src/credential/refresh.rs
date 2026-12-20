@@ -278,6 +278,24 @@ impl CodexCredentialRefreshService {
         account_id: ProviderAccountId,
         catalog: Option<Arc<super::catalog::CodexCredentialCatalogService>>,
     ) {
+        self.spawn_immediate_refresh_inner(account_id, catalog, None);
+    }
+
+    pub(crate) fn spawn_immediate_refresh_for_catalog_scan(
+        self: &Arc<Self>,
+        account_id: ProviderAccountId,
+        catalog: Arc<super::catalog::CodexCredentialCatalogService>,
+        scan_revision: u64,
+    ) {
+        self.spawn_immediate_refresh_inner(account_id, Some(catalog), Some(scan_revision));
+    }
+
+    fn spawn_immediate_refresh_inner(
+        self: &Arc<Self>,
+        account_id: ProviderAccountId,
+        catalog: Option<Arc<super::catalog::CodexCredentialCatalogService>>,
+        scan_revision: Option<u64>,
+    ) {
         struct InFlightGuard {
             in_flight: Arc<Mutex<BTreeSet<ProviderAccountId>>>,
             account_id: ProviderAccountId,
@@ -337,9 +355,21 @@ impl CodexCredentialRefreshService {
                     );
                     if changed
                         && let Some(catalog) = catalog.as_ref()
-                        && let Err(error) = catalog
-                            .invalidate_accounts(std::slice::from_ref(&account_id))
-                            .await
+                        && let Err(error) = match scan_revision {
+                            Some(rev) => {
+                                catalog
+                                    .invalidate_accounts_for_scan(
+                                        std::slice::from_ref(&account_id),
+                                        rev,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                catalog
+                                    .invalidate_accounts(std::slice::from_ref(&account_id))
+                                    .await
+                            }
+                        }
                     {
                         tracing::warn!(
                             account_id = %account_id,

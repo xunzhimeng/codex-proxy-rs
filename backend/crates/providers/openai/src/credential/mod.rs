@@ -7,6 +7,7 @@ mod catalog;
 mod codec;
 mod cookie;
 mod eligibility;
+mod infra_cookies;
 mod oauth;
 mod profile_statistics;
 mod quota;
@@ -51,7 +52,10 @@ pub use codec::{
     CodexCredentialCodec, CodexCredentialDataError, CodexRuntimeAuthentication,
     CodexRuntimeCredential,
 };
+pub(crate) use cookie::build_cookie_header as build_cookie_header_checked;
+pub(in crate::credential) use cookie::replay_cookie_header;
 pub use cookie::{CodexCookiePolicy, CookiePolicyError};
+pub(crate) use infra_cookies::InfraCookiePool;
 pub use oauth::{
     CodexOAuthAdmin, CodexOAuthAdminError, CodexOAuthAdminService, CodexOAuthAuthorizationStarted,
     CodexOAuthPendingClaimOutcome, CodexOAuthPendingStore, CodexOAuthPendingStoreError,
@@ -94,4 +98,14 @@ mod diagnostics;
 /// 直连资格由 Provider 拥有，执行快照与只读导出使用同一判断
 pub(crate) fn is_direct_account_kind(authentication_kind: &str) -> bool {
     authentication_kind == CODEX_AUTHENTICATION_KIND_OAUTH
+}
+
+/// 将出站代理 URL 归一化为 `(host, port)` 碰撞/错峰键；直连账号返回 `None`
+pub(in crate::credential) fn proxy_egress_key(
+    proxy: &gateway_core::account::OutboundProxy,
+) -> Option<(String, u16)> {
+    let url = url::Url::parse(&proxy.endpoint()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
 }

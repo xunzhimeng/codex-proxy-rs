@@ -671,3 +671,109 @@ async fn persisted_catalog_refresh_survives_cookie_updates_before_publication() 
     }
     server.verify().await;
 }
+
+#[tokio::test]
+async fn capture_response_cookies_debounces_unchanged_and_preserves_ttl_renewal() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_cookie_debounce";
+    create_account(&store, id).await;
+    let profile = wire_profile();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    let base_url = "http://127.0.0.1:9".to_owned();
+    let catalog = Arc::new(CodexCredentialCatalogService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        base_url.clone(),
+        catalog_cache(),
+        crate::support::runtime_policy(),
+    ));
+    let quota = Arc::new(CodexCredentialQuotaService::new(
+        store.repository(),
+        profile,
+        http,
+        base_url,
+        cooldowns.clone(),
+        crate::support::runtime_policy(),
+        Default::default(),
+    ));
+    let selector = Arc::new(CodexCredentialSelector::new(
+        ProviderKind::new("openai").unwrap(),
+        store.repository(),
+        leases,
+        Arc::new(MemorySessionAffinity::default()),
+        Arc::new(MemorySessionExclusions::default()),
+        quota,
+        catalog,
+        cooldowns,
+        Arc::new(AccountFeedbackStats::default()),
+        CodexCookiePolicy::new(["cf_clearance", "__cf_bm"], ["127.0.0.1"]).unwrap(),
+        store.clone(),
+    ));
+    let origin = url::Url::parse("http://127.0.0.1:9/codex/responses").unwrap();
+    let expires_v1 = (chrono::Utc::now() + chrono::Duration::minutes(30))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let expires_v2 = (chrono::Utc::now() + chrono::Duration::minutes(60))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+
+    let base_rev = store.account(id).unwrap().revision().get();
+    // 1. 首次写入两条 Cookie -> 落盘并递增一次版本
+    let first = selector
+        .capture_response_cookies(
+            &store.account(id).unwrap(),
+            &origin,
+            &[
+                format!("cf_clearance=cf-1; Path=/; Expires={expires_v1}"),
+                format!("__cf_bm=bm-1; Path=/; Expires={expires_v1}"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.credential_revision, Some(base_rev + 1));
+
+    // 2. 相同 Cookie 集合（故意调换顺序）-> 跳过持久化与版本递增
+    let dup = selector
+        .capture_response_cookies(
+            &store.account(id).unwrap(),
+            &origin,
+            &[
+                format!("__cf_bm=bm-1; Path=/; Expires={expires_v1}"),
+                format!("cf_clearance=cf-1; Path=/; Expires={expires_v1}"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup.credential_revision, None);
+    assert_eq!(store.account(id).unwrap().revision().get(), base_rev + 1);
+
+    // 3. 仅 __oailb / __cflb（不属持久白名单）-> 不落 PG、不递增版本
+    let infra_only = selector
+        .capture_response_cookies(
+            &store.account(id).unwrap(),
+            &origin,
+            &[
+                "__oailb=oa-1; Path=/; Secure".to_owned(),
+                "__cflb=cf-lb; Path=/; Secure".to_owned(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(infra_only.credential_revision, None);
+    assert_eq!(store.account(id).unwrap().revision().get(), base_rev + 1);
+
+    // 4. 合法 TTL 续期（expires_at 改变）-> 必须正常落盘
+    let renewed = selector
+        .capture_response_cookies(
+            &store.account(id).unwrap(),
+            &origin,
+            &[format!("__cf_bm=bm-1; Path=/; Expires={expires_v2}")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(renewed.credential_revision, Some(base_rev + 2));
+    assert_eq!(store.account(id).unwrap().revision().get(), base_rev + 2);
+}
