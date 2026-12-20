@@ -38,6 +38,7 @@ pub(super) struct OpenAiResponseObservationState {
     quota_credits_used: bool,
     timings: ProviderResponseTimings,
     terminal: Option<OpenAiResponseTerminal>,
+    turn_state_check: Option<super::turn_state::TurnStateObservationReport>,
 }
 
 pub(super) struct OpenAiPassiveQuotaObservation {
@@ -102,7 +103,19 @@ impl OpenAiResponseObservationState {
                 &response.response_metadata,
             ),
             terminal: None,
+            turn_state_check: None,
         }
+    }
+
+    pub(super) fn observe_turn_state_check(
+        &mut self,
+        report: super::turn_state::TurnStateObservationReport,
+    ) -> bool {
+        if self.turn_state_check == Some(report) {
+            return false;
+        }
+        self.turn_state_check = Some(report);
+        true
     }
 
     pub(super) fn observation(
@@ -322,6 +335,24 @@ impl OpenAiResponseObservationState {
             metadata.insert("completed".to_owned(), Value::Bool(!incomplete));
             metadata.insert("incomplete".to_owned(), Value::Bool(incomplete));
             metadata.insert("eventStatusCode".to_owned(), json!(200_u16));
+        }
+        if let Some(report) = self.turn_state_check {
+            let mut check = Map::new();
+            check.insert("status".to_owned(), Value::String(report.status.to_owned()));
+            check.insert(
+                "transport".to_owned(),
+                Value::String(report.transport.to_owned()),
+            );
+            check.insert(
+                "distinctSessions".to_owned(),
+                json!(report.distinct_sessions),
+            );
+            check.insert("distinctTokens".to_owned(), json!(report.distinct_tokens));
+            check.insert("suspected".to_owned(), Value::Bool(report.suspected));
+            if let Some(reason) = report.reason {
+                check.insert("reason".to_owned(), Value::String(reason.to_owned()));
+            }
+            metadata.insert("turnStateCheck".to_owned(), Value::Object(check));
         }
         ProviderResponseMetadata::new(serde_json::to_string(&Value::Object(metadata)).ok()?)
     }

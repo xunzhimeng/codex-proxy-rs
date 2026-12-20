@@ -20,7 +20,7 @@ use gateway_protocol::openai::{
 };
 use reqwest::{
     Response as ReqwestResponse,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, TRANSFER_ENCODING},
+    header::{CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, TRANSFER_ENCODING},
 };
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 
@@ -170,6 +170,8 @@ impl CodexBackendClient {
         let outbound = self
             .prepare_http_request(endpoint, headers, body.into())
             .await?;
+        let outbound_turn_state_hash = outbound_turn_state_hash(outbound.headers());
+        let outbound_routing_cookie = outbound_has_routing_cookie(outbound.headers());
         trace.headers(
             "upstream.request.headers",
             serde_json::json!({"method": outbound.method().as_str(), "transport": "http_sse"}),
@@ -277,6 +279,8 @@ impl CodexBackendClient {
             transport: CodexBackendTransport::HttpSse,
             websocket_connection_id: None,
             turn_state,
+            outbound_turn_state_hash,
+            outbound_routing_cookie,
             set_cookie_headers,
             rate_limit_headers,
             rate_limit_updates: Some(rate_limit_updates),
@@ -792,6 +796,8 @@ impl CodexBackendClient {
                     transport: CodexBackendTransport::WebSocket,
                     websocket_connection_id: Some(exchange.websocket_connection_id),
                     turn_state: exchange.turn_state,
+                    outbound_turn_state_hash: None,
+                    outbound_routing_cookie: false,
                     set_cookie_headers: exchange.set_cookie_headers,
                     rate_limit_headers: exchange.rate_limit_headers,
                     rate_limit_updates: Some(exchange.rate_limit_updates),
@@ -1092,4 +1098,36 @@ async fn append_http_sse_rate_limit_updates(
     if !observations.is_empty() {
         updates.lock().await.extend(observations);
     }
+}
+
+fn outbound_has_routing_cookie(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|header| header.split(';'))
+        .any(|pair| {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                return false;
+            };
+            matches!(name.trim(), "__oailb" | "__cflb") && !value.trim().is_empty()
+        })
+}
+
+fn outbound_turn_state_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    let mut unique: Option<[u8; 32]> = None;
+    for value in headers.get_all("x-codex-turn-state") {
+        let token = value.to_str().ok()?.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hash: [u8; 32] = sha2::Sha256::digest(token.as_bytes()).into();
+        match unique {
+            None => unique = Some(hash),
+            Some(existing) if existing == hash => {}
+            Some(_) => return None,
+        }
+    }
+    unique
 }

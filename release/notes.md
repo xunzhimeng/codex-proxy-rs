@@ -1,3 +1,16 @@
+# v3.67.15
+
+合并插件独占空闲账号租约与 OpenAI `x-codex-turn-state` 被动轮换观测（默认开启、纯观测、零额外请求、零明文存储）。
+
+## 新功能与改进
+
+- **插件独占空闲租约**（`gateway-core`、`gateway-store`、`gateway-admin`、`gateway-plugin/runtime`、`gateway`）：
+  - 新增 `try_acquire_exclusive` 原子抢占空闲账号独占租约，为插件 `host.http.account` 请求隔离并发调度（`b7a19b34f`）。
+- **被动 `x-codex-turn-state` 轮换观测**（`provider-openai`）：
+  - 默认开启只读观测，仅写入请求自身的 `provider_metadata.turnStateCheck`（不刷 `ops_events`、不自动停用、不影响选号、仅存 SHA-256 摘要，不落原始票据/`session-id`/`Cookie` 明文）。
+  - 请求侧在 `scope_request_to_account()` 清空 `client_session_id` 前快照会话哈希，并在 `prepare_http_request` 后校验实际出站的唯一票据与 `__oailb`/`__cflb` 路由 Cookie；排除非 OAuth、诊断、预热、`compact`、`guardian`、`subagent`、`responses_lite`、`memgen_request`、切号、`account_scope == Different`、多票冲突、模型/`service_tier`/出口/传输切换与超时基线（票龄上限 15 分钟）。
+  - 仅在 `cold_response_stream` 两个完整终态出口（HTTP 200 且非 `response.incomplete`、无终态失败）记录基线并更新有界滑动窗口（4096 账号 / 30 分钟 / 并发按旧票去重 / `HttpSse` 需跨 ≥ 2 个不同会话标 `suspected: true`；`WebSocket` 独立计数不置 `suspected`）。
+
 # v3.67.14
 
 修复 `v3.67.13` CI `clippy::large_enum_variant` 阻断，并补齐 `gateway-plugin/runtime` 账号保存路径的 `client_profile` 字段。

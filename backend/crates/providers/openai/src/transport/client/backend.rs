@@ -653,6 +653,10 @@ pub struct CodexBackendStreamingResponse {
     pub websocket_connection_id: Option<Uuid>,
     /// 响应头或 metadata 事件里最先确认的 turn state
     pub turn_state: Option<String>,
+    /// 最终出站 HTTP 请求实际携带的唯一 `x-codex-turn-state` SHA-256 摘要（不含明文）
+    pub(crate) outbound_turn_state_hash: Option<[u8; 32]>,
+    /// 最终出站 HTTP 请求是否携带 `__oailb` 或 `__cflb` 路由 Cookie
+    pub(crate) outbound_routing_cookie: bool,
     /// 上游透传的 `set-cookie` 列表
     pub set_cookie_headers: Vec<String>,
     /// 上游透传的限流头

@@ -132,6 +132,23 @@ impl CodexProvider {
             || native_owner.is_some();
         let incoming_turn_states =
             crate::transport::request::request_turn_state_tokens(&upstream_request);
+        // 在 scope_request_to_account 可能清空 client_session_id 前快照哈希，绝不保存明文
+        let incoming_session_hash = upstream_request
+            .client_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                upstream_request
+                    .client_account_session_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .map(|session_id| {
+                turn_state::scoped_hash(
+                    "session",
+                    &[context.client_api_key_ref().as_str(), session_id],
+                )
+            });
         let turn_state_verification = self
             .turn_state_owners
             .verify(&incoming_turn_states, lease.account_id());
@@ -524,6 +541,39 @@ impl CodexProvider {
             AttemptTransport::Retry(retry_index) => retry_index.get(),
             AttemptTransport::Default | AttemptTransport::Fallback => 0,
         };
+        let turn_state_check = {
+            let eligible = codex_oauth
+                && !context.is_diagnostic_required_account()
+                && upstream_request.generate()
+                && !upstream_request.semantics(None).compact
+                && effective_guardian.is_none()
+                && upstream_request.subagent_kind().is_none()
+                && upstream_request.responses_lite.is_none()
+                && upstream_request.memgen_request.is_none()
+                && !lease.account_switch()
+                && account_scope != RequestAccountScope::Different;
+            (eligible)
+                .then_some(incoming_session_hash)
+                .flatten()
+                .map(|session_hash| TurnStateCheckContext {
+                    session_hash,
+                    egress_hash: turn_state::scoped_hash(
+                        "egress",
+                        &[lease
+                            .account()
+                            .outbound_proxy()
+                            .map(|proxy| proxy.expose_url())
+                            .unwrap_or("direct")],
+                    ),
+                    upstream_model: upstream_model.as_str().to_owned(),
+                    service_tier: normalize_service_tier(upstream_request.service_tier()),
+                    single_verified_incoming_hash: (turn_state_verification
+                        == turn_state::TurnStateVerification::VerifiedSameAccount
+                        && incoming_turn_states.len() == 1)
+                        .then(|| turn_state::token_hash(&incoming_turn_states[0])),
+                    had_multiple_incoming: incoming_turn_states.len() > 1,
+                })
+        };
         let events = cold_response_stream(ColdResponse {
             installation_id,
             client: lease
@@ -561,6 +611,7 @@ impl CodexProvider {
             session_transport_recovery: self.session_transport_recovery.clone(),
             guardian_routing: self.guardian_routing.clone(),
             turn_state_owners: self.turn_state_owners.clone(),
+            turn_state_check,
             websocket_retry_count,
             stream_max_retries: self.stream_max_retries,
             session_capture,
@@ -1063,6 +1114,7 @@ struct ColdResponse {
     session_transport_recovery: CodexSessionTransportRecovery,
     guardian_routing: guardian::GuardianRouting,
     turn_state_owners: turn_state::TurnStateOwnershipCache,
+    turn_state_check: Option<TurnStateCheckContext>,
     websocket_retry_count: u32,
     stream_max_retries: u32,
     session_capture: Option<OpenAiSessionCapture>,
@@ -1561,6 +1613,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         session_transport_recovery,
         guardian_routing,
         turn_state_owners,
+        mut turn_state_check,
         websocket_retry_count,
         stream_max_retries,
         mut session_capture,
@@ -1683,6 +1736,15 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             }
         };
         context.connection_budget().complete();
+        let mut response_turn_state_hash = response
+            .turn_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(turn_state::token_hash);
+        let outbound_turn_state_hash = response.outbound_turn_state_hash;
+        let outbound_routing_cookie = response.outbound_routing_cookie;
+        let http_status_ok = response.diagnostics.status_code == Some(200);
         if let Some(turn_state) = response.turn_state.as_deref() {
             turn_state_owners.record(turn_state, active_account.id());
         }
@@ -1934,7 +1996,10 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 active_account.id(),
             )
             .await;
-            let metadata_changed = metadata_merge.unwrap_or(false);
+            if let Some((_, hash)) = metadata_merge {
+                response_turn_state_hash = Some(hash);
+            }
+            let metadata_changed = metadata_merge.map(|(changed, _)| changed).unwrap_or(false);
             let service_tier_changed = observation_state
                 .observe_upstream_service_tier(decoder.response_service_tier());
             let terminal_failure = canonical_failure.map(|(error, semantic_output_seen)| {
@@ -1982,8 +2047,26 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 .iter()
                 .flat_map(ProviderEvent::canonical_facts)
                 .any(|event| matches!(event, GatewayEvent::Completed(_)));
-            let terminal_changed = completed
-                && observation_state.mark_completed(terminal_response_is_incomplete(&events));
+            let incomplete = terminal_response_is_incomplete(&events);
+            let terminal_changed = completed && observation_state.mark_completed(incomplete);
+            let mut turn_state_check_changed = false;
+            if completed
+                && terminal_failure.is_none()
+                && !incomplete
+                && (response_transport != CodexBackendTransport::HttpSse || http_status_ok)
+                && let Some(ctx) = turn_state_check.take()
+            {
+                turn_state_check_changed = finalize_turn_state_observation(
+                    ctx,
+                    &turn_state_owners,
+                    active_account.id(),
+                    response_transport,
+                    outbound_turn_state_hash,
+                    outbound_routing_cookie,
+                    response_turn_state_hash,
+                    &mut observation_state,
+                );
+            }
             if completed && terminal_failure.is_none()
                 && let Some(final_chunk) = &response.final_chunk
             {
@@ -2037,6 +2120,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 || timing_changed
                 || metadata_changed
                 || terminal_changed
+                || turn_state_check_changed
                 || (response_transport == CodexBackendTransport::WebSocket && terminal_failure.is_some()))
                 && let Some(observation) = observation_state.observation(
                     terminal_failure.as_ref().map(|(failure, _)| &failure.error)
@@ -2151,17 +2235,38 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             apply_failure(&failure_context, &active_account, failure)
             .await;
         }
-        let metadata_changed = merge_response_metadata_updates(
+        let metadata_merge = merge_response_metadata_updates(
             response_metadata_updates.as_ref(),
             &mut observation_state,
             &turn_state_owners,
             active_account.id(),
         )
-        .await
-        .unwrap_or(false);
+        .await;
+        if let Some((_, hash)) = metadata_merge {
+            response_turn_state_hash = Some(hash);
+        }
+        let metadata_changed = metadata_merge.map(|(changed, _)| changed).unwrap_or(false);
         attach_openai_session_update(&mut events, &mut session_capture);
-        let terminal_changed = completed
-            && observation_state.mark_completed(terminal_response_is_incomplete(&events));
+        let incomplete = terminal_response_is_incomplete(&events);
+        let terminal_changed = completed && observation_state.mark_completed(incomplete);
+        let mut turn_state_check_changed = false;
+        if completed
+            && terminal_failure.is_none()
+            && !incomplete
+            && (response_transport != CodexBackendTransport::HttpSse || http_status_ok)
+            && let Some(ctx) = turn_state_check.take()
+        {
+            turn_state_check_changed = finalize_turn_state_observation(
+                ctx,
+                &turn_state_owners,
+                active_account.id(),
+                response_transport,
+                outbound_turn_state_hash,
+                outbound_routing_cookie,
+                response_turn_state_hash,
+                &mut observation_state,
+            );
+        }
         if response_transport == CodexBackendTransport::WebSocket
             && completed && terminal_failure.is_none()
             && let Some(key) = session_transport_key.as_ref()
@@ -2180,6 +2285,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             || rate_limits_changed
             || metadata_changed
             || terminal_changed
+            || turn_state_check_changed
             || (response_transport == CodexBackendTransport::WebSocket && terminal_failure.is_some()))
             && let Some(observation) = observation_state.observation(
                 terminal_failure.as_ref().map(|(failure, _)| &failure.error)
@@ -2215,13 +2321,133 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
     })
 }
 
+struct TurnStateCheckContext {
+    session_hash: [u8; 32],
+    egress_hash: [u8; 32],
+    upstream_model: String,
+    service_tier: Option<String>,
+    single_verified_incoming_hash: Option<[u8; 32]>,
+    had_multiple_incoming: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn_state_observation(
+    ctx: TurnStateCheckContext,
+    turn_state_owners: &turn_state::TurnStateOwnershipCache,
+    account_id: &gateway_core::account::ProviderAccountId,
+    transport: CodexBackendTransport,
+    outbound_turn_state_hash: Option<[u8; 32]>,
+    outbound_routing_cookie: bool,
+    response_turn_state_hash: Option<[u8; 32]>,
+    observation_state: &mut OpenAiResponseObservationState,
+) -> bool {
+    let report = if ctx.had_multiple_incoming {
+        Some(turn_state::TurnStateObservationReport::skipped(
+            transport,
+            "multiple_incoming_tokens",
+        ))
+    } else if transport == CodexBackendTransport::HttpSse {
+        match (ctx.single_verified_incoming_hash, outbound_turn_state_hash) {
+            (Some(incoming_hash), Some(sent_hash)) if incoming_hash == sent_hash => {
+                if !outbound_routing_cookie {
+                    Some(turn_state::TurnStateObservationReport::skipped(
+                        transport,
+                        "missing_routing_cookie",
+                    ))
+                } else if let Some(baseline) = turn_state_owners.lookup_completed_baseline(
+                    &sent_hash,
+                    account_id,
+                    turn_state::ROTATION_MAX_TICKET_AGE,
+                ) {
+                    if baseline.transport != transport {
+                        Some(turn_state::TurnStateObservationReport::skipped(
+                            transport,
+                            "transport_changed",
+                        ))
+                    } else if baseline.session_hash != ctx.session_hash {
+                        Some(turn_state::TurnStateObservationReport::skipped(
+                            transport,
+                            "session_changed",
+                        ))
+                    } else if baseline.upstream_model != ctx.upstream_model {
+                        Some(turn_state::TurnStateObservationReport::skipped(
+                            transport,
+                            "model_changed",
+                        ))
+                    } else if baseline.service_tier != ctx.service_tier {
+                        Some(turn_state::TurnStateObservationReport::skipped(
+                            transport,
+                            "service_tier_changed",
+                        ))
+                    } else if baseline.egress_hash != ctx.egress_hash {
+                        Some(turn_state::TurnStateObservationReport::skipped(
+                            transport,
+                            "egress_changed",
+                        ))
+                    } else {
+                        Some(turn_state_owners.observe_completed_turn(
+                            account_id,
+                            transport,
+                            ctx.session_hash,
+                            sent_hash,
+                            response_turn_state_hash,
+                        ))
+                    }
+                } else {
+                    Some(turn_state::TurnStateObservationReport::skipped(
+                        transport,
+                        "missing_or_expired_baseline",
+                    ))
+                }
+            }
+            (Some(_), _) => Some(turn_state::TurnStateObservationReport::skipped(
+                transport,
+                "outbound_token_changed_or_stripped",
+            )),
+            (None, _) => None,
+        }
+    } else {
+        ctx.single_verified_incoming_hash.map(|incoming_hash| {
+            turn_state_owners.observe_completed_turn(
+                account_id,
+                transport,
+                ctx.session_hash,
+                incoming_hash,
+                response_turn_state_hash,
+            )
+        })
+    };
+
+    if transport == CodexBackendTransport::HttpSse
+        && let Some(resp_hash) = response_turn_state_hash
+    {
+        turn_state_owners.record_completed_baseline(
+            resp_hash,
+            account_id,
+            turn_state::CompletedTurnBaseline {
+                session_hash: ctx.session_hash,
+                upstream_model: ctx.upstream_model,
+                service_tier: ctx.service_tier,
+                transport,
+                egress_hash: ctx.egress_hash,
+                completed_at: Instant::now(),
+            },
+        );
+    }
+    report.is_some_and(|report| observation_state.observe_turn_state_check(report))
+}
+
 async fn merge_response_metadata_updates(
     updates: Option<&CodexResponseMetadataUpdates>,
     observation_state: &mut OpenAiResponseObservationState,
     turn_state_owners: &turn_state::TurnStateOwnershipCache,
     account_id: &gateway_core::account::ProviderAccountId,
-) -> Option<bool> {
+) -> Option<(bool, [u8; 32])> {
     let turn_state = updates?.lock().await.turn_state.take()?;
+    let hash = turn_state::token_hash(&turn_state);
     turn_state_owners.record(&turn_state, account_id);
-    Some(observation_state.merge_client_header("x-codex-turn-state", &turn_state))
+    Some((
+        observation_state.merge_client_header("x-codex-turn-state", &turn_state),
+        hash,
+    ))
 }

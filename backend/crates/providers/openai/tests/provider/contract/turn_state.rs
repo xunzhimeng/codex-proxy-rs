@@ -990,3 +990,428 @@ async fn cross_account_or_external_continuation_with_foreign_turn_state_stays_bl
 
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+async fn collect_turn_state_check(
+    provider: &Arc<CodexProvider>,
+    operation: Operation,
+    context: AttemptContext,
+) -> Result<Option<Value>, gateway_core::error::ProviderError> {
+    let mut stream = provider
+        .clone()
+        .execute(planned_request("openai", operation), context)
+        .await?;
+    let mut last_check = None;
+    while let Some(event) = stream.next().await {
+        let event = event?;
+        if let Some(observation) = event.response_observation()
+            && let Some(raw) = observation.provider_metadata()
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw.as_json())
+            && let Some(check) = parsed.get("turnStateCheck")
+        {
+            last_check = Some(check.clone());
+        }
+    }
+    Ok(last_check)
+}
+
+fn session_body(session_id: &str, model: &str) -> Value {
+    session_turn_body(session_id, "turn-obs-1", model)
+}
+
+fn session_turn_body(session_id: &str, turn_id: &str, model: &str) -> Value {
+    json!({
+        "model": model,
+        "store": false,
+        "input": [{"role": "user", "content": "hello"}],
+        "client_metadata": {
+            "session_id": session_id,
+            "thread_id": session_id,
+            "turn_id": turn_id
+        }
+    })
+}
+
+fn completed_sse(model: &str) -> String {
+    format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_scope_capture\",\"model\":\"{model}\",\"status\":\"in_progress\",\"output\":[]}}}}\n\n{CAPTURE_COMPLETED_SSE}"
+    )
+}
+
+fn provider_with_local_routing_cookie(
+    store: &Arc<MemoryAccountStore>,
+    base_url: String,
+) -> Arc<CodexProvider> {
+    let profile = wire_profile();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    let catalog = Arc::new(CodexCredentialCatalogService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        base_url.clone(),
+        catalog_cache(),
+        crate::support::runtime_policy(),
+    ));
+    let quota = Arc::new(CodexCredentialQuotaService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        base_url.clone(),
+        cooldowns.clone(),
+        crate::support::runtime_policy(),
+        Default::default(),
+    ));
+    let feedback = Arc::new(AccountFeedbackStats::default());
+    let selector = Arc::new(CodexCredentialSelector::new(
+        ProviderKind::new("openai").unwrap(),
+        store.repository(),
+        leases,
+        Arc::new(MemorySessionAffinity::default()),
+        Arc::new(MemorySessionExclusions::default()),
+        Arc::clone(&quota),
+        Arc::clone(&catalog),
+        cooldowns,
+        Arc::clone(&feedback),
+        // 仅测试本机模拟上游，生产 Cookie 白名单不变
+        CodexCookiePolicy::new(["__oailb"], ["127.0.0.1"]).unwrap(),
+        store.clone(),
+    ));
+    Arc::new(
+        CodexProvider::new(
+            selector,
+            catalog,
+            quota,
+            feedback,
+            http,
+            profile,
+            base_url,
+            Arc::new(CodexWebSocketPool::default()),
+            0,
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn passive_rotation_detects_across_two_sessions_resets_on_unchanged_and_redacts_secrets() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ticket = match n {
+                0 => "secret-ticket-s1-a",
+                1 => "secret-ticket-s1-b",
+                2 => "secret-ticket-s2-a",
+                3 => "secret-ticket-s2-b",
+                _ => "secret-ticket-s2-b",
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", ticket)
+                .insert_header("set-cookie", "__oailb=secret-lb-cookie; Path=/; HttpOnly")
+                .set_body_string(completed_sse("gpt-5.4"))
+        })
+        .mount(&server)
+        .await;
+    let provider = provider_with_local_routing_cookie(&store, server.uri());
+
+    // Turn 1 (s1): mints baseline t1 + __oailb
+    assert!(
+        collect_turn_state_check(
+            &provider,
+            full_request(
+                session_turn_body("sess-secret-1", "turn-obs-1", "gpt-5.4"),
+                None,
+                false
+            ),
+            context("req_rot_1", CancellationToken::new())
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Turn 2 (s1): echoes t1 -> receives t2 (1 session rotated, not suspected yet)
+    let c2 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-secret-1", "turn-obs-2", "gpt-5.4"),
+            Some("secret-ticket-s1-a"),
+            false,
+        ),
+        context("req_rot_2", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .expect("turn 2 should emit turnStateCheck");
+    assert_eq!(c2["status"], "rotated");
+    assert_eq!(c2["transport"], "http_sse");
+    assert_eq!(c2["distinctSessions"], 1);
+    assert_eq!(c2["distinctTokens"], 1);
+    assert_eq!(c2["suspected"], false);
+
+    // Turn 3 (s2): mints baseline s2-a
+    assert!(
+        collect_turn_state_check(
+            &provider,
+            full_request(
+                session_turn_body("sess-secret-2", "turn-obs-3", "gpt-5.4"),
+                None,
+                false
+            ),
+            context("req_rot_3", CancellationToken::new())
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Turn 4 (s2): echoes s2-a -> receives s2-b (2 distinct sessions & tokens -> suspected=true)
+    let c4 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-secret-2", "turn-obs-4", "gpt-5.4"),
+            Some("secret-ticket-s2-a"),
+            false,
+        ),
+        context("req_rot_4", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .expect("turn 4 should emit turnStateCheck");
+    assert_eq!(c4["status"], "rotated");
+    assert_eq!(c4["distinctSessions"], 2);
+    assert_eq!(c4["distinctTokens"], 2);
+    assert_eq!(c4["suspected"], true);
+    let dumped = c4.to_string();
+    for secret in [
+        "secret-ticket-s1-a",
+        "secret-ticket-s2-a",
+        "secret-ticket-s2-b",
+        "sess-secret-1",
+        "sess-secret-2",
+        "secret-lb-cookie",
+    ] {
+        assert!(!dumped.contains(secret), "leaked {secret}");
+    }
+
+    // Turn 5 (s2): echoes s2-b -> receives s2-b (unchanged -> resets window)
+    let c5 = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-secret-2", "turn-obs-5", "gpt-5.4"),
+            Some("secret-ticket-s2-b"),
+            false,
+        ),
+        context("req_rot_5", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .expect("turn 5 should emit turnStateCheck");
+    assert_eq!(c5["status"], "unchanged");
+    assert_eq!(c5["distinctSessions"], 0);
+    assert_eq!(c5["suspected"], false);
+}
+
+#[tokio::test]
+async fn passive_rotation_skips_missing_cookie_model_change_and_multiple_tokens() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "tok-no-cookie")
+                .set_body_string(completed_sse("gpt-5.4")),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider_with_base_url(&store, server.uri());
+
+    // Turn 1 mints tok-no-cookie without __oailb/__cflb
+    collect_turn_state_check(
+        &provider,
+        full_request(session_body("sess-skip", "gpt-5.4"), None, false),
+        context("req_skip_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // Turn 2 lacks routing cookie -> skipped(missing_routing_cookie)
+    let missing_cookie = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_body("sess-skip", "gpt-5.4"),
+            Some("tok-no-cookie"),
+            false,
+        ),
+        context("req_skip_2", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(missing_cookie["status"], "skipped");
+    assert_eq!(missing_cookie["reason"], "missing_routing_cookie");
+
+    // Multiple conflicting incoming tokens -> skipped(multiple_incoming_tokens)
+    let mut conflict_body = session_body("sess-skip", "gpt-5.4");
+    conflict_body["client_metadata"]["x-codex-turn-state"] = json!("tok-other");
+    let conflict = collect_turn_state_check(
+        &provider,
+        full_request(conflict_body, Some("tok-no-cookie"), false),
+        context("req_skip_3", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(conflict["status"], "skipped");
+    assert_eq!(conflict["reason"], "multiple_incoming_tokens");
+}
+
+#[tokio::test]
+async fn passive_rotation_ignores_incomplete_stream() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    let incomplete_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_inc\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"status\":\"incomplete\",\"output\":[]}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "tok-inc-1")
+                .insert_header("set-cookie", "__oailb=lb-inc; Path=/; HttpOnly")
+                .set_body_string(completed_sse("gpt-5.4")),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "tok-inc-2")
+                .set_body_string(incomplete_sse),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider_with_base_url(&store, server.uri());
+
+    collect_turn_state_check(
+        &provider,
+        full_request(session_body("sess-inc", "gpt-5.4"), None, false),
+        context("req_inc_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    // response.incomplete 不得触发 turnStateCheck 判定
+    assert!(
+        collect_turn_state_check(
+            &provider,
+            full_request(
+                session_body("sess-inc", "gpt-5.4"),
+                Some("tok-inc-1"),
+                false
+            ),
+            context("req_inc_2", CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn passive_rotation_skips_model_change_and_warmup_generate_false() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "tok-m1")
+                .insert_header("set-cookie", "__oailb=lb-m; Path=/; HttpOnly")
+                .set_body_string(completed_sse("gpt-5.4")),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider_with_local_routing_cookie(&store, server.uri());
+
+    collect_turn_state_check(
+        &provider,
+        full_request(session_body("sess-model", "gpt-5.4"), None, false),
+        context("req_m_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+
+    let mut stream = provider
+        .clone()
+        .execute(
+            planned_request_for_model(
+                "openai",
+                full_request(session_body("sess-model", "gpt-5.5"), Some("tok-m1"), false),
+                "gpt-5.5",
+            ),
+            context("req_m_2", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let mut model_changed = None;
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        if let Some(observation) = event.response_observation()
+            && let Some(raw) = observation.provider_metadata()
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw.as_json())
+            && let Some(check) = parsed.get("turnStateCheck")
+        {
+            model_changed = Some(check.clone());
+        }
+    }
+    let model_changed = model_changed.unwrap();
+    assert_eq!(model_changed["status"], "skipped");
+    assert_eq!(model_changed["reason"], "model_changed");
+
+    // subagent 辅助请求即使 HTTP 200 完整完成也不得进入被动轮换检测
+    let mut subagent = session_turn_body("sess-model", "turn-obs-sub", "gpt-5.4");
+    subagent["client_metadata"]["x-openai-subagent"] = json!("review");
+    assert!(
+        collect_turn_state_check(
+            &provider,
+            full_request(subagent, Some("tok-m1"), false),
+            context("req_m_3", CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // generate=false 预热请求也不会产出 turnStateCheck（HTTP 侧直接被路由拒绝）
+    let mut warmup = session_turn_body("sess-model", "turn-obs-warm", "gpt-5.4");
+    warmup["generate"] = json!(false);
+    let warmup_result = collect_turn_state_check(
+        &provider,
+        full_request(warmup, Some("tok-m1"), false),
+        context("req_m_4", CancellationToken::new()),
+    )
+    .await;
+    assert!(matches!(warmup_result, Ok(None) | Err(_)));
+}
