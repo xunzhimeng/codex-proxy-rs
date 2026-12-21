@@ -465,6 +465,10 @@ fn turn_state_rotation_payload(observation: &RequestObservation) -> Vec<u8> {
         .get("distinctTokens")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let session_streak = check
+        .get("sessionStreak")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let suspected = check
         .get("suspected")
         .and_then(serde_json::Value::as_bool)
@@ -475,6 +479,7 @@ fn turn_state_rotation_payload(observation: &RequestObservation) -> Vec<u8> {
             "transport": transport,
             "distinctSessions": distinct_sessions,
             "distinctTokens": distinct_tokens,
+            "sessionStreak": session_streak,
             "suspected": suspected,
         }
     }))

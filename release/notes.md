@@ -1,3 +1,11 @@
+# v3.67.19
+
+`turnStateCheck` 新增独立单会话连续 `rotated` 计数 `sessionStreak` 并经 `observer.observe` `call.payload` 双向兼容透传，用于在保持账号级防误报语义的前提下捕获单会话持续换票异常。
+
+- `provider-openai`：在 `AccountRotationWindow` 内按传输隔离维护有界 `streaks`（10 分钟窗口、上限 16 个会话、淘汰最旧项）；`unchanged` 保持账号级 `events.clear()` 不动且仅清除当前 `session_hash` 的 streak；`rotated` 保持 `incoming_hash` 去重与 `suspected` 原判定不变。
+- `provider-openai` / `gateway-plugin/runtime`：`turnStateCheck` JSON 新增整数 `sessionStreak`；`observer.observe` 在 `rotated` 载荷中透传 `sessionStreak`（缺失默认 `0`），兼容旧宿主与旧插件。
+- 搭配 `model-quality-test v0.18.9` 使用（WebSocket `sessionStreak >= 5` 提前触发复核及 `zstd`/`gzip` 压缩指纹对齐）。
+
 # v3.67.18
 
 隔离插件 `host.http.account` 出站连接池与 TLS 1.3 会话票据缓存，彻底阻断不同账号在共享代理或直连下复用同一 HTTP/2 连接与 TLS Session Ticket。

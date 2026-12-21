@@ -1606,3 +1606,204 @@ async fn passive_rotation_preserves_completed_baseline_after_failed_400_response
     .unwrap();
     assert_eq!(c3["status"], "unchanged");
 }
+
+#[tokio::test]
+async fn passive_rotation_tracks_per_session_streak_independently_and_bounds_capacity() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let server = MockServer::start().await;
+    let response_token = Arc::new(std::sync::Mutex::new(String::new()));
+    let response_token_clone = Arc::clone(&response_token);
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let token = response_token_clone.lock().unwrap().clone();
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", token.as_str())
+                .insert_header("set-cookie", "__oailb=lb-streak; Path=/; HttpOnly")
+                .set_body_string(completed_sse("gpt-5.4"))
+        })
+        .mount(&server)
+        .await;
+    let provider = provider_with_local_routing_cookie(&store, server.uri());
+
+    // 1) 同一 session + 同一 incoming token 连续 11 次 rotated：distinctSessions/Tokens 保持 1，sessionStreak 增至 11
+    *response_token.lock().unwrap() = "streak-tok-in".to_owned();
+    collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-streak", "turn-s-0", "gpt-5.4"),
+            None,
+            false,
+        ),
+        context("req_streak_0", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    for i in 1..=11 {
+        *response_token.lock().unwrap() = format!("streak-tok-out-{i}");
+        let check = collect_turn_state_check(
+            &provider,
+            full_request(
+                session_turn_body("sess-streak", &format!("turn-s-{i}"), "gpt-5.4"),
+                Some("streak-tok-in"),
+                false,
+            ),
+            context(&format!("req_streak_{i}"), CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .expect("rotated turn should emit turnStateCheck");
+        assert_eq!(check["status"], "rotated");
+        assert_eq!(check["distinctSessions"], 1);
+        assert_eq!(check["distinctTokens"], 1);
+        assert_eq!(check["sessionStreak"], i);
+        assert_eq!(check["suspected"], false);
+    }
+
+    // 2) 其他会话出现 unchanged：账号级 events 被清空，但不得清零 sess-streak 的连续计数
+    *response_token.lock().unwrap() = "other-tok".to_owned();
+    collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-other", "turn-o-0", "gpt-5.4"),
+            None,
+            false,
+        ),
+        context("req_other_0", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let other_unchanged = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-other", "turn-o-1", "gpt-5.4"),
+            Some("other-tok"),
+            false,
+        ),
+        context("req_other_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(other_unchanged["status"], "unchanged");
+    assert_eq!(other_unchanged["sessionStreak"], 0);
+
+    *response_token.lock().unwrap() = "streak-tok-out-12".to_owned();
+    let after_other = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-streak", "turn-s-12", "gpt-5.4"),
+            Some("streak-tok-in"),
+            false,
+        ),
+        context("req_streak_12", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(after_other["status"], "rotated");
+    assert_eq!(after_other["distinctSessions"], 1);
+    assert_eq!(after_other["sessionStreak"], 12);
+
+    // 3) 本会话出现 unchanged：本会话 streak 清零，后续 rotated 从 1 重新计数
+    *response_token.lock().unwrap() = "streak-tok-out-12".to_owned();
+    let self_unchanged = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-streak", "turn-s-13", "gpt-5.4"),
+            Some("streak-tok-out-12"),
+            false,
+        ),
+        context("req_streak_13", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(self_unchanged["status"], "unchanged");
+    assert_eq!(self_unchanged["sessionStreak"], 0);
+
+    *response_token.lock().unwrap() = "streak-tok-out-13".to_owned();
+    let restarted = collect_turn_state_check(
+        &provider,
+        full_request(
+            session_turn_body("sess-streak", "turn-s-14", "gpt-5.4"),
+            Some("streak-tok-out-12"),
+            false,
+        ),
+        context("req_streak_14", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(restarted["status"], "rotated");
+    assert_eq!(restarted["sessionStreak"], 1);
+
+    // 4) 单账号 streak 表容量有界（16）：写入 17 个新会话淘汰最旧项
+    let cap_provider = provider_with_local_routing_cookie(&store, server.uri());
+    for i in 0..17 {
+        let session = format!("sess-cap-{i:02}");
+        let init_tok = format!("cap-init-{i:02}");
+        *response_token.lock().unwrap() = init_tok.clone();
+        collect_turn_state_check(
+            &cap_provider,
+            full_request(
+                session_turn_body(&session, &format!("cap-b-{i}"), "gpt-5.4"),
+                None,
+                false,
+            ),
+            context(&format!("req_cap_b_{i}"), CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+        *response_token.lock().unwrap() = format!("cap-rot-{i:02}");
+        let first = collect_turn_state_check(
+            &cap_provider,
+            full_request(
+                session_turn_body(&session, &format!("cap-r1-{i}"), "gpt-5.4"),
+                Some(&init_tok),
+                false,
+            ),
+            context(&format!("req_cap_r1_{i}"), CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(first["sessionStreak"], 1);
+    }
+    *response_token.lock().unwrap() = "cap-rot-00-b".to_owned();
+    let evicted = collect_turn_state_check(
+        &cap_provider,
+        full_request(
+            session_turn_body("sess-cap-00", "cap-r2-00", "gpt-5.4"),
+            Some("cap-init-00"),
+            false,
+        ),
+        context("req_cap_r2_00", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        evicted["sessionStreak"], 1,
+        "oldest session must be evicted once capacity 16 is exceeded"
+    );
+    *response_token.lock().unwrap() = "cap-rot-16-b".to_owned();
+    let retained = collect_turn_state_check(
+        &cap_provider,
+        full_request(
+            session_turn_body("sess-cap-16", "cap-r2-16", "gpt-5.4"),
+            Some("cap-init-16"),
+            false,
+        ),
+        context("req_cap_r2_16", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        retained["sessionStreak"], 2,
+        "newest session must remain in the bounded streak map"
+    );
+}

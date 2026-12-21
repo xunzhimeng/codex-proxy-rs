@@ -348,6 +348,7 @@ impl OpenAiResponseObservationState {
                 json!(report.distinct_sessions),
             );
             check.insert("distinctTokens".to_owned(), json!(report.distinct_tokens));
+            check.insert("sessionStreak".to_owned(), json!(report.session_streak));
             check.insert("suspected".to_owned(), Value::Bool(report.suspected));
             if let Some(reason) = report.reason {
                 check.insert("reason".to_owned(), Value::String(reason.to_owned()));

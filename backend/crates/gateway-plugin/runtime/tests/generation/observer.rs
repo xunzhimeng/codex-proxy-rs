@@ -1132,7 +1132,27 @@ async fn request_completed_forwards_only_rotated_turn_state_payload() {
                 .to_string(),
             )),
     );
-    let rows = wait_for_lines(&completed, 2).await;
+    let _ = wait_for_lines(&completed, 2).await;
+    plan.dispatch(
+        generation.clone(),
+        observation("req_rotated_streak", RequestObservationOutcome::Succeeded)
+            .with_provider(ProviderKind::new("openai").unwrap())
+            .with_requested_model(PublicModelId::new("gpt-observed").unwrap())
+            .with_provider_metadata_json(Some(
+                serde_json::json!({
+                    "turnStateCheck": {
+                        "status": "rotated",
+                        "transport": "websocket",
+                        "distinctSessions": 1,
+                        "distinctTokens": 1,
+                        "sessionStreak": 7,
+                        "suspected": false
+                    }
+                })
+                .to_string(),
+            )),
+    );
+    let rows = wait_for_lines(&completed, 3).await;
     let omitted = rows
         .iter()
         .find(|row| row["observation"]["request_id"] == "req_omitted")
@@ -1150,6 +1170,24 @@ async fn request_completed_forwards_only_rotated_turn_state_payload() {
                 "transport": "http_sse",
                 "distinctSessions": 1,
                 "distinctTokens": 1,
+                "sessionStreak": 0,
+                "suspected": false
+            }
+        })
+    );
+    let rotated_streak = rows
+        .iter()
+        .find(|row| row["observation"]["request_id"] == "req_rotated_streak")
+        .unwrap();
+    assert_eq!(
+        rotated_streak["payload_json"],
+        serde_json::json!({
+            "turnStateCheck": {
+                "status": "rotated",
+                "transport": "websocket",
+                "distinctSessions": 1,
+                "distinctTokens": 1,
+                "sessionStreak": 7,
                 "suspected": false
             }
         })

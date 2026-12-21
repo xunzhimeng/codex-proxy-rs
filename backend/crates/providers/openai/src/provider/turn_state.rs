@@ -1,7 +1,6 @@
 //! `x-codex-turn-state` 账号归属零信任校验缓存，阻断跨账号或未观测路由票据回放
 
-use std::collections::BTreeSet;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +19,8 @@ pub(super) const ROTATION_WINDOW: Duration = Duration::from_secs(30 * 60);
 pub(super) const ROTATION_MAX_TICKET_AGE: Duration = Duration::from_secs(15 * 60);
 const ROTATION_MAX_EVENTS_PER_ACCOUNT: usize = 16;
 const ROTATION_MIN_DISTINCT_SESSIONS: usize = 2;
+const SESSION_STREAK_WINDOW: Duration = Duration::from_secs(10 * 60);
+const SESSION_STREAK_CAPACITY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnStateVerification {
@@ -57,6 +58,7 @@ pub(super) struct TurnStateObservationReport {
     pub(super) transport: &'static str,
     pub(super) distinct_sessions: usize,
     pub(super) distinct_tokens: usize,
+    pub(super) session_streak: usize,
     pub(super) suspected: bool,
 }
 
@@ -68,6 +70,7 @@ impl TurnStateObservationReport {
             transport: transport_label(transport),
             distinct_sessions: 0,
             distinct_tokens: 0,
+            session_streak: 0,
             suspected: false,
         }
     }
@@ -93,20 +96,31 @@ struct RotationEvent {
     incoming_hash: [u8; 32],
 }
 
+struct SessionRotationStreak {
+    last_observed_at: Instant,
+    count: usize,
+}
+
+#[derive(Default)]
+struct TransportRotationWindow {
+    events: VecDeque<RotationEvent>,
+    streaks: BTreeMap<[u8; 32], SessionRotationStreak>,
+}
+
 #[derive(Default)]
 struct AccountRotationWindow {
-    http_events: VecDeque<RotationEvent>,
-    ws_events: VecDeque<RotationEvent>,
+    http: TransportRotationWindow,
+    ws: TransportRotationWindow,
 }
 
 impl AccountRotationWindow {
-    fn events_mut(
+    fn transport_state_mut(
         &mut self,
         transport: CodexBackendTransport,
-    ) -> Option<&mut VecDeque<RotationEvent>> {
+    ) -> Option<&mut TransportRotationWindow> {
         match transport {
-            CodexBackendTransport::HttpSse => Some(&mut self.http_events),
-            CodexBackendTransport::WebSocket => Some(&mut self.ws_events),
+            CodexBackendTransport::HttpSse => Some(&mut self.http),
+            CodexBackendTransport::WebSocket => Some(&mut self.ws),
             CodexBackendTransport::HttpJson => None,
         }
     }
@@ -264,6 +278,7 @@ impl TurnStateOwnershipCache {
                 transport: transport_label(transport),
                 distinct_sessions: 0,
                 distinct_tokens: 0,
+                session_streak: 0,
                 suspected: false,
             };
         };
@@ -274,9 +289,11 @@ impl TurnStateOwnershipCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if response_hash == incoming_hash {
             if let Some(window) = monitor.get_mut(account_id)
-                && let Some(events) = window.events_mut(transport)
+                && let Some(state) = window.transport_state_mut(transport)
             {
-                events.clear();
+                state.events.clear();
+                // 仅清除当前会话的连续换票计数，避免其他健康会话的 unchanged 掩盖单会话异常。
+                state.streaks.remove(&session_hash);
             }
             return TurnStateObservationReport {
                 status: "unchanged",
@@ -284,6 +301,7 @@ impl TurnStateOwnershipCache {
                 transport: transport_label(transport),
                 distinct_sessions: 0,
                 distinct_tokens: 0,
+                session_streak: 0,
                 suspected: false,
             };
         }
@@ -291,9 +309,11 @@ impl TurnStateOwnershipCache {
             monitor.put(account_id.clone(), AccountRotationWindow::default());
         }
         let window = monitor.get_mut(account_id).expect("inserted window");
-        let Some(events) = window.events_mut(transport) else {
+        let Some(state) = window.transport_state_mut(transport) else {
             return TurnStateObservationReport::skipped(transport, "unsupported_transport");
         };
+        let events = &mut state.events;
+        let streaks = &mut state.streaks;
         while events
             .front()
             .is_some_and(|event| now.saturating_duration_since(event.observed_at) > ROTATION_WINDOW)
@@ -314,6 +334,31 @@ impl TurnStateOwnershipCache {
                 incoming_hash,
             });
         }
+        streaks.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_observed_at) <= SESSION_STREAK_WINDOW
+        });
+        let session_streak = if let Some(entry) = streaks.get_mut(&session_hash) {
+            entry.count = entry.count.saturating_add(1);
+            entry.last_observed_at = now;
+            entry.count
+        } else {
+            if streaks.len() >= SESSION_STREAK_CAPACITY
+                && let Some(oldest_key) = streaks
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_observed_at)
+                    .map(|(key, _)| *key)
+            {
+                streaks.remove(&oldest_key);
+            }
+            streaks.insert(
+                session_hash,
+                SessionRotationStreak {
+                    last_observed_at: now,
+                    count: 1,
+                },
+            );
+            1
+        };
         let distinct_sessions = events
             .iter()
             .map(|event| event.session_hash)
@@ -334,6 +379,7 @@ impl TurnStateOwnershipCache {
             transport: transport_label(transport),
             distinct_sessions,
             distinct_tokens,
+            session_streak,
             suspected,
         }
     }
