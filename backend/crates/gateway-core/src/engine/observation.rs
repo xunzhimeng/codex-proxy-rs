@@ -286,6 +286,7 @@ pub struct RequestObservation {
     cost: CostEstimate,
     timings: ModelRequestTimings,
     completed_at: SystemTime,
+    provider_metadata_json: Option<String>,
 }
 
 impl RequestObservation {
@@ -323,6 +324,7 @@ impl RequestObservation {
             cost: CostEstimate::unavailable(),
             timings: ModelRequestTimings::default(),
             completed_at,
+            provider_metadata_json: None,
         }
     }
 
@@ -508,6 +510,17 @@ impl RequestObservation {
     }
 
     #[must_use]
+    pub fn with_provider_metadata_json(mut self, metadata: Option<String>) -> Self {
+        self.provider_metadata_json = metadata;
+        self
+    }
+
+    #[must_use]
+    pub fn provider_metadata_json(&self) -> Option<&str> {
+        self.provider_metadata_json.as_deref()
+    }
+
+    #[must_use]
     pub const fn completed_at(&self) -> SystemTime {
         self.completed_at
     }
@@ -655,6 +668,7 @@ impl RequestObservationDispatch {
             cost: CostEstimate::unavailable(),
             timings: ModelRequestTimings::default(),
             completed_at: SystemTime::now(),
+            provider_metadata_json: None,
         });
     }
 
@@ -728,6 +742,7 @@ impl RequestObservationDispatch {
             cost: finalization.cost.clone(),
             timings: finalization.timings.clone(),
             completed_at: finalization.completed_at,
+            provider_metadata_json: finalization.provider_metadata_json.clone(),
         }
     }
 

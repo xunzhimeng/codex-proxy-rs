@@ -1236,10 +1236,15 @@ impl Peer {
                     return;
                 }
                 gateway_plugin_sdk::call::observation::Event::RequestCompleted(observation) => {
-                    let marked = json!({
+                    let mut marked = json!({
                         "label": self.configuration.get("observation_label"),
                         "observation": observation,
                     });
+                    if !payload.is_empty() {
+                        marked["payload_bytes"] = json!(payload.len());
+                        marked["payload_json"] =
+                            serde_json::from_slice::<Value>(&payload).unwrap_or(Value::Null);
+                    }
                     self.append_observation_marker("observation_started_marker", &marked);
                     if let Some(fixture) = self.configuration.get("state_fixture") {
                         let namespace = fixture["namespace"].as_str().unwrap();

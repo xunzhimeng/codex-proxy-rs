@@ -323,6 +323,7 @@ impl RequestObserverPlan for PluginObserverPlan {
             return;
         };
         let entries = Arc::clone(&self.entries);
+        let payload = turn_state_rotation_payload(&observation);
         handle.spawn(async move {
             let _generation = generation;
             let _slot = slot;
@@ -336,7 +337,7 @@ impl RequestObserverPlan for PluginObserverPlan {
                 entry
                     .observe(
                         Event::RequestCompleted(Box::new(wire_observation(&observation))),
-                        Vec::new(),
+                        payload.clone(),
                         observation.extension_scope().clone(),
                     )
                     .await;
@@ -431,6 +432,53 @@ fn websocket_payload(observation: &WebSocketResponseObservation) -> Result<Vec<u
         return serde_json::to_vec(observation.wire().data()).map_err(|_| ());
     }
     Ok(Vec::new())
+}
+
+/// 仅在终态 `turnStateCheck.status == "rotated"` 时附带极小安全摘要，保持 `RequestCompleted` 元数据零破坏。
+fn turn_state_rotation_payload(observation: &RequestObservation) -> Vec<u8> {
+    let Some(raw) = observation.provider_metadata_json() else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(check) = parsed
+        .get("turnStateCheck")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    if check.get("status").and_then(serde_json::Value::as_str) != Some("rotated") {
+        return Vec::new();
+    }
+    let Some(transport) = check.get("transport").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    if !matches!(transport, "http_sse" | "websocket") {
+        return Vec::new();
+    }
+    let distinct_sessions = check
+        .get("distinctSessions")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let distinct_tokens = check
+        .get("distinctTokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let suspected = check
+        .get("suspected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    serde_json::to_vec(&serde_json::json!({
+        "turnStateCheck": {
+            "status": "rotated",
+            "transport": transport,
+            "distinctSessions": distinct_sessions,
+            "distinctTokens": distinct_tokens,
+            "suspected": suspected,
+        }
+    }))
+    .unwrap_or_default()
 }
 
 fn wire_observation(observation: &RequestObservation) -> RequestCompleted {

@@ -1,3 +1,11 @@
+# v3.67.17
+
+`observer.observe` `RequestCompleted` 在 `turnStateCheck.status == "rotated"` 时通过既有 `call.payload` 附带极小安全白名单摘要（`status`/`transport`/`distinctSessions`/`distinctTokens`/`suspected`），不改 `RequestCompleted` 元数据结构（兼容旧插件与旧宿主 `deny_unknown_fields`）。
+
+- `gateway-core`：`RequestObservation` 透传 `provider_metadata_json`（Core 保持不解析 Provider 私有字段）。
+- `gateway-plugin/runtime`：仅对 `http_sse`/`websocket` 的 `rotated` 终态写入 `call.payload`，不转发 `rateLimitHeaders`/`requestSummary` 等敏感或大字段；其余请求保持空载荷。
+- 搭配 `model-quality-test v0.18.7` 使用：`http_sse` 1 次完整基线 `rotated`（冷却 15m）或 `websocket` `distinctSessions >= 10`（冷却 30m）自动提前触发 1 次主动探针复核。
+
 # v3.67.16
 
 修复 `v3.67.15` 架构检查失败：移除生产 `src/` 中的两处内联 `#[cfg(test)]` 模块（`gateway-plugin/runtime/src/callback/accounts.rs` 与 `provider-openai/src/provider/turn_state.rs`），并将被动轮换去重、`omitted` 保留窗口及 400 失败不擦除基线用例迁入外部合同测试。

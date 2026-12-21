@@ -1071,3 +1071,90 @@ async fn one_observer_matches_completed_and_websocket_scopes_independently() {
     drop(generation);
     super::wait_until_empty(cache.path()).await;
 }
+
+#[tokio::test]
+async fn request_completed_forwards_only_rotated_turn_state_payload() {
+    let markers = tempfile::tempdir().unwrap();
+    let completed = markers.path().join("completed.jsonl");
+    let (cache, _store, runtime) = setup(
+        vec![(
+            "observer",
+            serde_json::json!({ "observation_marker": completed }),
+            vec![binding(EventKind::RequestCompleted, 0)],
+        )],
+        RpcLimits::default(),
+    )
+    .await;
+    let generation = gateway_core::routing::extensions::ExtensionPreparationPort::prepare(
+        &runtime,
+        ConfigRevision::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    let plan = runtime.observer_registry().resolve(&generation).unwrap();
+    plan.dispatch(
+        generation.clone(),
+        observation("req_omitted", RequestObservationOutcome::Succeeded)
+            .with_provider(ProviderKind::new("openai").unwrap())
+            .with_requested_model(PublicModelId::new("gpt-observed").unwrap())
+            .with_provider_metadata_json(Some(
+                serde_json::json!({
+                    "turnStateCheck": {
+                        "status": "omitted",
+                        "transport": "websocket",
+                        "distinctSessions": 0,
+                        "distinctTokens": 0,
+                        "suspected": false
+                    }
+                })
+                .to_string(),
+            )),
+    );
+    let _ = wait_for_lines(&completed, 1).await;
+    plan.dispatch(
+        generation.clone(),
+        observation("req_rotated", RequestObservationOutcome::Succeeded)
+            .with_provider(ProviderKind::new("openai").unwrap())
+            .with_requested_model(PublicModelId::new("gpt-observed").unwrap())
+            .with_provider_metadata_json(Some(
+                serde_json::json!({
+                    "rateLimitHeaders": { "x-secret": "must-not-forward" },
+                    "requestSummary": { "model": "gpt-6.3-astra" },
+                    "turnStateCheck": {
+                        "status": "rotated",
+                        "transport": "http_sse",
+                        "distinctSessions": 1,
+                        "distinctTokens": 1,
+                        "suspected": false,
+                        "extra": "dropped"
+                    }
+                })
+                .to_string(),
+            )),
+    );
+    let rows = wait_for_lines(&completed, 2).await;
+    let omitted = rows
+        .iter()
+        .find(|row| row["observation"]["request_id"] == "req_omitted")
+        .unwrap();
+    assert!(omitted.get("payload_bytes").is_none());
+    let rotated = rows
+        .iter()
+        .find(|row| row["observation"]["request_id"] == "req_rotated")
+        .unwrap();
+    assert_eq!(
+        rotated["payload_json"],
+        serde_json::json!({
+            "turnStateCheck": {
+                "status": "rotated",
+                "transport": "http_sse",
+                "distinctSessions": 1,
+                "distinctTokens": 1,
+                "suspected": false
+            }
+        })
+    );
+    drop(plan);
+    drop(generation);
+    super::wait_until_empty(cache.path()).await;
+}
