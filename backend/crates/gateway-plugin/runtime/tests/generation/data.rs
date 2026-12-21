@@ -27,6 +27,7 @@ struct Facts {
     refreshes: AtomicUsize,
     email: Option<String>,
     runtime_account: Option<AccountRecord>,
+    extra_accounts: Vec<AccountRecord>,
     auth_rejections: std::sync::Mutex<Vec<(String, u64, String, u16)>>,
     fail_auth_rejection: bool,
 }
@@ -156,14 +157,24 @@ impl PluginAccountAccess for Facts {
         })
     }
     async fn get_runtime(&self, id: &ProviderAccountId) -> Result<AccountRecord, AdminError> {
-        let account = self
+        if let Some(account) = self
             .runtime_account
             .as_ref()
-            .expect("事实回调只使用对应的窄查询");
-        if account.id != id.as_str() {
-            return Err(AdminError::not_found("fixture account is unavailable"));
+            .filter(|account| account.id == id.as_str())
+        {
+            return Ok(account.clone());
         }
-        Ok(account.clone())
+        if let Some(account) = self
+            .extra_accounts
+            .iter()
+            .find(|account| account.id == id.as_str())
+        {
+            return Ok(account.clone());
+        }
+        if self.runtime_account.is_none() && self.extra_accounts.is_empty() {
+            panic!("事实回调只使用对应的窄查询");
+        }
+        Err(AdminError::not_found("fixture account is unavailable"))
     }
     async fn get_credential(
         &self,
@@ -695,4 +706,136 @@ async fn host_http_account_reports_401_without_breaking_response_passthrough() {
             assert_eq!(reported[0], ("acct_facts".to_owned(), 1, target_url, 401));
         }
     }
+}
+
+#[tokio::test]
+async fn account_http_requests_isolate_connections_across_accounts_on_same_proxy() {
+    use gateway_core::account::OutboundProxy;
+    use tokio::io::AsyncWriteExt as _;
+
+    let target = wiremock::MockServer::start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy =
+        OutboundProxy::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let proxy_task = {
+        let connections = Arc::clone(&connections);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = connections.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    loop {
+                        let head = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            read_http_head_optional(&mut socket),
+                        )
+                        .await;
+                        match head {
+                            Ok(Some(_)) => {
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nX-Conn-Id: {conn_id}\r\nContent-Length: 0\r\n\r\n"
+                                );
+                                if socket.write_all(response.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        })
+    };
+    let mut acct_a = account();
+    acct_a.id = "acct_a".into();
+    acct_a.outbound_proxy = Some(proxy.clone());
+    let mut acct_b = account();
+    acct_b.id = "acct_b".into();
+    acct_b.outbound_proxy = Some(proxy);
+    let accounts = Arc::new(Facts {
+        extra_accounts: vec![acct_a, acct_b],
+        ..Default::default()
+    });
+    let target_url = format!("{}/backend-api/codex/responses", target.uri());
+    let results = management_queries(
+        Some(accounts),
+        None,
+        json!({
+            "sdk_session": true,
+            "data_queries": [
+                {
+                    "method": "host.http.account",
+                    "params": {
+                        "account_id": "acct_a",
+                        "credential_revision": 1,
+                        "request": {"method": "GET", "url": target_url, "headers": []},
+                    },
+                },
+                {
+                    "method": "host.http.account",
+                    "params": {
+                        "account_id": "acct_a",
+                        "credential_revision": 1,
+                        "request": {"method": "GET", "url": target_url, "headers": []},
+                    },
+                },
+                {
+                    "method": "host.http.account",
+                    "params": {
+                        "account_id": "acct_b",
+                        "credential_revision": 1,
+                        "request": {"method": "GET", "url": target_url, "headers": []},
+                    },
+                },
+            ],
+        }),
+    )
+    .await;
+    proxy_task.abort();
+    assert_eq!(results.as_array().unwrap().len(), 3);
+    let conn_header = |index: usize| {
+        assert_eq!(results[index]["status"], 200);
+        let bytes: Vec<u8> = results[index]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|header| {
+                header[0]
+                    .as_str()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("x-conn-id"))
+            })
+            .map(|header| serde_json::from_value(header[1].clone()).unwrap())
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let a1 = conn_header(0);
+    let a2 = conn_header(1);
+    let b1 = conn_header(2);
+    assert_eq!(
+        a1, a2,
+        "same account should reuse its keep-alive proxy connection"
+    );
+    assert_ne!(
+        a1, b1,
+        "different accounts must not share a proxy connection"
+    );
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
+
+async fn read_http_head_optional(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        if socket.read(&mut byte).await.ok()? == 0 {
+            return None;
+        }
+        bytes.push(byte[0]);
+        assert!(bytes.len() <= 8192);
+    }
+    Some(String::from_utf8(bytes).unwrap())
 }

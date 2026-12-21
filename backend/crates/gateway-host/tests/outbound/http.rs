@@ -503,3 +503,210 @@ async fn deployment_proxy_routes_managed_http_and_account_probes() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("checked managed egress"));
     }
 }
+
+fn test_tls_acceptor(http2: bool) -> tokio_rustls::TlsAcceptor {
+    use std::sync::Arc;
+
+    use rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    };
+
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(
+            include_bytes!("../support/certificates/server.der").to_vec(),
+        )],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../support/certificates/server-key.der").to_vec(),
+        )),
+    )
+    .unwrap();
+    if http2 {
+        config.alpn_protocols = vec![b"h2".to_vec()];
+    }
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+async fn read_http1_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        let byte = stream.read_u8().await?;
+        bytes.push(byte);
+        assert!(bytes.len() <= 8192);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_http2_connections_and_tls_resumption_are_isolated_across_scopes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::io::AsyncWriteExt as _;
+
+    use crate::support::network::{FixedDns, ROOT};
+
+    // 1) HTTP/2 持久连接隔离：同 scope 复用同一条 H2 连接，不同 scope / 无 scope 各自独立连接
+    let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    let h2_acceptor = test_tls_acceptor(true);
+    let h2_conns = Arc::new(AtomicUsize::new(0));
+    let h2_task = {
+        let h2_conns = Arc::clone(&h2_conns);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = h2_listener.accept().await else {
+                    break;
+                };
+                let acceptor = h2_acceptor.clone();
+                let conn_id = h2_conns.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let resumed = matches!(
+                        stream.get_ref().1.handshake_kind(),
+                        Some(rustls::HandshakeKind::Resumed)
+                    );
+                    let service = hyper::service::service_fn(
+                        move |_req: http::Request<hyper::body::Incoming>| {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("x-conn-id", conn_id.to_string())
+                                .header("x-tls-resumed", resumed.to_string())
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")))
+                                .unwrap();
+                            async { Ok::<_, std::convert::Infallible>(response) }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+                });
+            }
+        })
+    };
+
+    let client = HttpClient::with_root_certificates(vec![ROOT.to_vec()])
+        .unwrap()
+        .with_resolver(Arc::new(FixedDns(h2_addr.ip())));
+    let h2_url = format!("https://upstream.test:{}/h2", h2_addr.port());
+    let send_scoped = |url: &str, scope: Option<&str>| {
+        let client = &client;
+        let url = url.to_owned();
+        let scope = scope.map(str::to_owned);
+        async move {
+            let mut response = client
+                .open_scoped(
+                    request(url),
+                    None,
+                    &local_network(),
+                    Duration::from_secs(3),
+                    scope.as_deref(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            while response.body.read(64).await.unwrap().is_some() {}
+            let header = |name: &str| {
+                response
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| String::from_utf8(value.clone()).unwrap())
+                    .unwrap()
+            };
+            (header("x-conn-id"), header("x-tls-resumed"))
+        }
+    };
+
+    let (a1_conn, a1_resumed) = send_scoped(&h2_url, Some("account:a")).await;
+    let (a2_conn, _) = send_scoped(&h2_url, Some("account:a")).await;
+    let (b1_conn, b1_resumed) = send_scoped(&h2_url, Some("account:b")).await;
+    let (n1_conn, n1_resumed) = send_scoped(&h2_url, None).await;
+    assert_eq!(a1_resumed, "false");
+    assert_eq!(a1_conn, a2_conn, "same scope should reuse H2 connection");
+    assert_ne!(
+        a1_conn, b1_conn,
+        "distinct scopes must not share H2 connections"
+    );
+    assert_eq!(
+        b1_resumed, "false",
+        "distinct scope must not resume account:a TLS ticket"
+    );
+    assert_ne!(
+        a1_conn, n1_conn,
+        "unscoped client must not share H2 connection with scoped client"
+    );
+    assert_ne!(b1_conn, n1_conn);
+    assert_eq!(n1_resumed, "false");
+    h2_task.abort();
+
+    // 2) TLS 1.3 Session Ticket 隔离：Connection: close 强制每次重新握手，
+    // 同 scope 可恢复自身会话，跨 scope 与无 scope 不得复用其他 scope 的票据
+    let h1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_acceptor = test_tls_acceptor(false);
+    let h1_task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = h1_listener.accept().await else {
+                break;
+            };
+            let acceptor = h1_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let resumed = matches!(
+                    stream.get_ref().1.handshake_kind(),
+                    Some(rustls::HandshakeKind::Resumed)
+                );
+                if read_http1_head(&mut stream).await.is_err() {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nX-Conn-Id: 0\r\nX-Tls-Resumed: {resumed}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let h1_url = format!("https://upstream.test:{}/h1", h1_addr.port());
+    let (_, a1_resumed) = send_scoped(&h1_url, Some("account:a")).await;
+    let (_, a2_resumed) = send_scoped(&h1_url, Some("account:a")).await;
+    let (_, b1_resumed) = send_scoped(&h1_url, Some("account:b")).await;
+    let (_, n1_resumed) = send_scoped(&h1_url, None).await;
+    let (_, n2_resumed) = send_scoped(&h1_url, None).await;
+    assert_eq!(a1_resumed, "false");
+    assert_eq!(
+        a2_resumed, "true",
+        "same scope should resume its own TLS 1.3 session"
+    );
+    assert_eq!(
+        b1_resumed, "false",
+        "distinct scope must not resume account:a TLS 1.3 session ticket"
+    );
+    assert_eq!(
+        n1_resumed, "false",
+        "unscoped client must not resume account:a TLS 1.3 session ticket"
+    );
+    assert_eq!(
+        n2_resumed, "true",
+        "unscoped client should keep its own TLS resumption cache"
+    );
+    h1_task.abort();
+}

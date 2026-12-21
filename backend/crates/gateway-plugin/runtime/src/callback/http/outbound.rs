@@ -6,6 +6,7 @@ use gateway_core::upstream::UpstreamSendState;
 use gateway_host::outbound::{HttpClient, HttpError, HttpErrorKind, HttpRequest, NetworkPolicy};
 use gateway_plugin_sdk::{ErrorCode, PluginFault, SendState, call::host as wire};
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
 
 use crate::RpcReply;
 use crate::callback::{CallResources, CallbackScope, HttpStream, denied, invalid};
@@ -46,6 +47,7 @@ impl HttpCallbacks<'_> {
         accounts
             .ensure_exclusive_account_lease(self.call, &account_id)
             .await?;
+        let scope = account_http_scope(&account_id);
         let (reply, status) = self
             .send_with_status(
                 HttpRequest {
@@ -58,6 +60,7 @@ impl HttpCallbacks<'_> {
                 true,
                 None,
                 proxy.as_ref(),
+                Some(scope.as_str()),
             )
             .await?;
         if status == Some(401) {
@@ -99,7 +102,7 @@ impl HttpCallbacks<'_> {
         upstream_purpose: Option<gateway_plugin_sdk::call::upstream_adapter::UpstreamPathPurpose>,
         proxy: Option<&gateway_core::account::OutboundProxy>,
     ) -> Result<RpcReply, PluginFault> {
-        self.send_with_status(request, streaming, upstream_purpose, proxy)
+        self.send_with_status(request, streaming, upstream_purpose, proxy, None)
             .await
             .map(|(reply, _)| reply)
     }
@@ -110,6 +113,7 @@ impl HttpCallbacks<'_> {
         streaming: bool,
         upstream_purpose: Option<gateway_plugin_sdk::call::upstream_adapter::UpstreamPathPurpose>,
         proxy: Option<&gateway_core::account::OutboundProxy>,
+        scope: Option<&str>,
     ) -> Result<(RpcReply, Option<u16>), PluginFault> {
         let Self {
             client,
@@ -126,7 +130,9 @@ impl HttpCallbacks<'_> {
         }
         let timeout = call.network_timeout()?;
         let attempt = call.start_upstream(upstream_purpose)?;
-        let response = client.open(request, proxy, network, timeout).await;
+        let response = client
+            .open_scoped(request, proxy, network, timeout, scope)
+            .await;
         attempt.finish_http(
             response
                 .as_ref()
@@ -322,4 +328,18 @@ pub(in crate::callback) fn http_error(error: HttpError) -> PluginFault {
         UpstreamSendState::Ambiguous => SendState::Ambiguous,
     };
     fault
+}
+
+fn account_http_scope(account_id: &str) -> String {
+    if !account_id.is_empty()
+        && account_id.len() <= 248
+        && !account_id.chars().any(char::is_control)
+    {
+        format!("account:{account_id}")
+    } else {
+        format!(
+            "account-sha256:{}",
+            hex::encode(Sha256::digest(account_id.as_bytes()))
+        )
+    }
 }

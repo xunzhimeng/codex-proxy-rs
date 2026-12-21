@@ -1,3 +1,11 @@
+# v3.67.18
+
+隔离插件 `host.http.account` 出站连接池与 TLS 1.3 会话票据缓存，彻底阻断不同账号在共享代理或直连下复用同一 HTTP/2 连接与 TLS Session Ticket。
+
+- `gateway-plugin/runtime`：`HttpCallbacks::account` 构造账号级 `scope`（`account:{id}` 或超长/含控制字符时的确定性 `account-sha256:<hex>`，不含敏感信息），改调 `HttpClient::open_scoped`；`proxy` 与 `dispatch` 保持无 scope。
+- `gateway-host`：`HttpClient` 持有共享 `roots`，对带 `scope` 的 `ClientKey` 单独构造独立 `rustls::ClientConfig` 与 `Resumption::in_memory_sessions(32)`，并同时用于 HTTPS 代理隧道与源站 TLS，杜绝 `ClientConfig::clone` 跨账号共享 `resumption` 缓存；无 scope 路径维持原有默认行为不变。
+- 配合 `model-quality-test v0.18.8` 补全 Round 2 `__cf_bm`/`_cfuvid` 并清理探活请求体特征。
+
 # v3.67.17
 
 `observer.observe` `RequestCompleted` 在 `turnStateCheck.status == "rotated"` 时通过既有 `call.payload` 附带极小安全白名单摘要（`status`/`transport`/`distinctSessions`/`distinctTokens`/`suspected`），不改 `RequestCompleted` 元数据结构（兼容旧插件与旧宿主 `deny_unknown_fields`）。

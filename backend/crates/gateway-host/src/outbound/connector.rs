@@ -219,7 +219,7 @@ pub(super) fn proxy_credentials(
     )))
 }
 
-pub(super) fn tls(additional_roots: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, HttpError> {
+pub(super) fn roots(additional_roots: Vec<Vec<u8>>) -> Result<Arc<RootCertStore>, HttpError> {
     let mut roots = RootCertStore::empty();
     let certificates = rustls_native_certs::load_native_certs();
     roots.add_parsable_certificates(certificates.certs);
@@ -231,12 +231,22 @@ pub(super) fn tls(additional_roots: Vec<Vec<u8>>) -> Result<Arc<ClientConfig>, H
     if roots.is_empty() {
         return Err(HttpError::invalid("trust roots"));
     }
-    let tls = ClientConfig::builder_with_provider(Arc::new(
+    Ok(Arc::new(roots))
+}
+
+pub(super) fn tls_from_roots(
+    roots: Arc<RootCertStore>,
+    resumption: Option<rustls::client::Resumption>,
+) -> Result<Arc<ClientConfig>, HttpError> {
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| HttpError::invalid("TLS versions"))?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    if let Some(resumption) = resumption {
+        tls.resumption = resumption;
+    }
     Ok(Arc::new(tls))
 }

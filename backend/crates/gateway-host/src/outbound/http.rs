@@ -115,6 +115,7 @@ pub struct HttpClient {
     clients: Mutex<HashMap<ClientKey, ManagedClient>>,
     requests: Arc<Semaphore>,
     resolver: Arc<dyn DnsResolver>,
+    roots: Arc<rustls::RootCertStore>,
     tls: Arc<rustls::ClientConfig>,
 }
 
@@ -127,11 +128,14 @@ impl HttpClient {
     }
 
     pub fn with_root_certificates(additional: Vec<Vec<u8>>) -> Result<Self, HttpError> {
+        let roots = connector::roots(additional)?;
+        let tls = connector::tls_from_roots(roots.clone(), None)?;
         Ok(Self {
             clients: Mutex::new(HashMap::new()),
             requests: Arc::new(Semaphore::new(128)),
             resolver: Arc::new(SystemResolver),
-            tls: connector::tls(additional)?,
+            roots,
+            tls,
         })
     }
 
@@ -141,16 +145,26 @@ impl HttpClient {
         self
     }
 
-    fn client(&self, key: ClientKey) -> ManagedClient {
+    fn client(&self, key: ClientKey) -> Result<ManagedClient, HttpError> {
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(client) = clients.get(&key) {
-            return client.clone();
+            return Ok(client.clone());
         }
-        let connector = Connector::new(key.addresses.clone(), key.proxy.clone(), self.tls.clone());
-        let connector = connector::https(connector, self.tls.as_ref().clone(), !key.websocket);
+        // 带 scope 的客户端（如插件按账号出站）必须独享 TLS ClientConfig 与 session cache，
+        // 防止 ClientConfig::clone 共享内部的 resumption Arc 导致跨账号复用 TLS 1.3 Session Ticket
+        let tls = if key.scope.is_some() {
+            connector::tls_from_roots(
+                self.roots.clone(),
+                Some(rustls::client::Resumption::in_memory_sessions(32)),
+            )?
+        } else {
+            self.tls.clone()
+        };
+        let connector = Connector::new(key.addresses.clone(), key.proxy.clone(), tls.clone());
+        let connector = connector::https(connector, tls.as_ref().clone(), !key.websocket);
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(4)
             .http1_max_buf_size(64 * 1024)
@@ -161,7 +175,7 @@ impl HttpClient {
             clients.clear();
         }
         clients.insert(key, client.clone());
-        client
+        Ok(client)
     }
 
     pub async fn open(
@@ -270,7 +284,7 @@ impl HttpClient {
             proxy: proxy.cloned(),
             scope: scope.map(str::to_owned),
             websocket: websocket_key.is_some(),
-        });
+        })?;
         let mut uri: http::Uri = url
             .as_str()
             .parse()
