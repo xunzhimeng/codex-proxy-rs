@@ -6,8 +6,7 @@ const SESSION_ID: &str = "019b1234-5678-7abc-8def-0123456789ab";
 const THREAD_ID: &str = "019b1234-5679-7def-8abc-0123456789ab";
 const CONTEXT_WINDOW_ID: &str = "3b11bc82-c666-417d-b9ff-2a34fd040385";
 const CLIENT_SESSION_START_TS: u64 = 1_760_000_000_000;
-const CLIENT_SESSION_RAW: &str =
-    r#"{"client_session_id":"019b1234-5678-7abc-8def-0123456789ab","client_session_start_ts":1760000000000}"#;
+const CLIENT_SESSION_RAW: &str = r#"{"client_session_id":"019b1234-5678-7abc-8def-0123456789ab","client_session_start_ts":1760000000000}"#;
 
 fn metadata(window_number: u64) -> Value {
     json!({"session_id":SESSION_ID, "thread_id":THREAD_ID, "turn_id":"source-turn",

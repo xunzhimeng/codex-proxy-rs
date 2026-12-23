@@ -1,3 +1,11 @@
+# v3.67.21
+
+修复 `v3.67.20` CI 阻断并正式发布按 `(Client Key, 账号 installation_id)` 隔离 `ws_request_header_oai_client_session` 及 `ws_request_header_*` 会话标识的完整改动。
+
+- `provider-openai`：修正 `transport/correlation.rs` 与 `tests/provider/contract/correlation.rs` 的 `rustfmt` 格式检查。
+- `frontend`：将 `packageManager` 与 `pnpm-lock.yaml` 中的 `pnpm` 从 `12.6.0` 升级至 `12.30.1`，修复 `pnpm audit` 阻断的严重漏洞 `GHSA-jg5c-8mvg-5wph`（`>=12.0.0 <12.10.0`）。
+- 若从 `v3.67.19` 升级，同步包含 `v3.67.20` 的 `ws_request_header_oai_client_session` 及 `ws_request_header_*` 跨账号/跨 Key 隔离修复。
+
 # v3.67.20
 
 按 `(Client Key, 账号 installation_id)` 隔离出站 `ws_request_header_oai_client_session` 及 `ws_request_header_*` 会话标识，杜绝多账号并发新会话共享客户端会话指纹。

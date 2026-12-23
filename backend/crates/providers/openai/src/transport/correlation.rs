@@ -81,7 +81,10 @@ const WS_REQUEST_HEADER_ID_FIELDS: &[(&str, &str)] = &[
         "ws_request_header_x-codex-parent-thread-id",
         "x-codex-parent-thread-id",
     ),
-    ("ws_request_header_x-client-request-id", "x-client-request-id"),
+    (
+        "ws_request_header_x-client-request-id",
+        "x-client-request-id",
+    ),
 ];
 
 fn update_scope_digest(digest: &mut Sha256, scope: CorrelationScope<'_>) {
@@ -188,7 +191,8 @@ fn scoped_client_session(scope: CorrelationScope<'_>, original: &str) -> String 
         if let Some(Value::Number(ts)) = object.get_mut("client_session_start_ts")
             && let Some(raw_ms) = ts.as_u64()
         {
-            *ts = serde_json::Number::from(raw_ms.saturating_sub(uuidv7_timestamp_offset_ms(scope)));
+            *ts =
+                serde_json::Number::from(raw_ms.saturating_sub(uuidv7_timestamp_offset_ms(scope)));
             changed = true;
         }
         if changed && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(object)) {
