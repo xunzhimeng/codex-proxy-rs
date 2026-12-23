@@ -137,8 +137,13 @@ impl GrokAccountSessionSelector {
             request.deadline().at(),
             request.concurrency_wait_budget(),
         );
+        let diagnostic = request.eligibility().bypasses_local_eligibility();
+        let identity = request.affinity().filter(|_| !diagnostic);
+        let affinity_key = identity
+            .map(crate::GrokSessionAffinityKey::store_key)
+            .transpose()
+            .map_err(affinity_unavailable)?;
         'refresh: loop {
-            let diagnostic = request.eligibility().bypasses_local_eligibility();
             // store 侧常规调度列表不包含停用账号；管理端诊断要对固定账号执行真实上游
             // 验证，这里把不在列表里的 required 账号显式补回候选
             let mut accounts =
@@ -229,12 +234,6 @@ impl GrokAccountSessionSelector {
                 candidates.retain(|candidate| candidate.account.id() == required);
             }
 
-            let affinity_key = request
-                .affinity()
-                .filter(|_| !diagnostic)
-                .map(crate::GrokSessionAffinityKey::store_key)
-                .transpose()
-                .map_err(affinity_unavailable)?;
             let affinity = match affinity_key.as_ref() {
                 Some(key) => Some(ProviderSessionAffinityState::new(
                     key,
@@ -246,13 +245,22 @@ impl GrokAccountSessionSelector {
                 )),
                 None => None,
             };
+            // 相同开场内容可以复用缓存，不作为显式会话归属
+            let session_account = affinity
+                .as_ref()
+                .and_then(ProviderSessionAffinityState::bound_account)
+                .filter(|_| identity.is_some_and(crate::GrokSessionAffinityKey::is_explicit));
             let mut context = AccountSelectionContext {
                 policy: request.account_selection_policy(),
                 now: SystemTime::now(),
                 excluded_accounts: request.excluded_accounts().clone(),
                 busy_accounts: Default::default(),
                 preferred_account: request.required_account().cloned(),
-                bound_session_account: request.continuation_owner.clone(),
+                bound_session_account: request
+                    .continuation_owner
+                    .as_ref()
+                    .or(session_account)
+                    .cloned(),
                 preferred_account_overrides_weight: false,
                 round_robin_cursor: scheduling.round_robin_cursor(),
                 eligibility: request.eligibility(),
@@ -294,9 +302,7 @@ impl GrokAccountSessionSelector {
                                 &candidates,
                                 &mut context,
                                 AccountScheduleOwnership {
-                                    bound_account: affinity
-                                        .as_ref()
-                                        .and_then(ProviderSessionAffinityState::bound_account),
+                                    bound_account: session_account,
                                     pinned_account: request.required_account(),
                                     ..Default::default()
                                 },

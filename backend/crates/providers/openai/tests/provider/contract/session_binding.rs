@@ -1509,6 +1509,15 @@ pub(super) fn context_with_affinity_policy(
     scope: Arc<FrozenAccountScope>,
     policy: gateway_core::account::AccountSelectionPolicy,
 ) -> AttemptContext {
+    affinity_attempt(request_id, scope, policy, None)
+}
+
+pub(super) fn affinity_attempt(
+    request_id: &str,
+    scope: Arc<FrozenAccountScope>,
+    policy: gateway_core::account::AccountSelectionPolicy,
+    required: Option<ProviderAccountId>,
+) -> AttemptContext {
     AttemptContext::new(
         RequestAttemptContext::new(
             ModelRequestId::new(request_id).unwrap(),
@@ -1517,7 +1526,7 @@ pub(super) fn context_with_affinity_policy(
         NonZeroU32::MIN,
         SystemTime::now() + Duration::from_secs(5),
         policy,
-        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+        AccountAttemptContext::new(BTreeSet::new(), required, None).with_account_scope(scope),
         None,
         CancellationToken::new(),
     )

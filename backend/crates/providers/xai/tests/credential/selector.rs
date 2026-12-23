@@ -1489,10 +1489,21 @@ fn affinity_request(
     mode: gateway_core::account::AccountAffinity,
     queue: bool,
 ) -> GrokSessionSelection {
+    affinity_request_with_session(fixture, mode, queue, Some("same-session"))
+}
+
+fn affinity_request_with_session(
+    fixture: &SelectorFixture,
+    mode: gateway_core::account::AccountAffinity,
+    queue: bool,
+    session: Option<&str>,
+) -> GrokSessionSelection {
     use gateway_core::operation::{GenerateRequest, ProtocolPayload};
     let request = fixture.request(BTreeSet::new());
-    let body =
-        serde_json::json!({"model":"grok-4.5", "input":"hello", "prompt_cache_key":"same-session"});
+    let mut body = serde_json::json!({"model":"grok-4.5", "input":"hello"});
+    if let Some(session) = session {
+        body["prompt_cache_key"] = serde_json::json!(session);
+    }
     let generate = GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
             gateway_protocol::openai::OPENAI_PROTOCOL,
@@ -1642,6 +1653,31 @@ async fn relaxed_affinity_follows_scheduling_and_updates_binding() {
             .account_id(),
         next.account_id()
     );
+}
+
+#[tokio::test]
+async fn matching_opening_messages_do_not_prevent_reselection_after_account_loss() {
+    use gateway_core::account::AccountAffinity::{Preferred, Strict};
+
+    for mode in [Preferred, Strict] {
+        let fixture = SelectorFixture::new(&["affinity-a", "affinity-b"]).await;
+        let select = || {
+            fixture
+                .selector
+                .select(affinity_request_with_session(&fixture, mode, false, None))
+        };
+        let first = select().await.unwrap();
+        let primary = first.account_id().clone();
+        drop(first);
+        assert_eq!(fixture.affinity.bindings.lock().unwrap().len(), 1);
+        fixture.store.set_enabled(&primary, false).await.unwrap();
+        let next = select().await.unwrap();
+        let spare = next.account_id().clone();
+        assert_ne!(spare, primary);
+        drop(next);
+        fixture.store.set_enabled(&primary, true).await.unwrap();
+        assert_eq!(select().await.unwrap().account_id(), &spare);
+    }
 }
 
 #[tokio::test]

@@ -3084,7 +3084,7 @@ OpenAI 严格亲和下后代线程的会话账号等待不随普通账号排队�
 
 两层从各自首次入队开始计时，账号重选、Provider 切换或内部重试不重置账号时限。
 请求总期限优先，排队超时不中断已开始的上游生成。密钥排队失败、必须跟随根线程的后代与显式固定账号不触发换号。
-OpenAI 已知会话的原生续写只在原账号排队。若等待超时且尚未发送，三种亲和模式均可在换号预算内尝试一次立即准入。
+OpenAI 已知会话的原生续写只在原账号排队。若等待超时且尚未发送，两种亲和模式均可在换号预算内尝试一次立即准入。
 有空位时返回 `previous_response_not_found`，由客户端携带完整历史重发；没有空位时返回原排队超时。此恢复独立于普通排队换号开关。
 OpenAI 严格模式成功换号后迁移绑定，优先模式临时分流时保留主绑定。
 设置更新须提交两层队列容量、两个超时值和换号开关，对新请求生效
@@ -3108,8 +3108,8 @@ Guardian 以 `subagent_kind` 或 `client_metadata.x-openai-subagent` 值 `guardi
 
 Antigravity [原生生成](#antigravity-客户端原生生成)可从会话头或正文取得会话标识。Chat 只使用 `X-Http-Session-Id` 或其次的 `X-Session-Id`，发给 Google 的 `sessionId` 从该绑定键派生。两种生成入口按 Client Key、模型及入站协议隔离；无有效会话标识或执行计数时不建立绑定。账号资格失效后按调度策略重选，凭据、额度、模型目录和权限仍由 Antigravity 检查
 
-xAI 沿用自身显式会话及对话开头的识别规则，按 Client Key 和模型隔离绑定
-选号使用共享的版本绑定、TTL 和模式；上游 session ID 与原生响应续接由 xAI Provider 管理，完整历史由客户端提交
+xAI 按 Client Key 和模型隔离绑定，依次使用 `prompt_cache_key`、`x-grok-session-id`、`x-grok-conv-id` 识别显式会话。只匹配到对话开头时，原账号失效后可以重选
+选号使用共享的版本绑定、TTL 和模式。上游 session ID 与原生响应续接由 xAI Provider 管理，完整历史由客户端提交
 
 OpenAI 在上述模式下还保留以下协议规则，包括带明确 Claude Code 会话身份的 [Messages 请求](#messages-请求)：
 
@@ -3129,7 +3129,11 @@ Chat Completions 和 Responses 通过原生 OpenAI Provider 选号时，优先�
 1. Chat Completions 和 Responses 先读取 `X-Session-ID`，再读取 `X-Conversation-ID`，跳过空值和纯空白值。同一 Client Key 下，两个接口按相同的头名和值共享绑定。头名不同则分别绑定
 2. 仅 Responses 继续匹配客户端显式提供的 `prompt_cache_key`，缺少缓存键时按上游模型、开头的指令和首条用户消息的文本匹配。后续消息和工具列表不参与匹配
 
-这些提示只用于选号，沿用当前模式的等待、分流和迁移规则。两个扩展头按业务头透传，网关不会用它们生成 `session-id`、`prompt_cache_key` 或原生续接身份。没有可用提示或使用 `relaxed` 模式时按普通调度选号
+这些提示只用于选号，沿用当前模式的等待、分流和迁移规则。两个扩展头按业务头透传，网关不会用它们生成 `session-id`、`prompt_cache_key` 或原生续接身份。
+
+只有 `prompt_cache_key` 或相同开场内容时，OpenAI 将匹配的账号作为缓存偏好。请求进入选号器前已指定账号时，网关仍检查指定账号的资格，跳过这类缓存偏好的读写。
+
+缓存偏好读写超时时，`preferred` 可以继续执行，`strict` 在发送前拒绝请求。没有可用提示或使用 `relaxed` 模式时按普通调度选号
 
 `sessionAffinityTtlHours` 是账号绑定及其会话关联的滑动保留时长，单位小时，默认 24，取值 1～720。
 各类请求统一在发送前成功准入时按请求冻结值续期。

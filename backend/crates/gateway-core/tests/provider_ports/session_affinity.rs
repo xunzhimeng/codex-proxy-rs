@@ -143,6 +143,7 @@ fn relaxed_does_not_prefer_primary_and_admits_the_scheduled_account() {
     let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy);
     state.apply_preference(&mut context);
     assert!(context.preferred_account.is_none());
+    assert!(context.bound_session_account.is_none());
     let selected = ProviderAccountId::new("acct_backup").unwrap();
     assert_eq!(state.claim(&selected, true, false).account, &selected);
 }
@@ -154,7 +155,9 @@ fn native_pinned_account_keeps_its_preference_and_does_not_replace_primary() {
     let state = ProviderSessionAffinityState::new(&key, Some(binding()), context.policy);
     let pinned = ProviderAccountId::new("acct_native_owner").unwrap();
     context.preferred_account = Some(pinned.clone());
+    context.bound_session_account = Some(pinned.clone());
     state.apply_preference(&mut context);
+    assert_eq!(context.bound_session_account.as_ref(), Some(&pinned));
     assert_eq!(context.preferred_account.as_ref(), Some(&pinned));
     assert_eq!(
         state.claim(&pinned, false, true).account,
