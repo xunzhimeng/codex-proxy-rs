@@ -64,6 +64,7 @@ const ID_FIELDS: &[&str] = &[
 ];
 const CONTEXT_ID_FIELDS: &[&str] = &["session_id", "thread_id"];
 const METADATA_FIELDS: &[&str] = &["turnMetadata", "turn_metadata", "x-codex-turn-metadata"];
+const CLIENT_SESSION_KEY: &str = "ws_request_header_oai_client_session";
 // Live 的 x-session-id 与 voice-session-id 是业务会话引用，必须原样传递
 const ID_HEADERS: &[&str] = &[
     "session-id",
@@ -71,6 +72,16 @@ const ID_HEADERS: &[&str] = &[
     "x-codex-window-id",
     "x-codex-parent-thread-id",
     "x-client-request-id",
+];
+const WS_REQUEST_HEADER_ID_FIELDS: &[(&str, &str)] = &[
+    ("ws_request_header_session-id", "session-id"),
+    ("ws_request_header_thread-id", "thread-id"),
+    ("ws_request_header_x-codex-window-id", "x-codex-window-id"),
+    (
+        "ws_request_header_x-codex-parent-thread-id",
+        "x-codex-parent-thread-id",
+    ),
+    ("ws_request_header_x-client-request-id", "x-client-request-id"),
 ];
 
 fn update_scope_digest(digest: &mut Sha256, scope: CorrelationScope<'_>) {
@@ -160,6 +171,50 @@ fn scoped_field_id(scope: CorrelationScope<'_>, field: &str, original: &str) -> 
         return format!("{}:{number}", scoped_id(scope, thread_id));
     }
     scoped_id(scope, original)
+}
+
+/// 按 (Client Key, 账号安装身份) 隔离 `ws_request_header_oai_client_session`：
+/// JSON 对象形式重写 `client_session_id` 并按同作用域偏移回退 `client_session_start_ts`；
+/// 不透明字符串按 `scoped_id` 确定性映射，避免多账号并发新会话共享客户端会话指纹
+fn scoped_client_session(scope: CorrelationScope<'_>, original: &str) -> String {
+    if let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(original) {
+        let mut changed = false;
+        if let Some(Value::String(id)) = object.get_mut("client_session_id")
+            && !id.is_empty()
+        {
+            *id = scoped_id(scope, id);
+            changed = true;
+        }
+        if let Some(Value::Number(ts)) = object.get_mut("client_session_start_ts")
+            && let Some(raw_ms) = ts.as_u64()
+        {
+            *ts = serde_json::Number::from(raw_ms.saturating_sub(uuidv7_timestamp_offset_ms(scope)));
+            changed = true;
+        }
+        if changed && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(object)) {
+            return encoded;
+        }
+    }
+    scoped_id(scope, original)
+}
+
+fn map_correlation_fields(object: &mut Map<String, Value>, scope: CorrelationScope<'_>) -> usize {
+    let mut changed = map_fields(object, scope, ID_FIELDS);
+    for (key, header) in WS_REQUEST_HEADER_ID_FIELDS {
+        if let Some(Value::String(value)) = object.get_mut(*key)
+            && !value.is_empty()
+        {
+            *value = scoped_field_id(scope, header, value);
+            changed += 1;
+        }
+    }
+    if let Some(Value::String(value)) = object.get_mut(CLIENT_SESSION_KEY)
+        && !value.is_empty()
+    {
+        *value = scoped_client_session(scope, value);
+        changed += 1;
+    }
+    changed
 }
 
 /// Search 的 id 是会话关联键，仅替换该值的原始字节，保留其他字段、重复键和空白
@@ -253,11 +308,11 @@ pub(crate) fn scope_mcp_metadata(
 fn scope_metadata(value: &mut Value, scope: CorrelationScope<'_>) {
     match value {
         Value::Object(object) => {
-            map_fields(object, scope, ID_FIELDS);
+            map_correlation_fields(object, scope);
         }
         Value::String(raw) => {
             if let Ok(Value::Object(mut object)) = serde_json::from_str(raw)
-                && map_fields(&mut object, scope, ID_FIELDS) > 0
+                && map_correlation_fields(&mut object, scope) > 0
                 && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(object))
             {
                 *raw = encoded;
@@ -346,7 +401,7 @@ pub(super) fn scope_request(
         return;
     };
     if let Some(object) = body.as_object_mut() {
-        map_fields(object, scope, ID_FIELDS);
+        map_correlation_fields(object, scope);
         // 官方 Guardian 的复合缓存键引用父线程；自定义键仍作为一个整体隔离
         if let Some(cache) =
             gateway_protocol::request::prompt_cache_key(object).filter(|v| !v.is_empty())
@@ -364,7 +419,7 @@ pub(super) fn scope_request(
             }
         }
         if let Some(Value::Object(metadata)) = object.get_mut("client_metadata") {
-            map_fields(metadata, scope, ID_FIELDS);
+            map_correlation_fields(metadata, scope);
             for key in METADATA_FIELDS {
                 if let Some(value) = metadata.get_mut(*key) {
                     scope_metadata(value, scope);

@@ -156,12 +156,35 @@ fn assert_isolated_request(
     if !switched {
         assert_eq!(headers["x-client-request-id"], headers["thread-id"]);
     }
-    for metadata in [body, &body["client_metadata"]] {
-        assert_eq!(
-            metadata.get(CLIENT_SESSION_KEY),
-            (!switched).then(|| json!(CLIENT_SESSION)).as_ref()
+    let scoped_client_session = if switched {
+        for metadata in [body, &body["client_metadata"]] {
+            assert!(metadata.get(CLIENT_SESSION_KEY).is_none());
+            assert!(metadata.get("ws_request_header_thread-id").is_none());
+        }
+        None
+    } else {
+        let scoped = body["client_metadata"][CLIENT_SESSION_KEY]
+            .as_str()
+            .expect("scoped client session");
+        assert_ne!(scoped, CLIENT_SESSION);
+        let parsed: Value = serde_json::from_str(scoped).unwrap();
+        assert_scoped_id(
+            parsed["client_session_id"].as_str().unwrap(),
+            "example-session",
         );
-    }
+        let start_ts = parsed["client_session_start_ts"].as_u64().unwrap();
+        assert!(start_ts < 1_760_000_000_000 && 1_760_000_000_000 - start_ts <= 3_600_000);
+        assert_eq!(body.get(CLIENT_SESSION_KEY), Some(&json!(scoped)));
+        assert_eq!(
+            body.get("ws_request_header_thread-id"),
+            body.get("thread_id")
+        );
+        assert_eq!(
+            body["client_metadata"].get("ws_request_header_thread-id"),
+            body.get("thread_id")
+        );
+        Some(scoped.to_owned())
+    };
     for (name, values) in CLIENT_ACCOUNT_HEADERS {
         let actual: Vec<_> = headers
             .get_all(*name)
@@ -200,7 +223,16 @@ fn assert_isolated_request(
     let mut expected_turn_metadata = if switched {
         Map::new()
     } else {
-        client_account_metadata()
+        let mut expected = client_account_metadata();
+        expected.insert(
+            CLIENT_SESSION_KEY.into(),
+            json!(scoped_client_session.as_deref().unwrap()),
+        );
+        expected.insert(
+            "ws_request_header_thread-id".into(),
+            body["thread_id"].clone(),
+        );
+        expected
     };
     expected_turn_metadata.insert("parent_response_id".to_owned(), json!("client-correlation"));
     expected_turn_metadata.insert("workspace".to_owned(), json!("/工作区"));

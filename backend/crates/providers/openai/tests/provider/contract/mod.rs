@@ -8121,9 +8121,11 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
         third_body["prompt_cache_key"],
         first_body["prompt_cache_key"]
     );
-    assert_eq!(
-        third_body["client_metadata"]["ws_request_header_oai_client_session"],
-        "old-client-session"
+    assert_scoped_id(
+        third_body["client_metadata"]["ws_request_header_oai_client_session"]
+            .as_str()
+            .expect("scoped client session"),
+        "old-client-session",
     );
 }
 

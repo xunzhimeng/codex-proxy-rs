@@ -5,6 +5,9 @@ use super::*;
 const SESSION_ID: &str = "019b1234-5678-7abc-8def-0123456789ab";
 const THREAD_ID: &str = "019b1234-5679-7def-8abc-0123456789ab";
 const CONTEXT_WINDOW_ID: &str = "3b11bc82-c666-417d-b9ff-2a34fd040385";
+const CLIENT_SESSION_START_TS: u64 = 1_760_000_000_000;
+const CLIENT_SESSION_RAW: &str =
+    r#"{"client_session_id":"019b1234-5678-7abc-8def-0123456789ab","client_session_start_ts":1760000000000}"#;
 
 fn metadata(window_number: u64) -> Value {
     json!({"session_id":SESSION_ID, "thread_id":THREAD_ID, "turn_id":"source-turn",
@@ -74,6 +77,8 @@ fn payload(websocket: bool, window_number: u64) -> ProtocolPayload {
             "x-client-turn-id":"source-turn",
             "x-codex-window-id":format!("{THREAD_ID}:{window_number}"), "x-codex-parent-thread-id":SESSION_ID,
             "x-codex-turn-metadata":full.to_string(),
+            "ws_request_header_oai_client_session":CLIENT_SESSION_RAW,
+            "ws_request_header_thread-id":THREAD_ID,
             "ws_request_header_traceparent":"00-11111111111111111111111111111111-2222222222222222-01",
             "ws_request_header_tracestate":"vendor=source",
             "ws_request_header_sentry-trace":"source-trace",
@@ -419,6 +424,18 @@ async fn client_account_correlation_isolates_accounts_and_keys_across_transports
             assert_eq!(git["branch"], "main");
             assert_eq!(git["headCommitSha"], "a".repeat(40));
             assert_eq!(git["detached"], false);
+            assert_eq!(flat["ws_request_header_thread-id"], flat["thread_id"]);
+            let client_session_raw = flat["ws_request_header_oai_client_session"]
+                .as_str()
+                .expect("scoped oai_client_session");
+            assert_ne!(client_session_raw, CLIENT_SESSION_RAW);
+            let client_session: Value = serde_json::from_str(client_session_raw).unwrap();
+            assert_eq!(client_session["client_session_id"], flat["session_id"]);
+            let mapped_start_ts = client_session["client_session_start_ts"].as_u64().unwrap();
+            assert_eq!(
+                CLIENT_SESSION_START_TS - mapped_start_ts,
+                uuidv7_millis(SESSION_ID) - uuidv7_millis(flat["session_id"].as_str().unwrap()),
+            );
             assert_scoped_id(body["prompt_cache_key"].as_str().unwrap(), SESSION_ID);
             assert_eq!(body["prompt_cache_key"], flat["session_id"]);
             captures.push((
@@ -426,6 +443,7 @@ async fn client_account_correlation_isolates_accounts_and_keys_across_transports
                     flat["session_id"].clone(),
                     flat["thread_id"].clone(),
                     flat["turn_id"].clone(),
+                    flat["ws_request_header_oai_client_session"].clone(),
                 ],
                 body["prompt_cache_key"].clone(),
                 previous_turn.clone(),
@@ -441,8 +459,9 @@ async fn client_account_correlation_isolates_accounts_and_keys_across_transports
     for index in [13, 14, 15] {
         assert_eq!(captures[12], captures[index]);
     }
-    // 同 Client Key 换号必须彻底切换会话、线程、缓存键及 UUIDv7 时间戳
+    // 同 Client Key 换号必须彻底切换会话、线程、缓存键、客户端会话及 UUIDv7 时间戳
     assert_ne!(captures[0].0, captures[8].0);
+    assert_ne!(captures[0].0[3], captures[8].0[3]);
     assert_ne!(captures[0].1, captures[8].1);
     assert_ne!(
         uuidv7_millis(captures[0].0[0].as_str().unwrap()),
@@ -451,8 +470,10 @@ async fn client_account_correlation_isolates_accounts_and_keys_across_transports
     assert_eq!(captures[0].2, captures[8].2);
     // 不同 Client Key 落在同账号也必须保持隔离
     assert_ne!(captures[0].0, captures[12].0);
+    assert_ne!(captures[0].0[3], captures[12].0[3]);
     assert_ne!(captures[0].1, captures[12].1);
     assert_ne!(captures[8].0, captures[12].0);
+    assert_ne!(captures[8].0[3], captures[12].0[3]);
     assert_ne!(captures[8].1, captures[12].1);
     assert_ne!(
         uuidv7_millis(captures[0].0[0].as_str().unwrap()),

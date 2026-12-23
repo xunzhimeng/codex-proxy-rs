@@ -1,3 +1,10 @@
+# v3.67.20
+
+按 `(Client Key, 账号 installation_id)` 隔离出站 `ws_request_header_oai_client_session` 及 `ws_request_header_*` 会话标识，杜绝多账号并发新会话共享客户端会话指纹。
+
+- `provider-openai`：`transport/correlation.rs` 新增 `scoped_client_session` 与 `map_correlation_fields`，覆盖顶层正文、`client_metadata` 以及 `turnMetadata`/`turn_metadata`/`x-codex-turn-metadata`（含请求头副本）；对 JSON 对象形式的 `ws_request_header_oai_client_session` 确定性重写 `client_session_id` 并按同作用域偏移回退 `client_session_start_ts`（保持同号因果时序、阻断跨号与跨 Key 关联），对不透明字符串按 `scoped_id` 确定性映射；同时补齐 `ws_request_header_session-id`/`thread-id`/`x-codex-window-id`/`x-codex-parent-thread-id`/`x-client-request-id` 的作用域隔离。
+- 跨号切换时既有剥离策略及 `input` 内业务工具结果元数据保持不变；补充并更新 `account_isolation`、`correlation` 与 `affinity` 合同测试。
+
 # v3.67.19
 
 `turnStateCheck` 新增独立单会话连续 `rotated` 计数 `sessionStreak` 并经 `observer.observe` `call.payload` 双向兼容透传，用于在保持账号级防误报语义的前提下捕获单会话持续换票异常。
