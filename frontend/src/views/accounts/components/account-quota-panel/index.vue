@@ -3,13 +3,14 @@ import type { Account } from '@/api'
 
 import { ZDialog, ZEmpty, ZScrollbar } from '@codex-proxy/ui'
 
-import { ChartNoAxesCombined, Link2, RefreshCw, TicketCheck, UserRound } from '@lucide/vue'
+import { ChartNoAxesCombined, Link2, MonitorSmartphone, RefreshCw, TicketCheck, UserRound } from '@lucide/vue'
 
 import { computed, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import { formatRelativeTime } from '@/utils/relative-time'
 import { groupedAccountQuotaWindows, orderedPanelQuotaWindows } from '../../constants'
+import AccountDevicesModal from '../account-devices-modal/index.vue'
 import AccountProfileModal from '../account-profile-modal/index.vue'
 import AccountQuotaForecastModal from '../account-quota-forecast-modal/index.vue'
 import AccountQuotaCredits from './Credits.vue'
@@ -50,6 +51,7 @@ const quotaEntries = computed(() => {
 })
 const creditsOpen = shallowRef(false)
 const profileOpen = shallowRef(false)
+const devicesOpen = shallowRef(false)
 const forecastOpen = shallowRef(false)
 const hasPlanBadge = computed(() =>
   Boolean(props.account.planType)
@@ -68,7 +70,7 @@ const emptyQuotaTitle = computed(() => {
 })
 const hasActions = computed(() => {
   const { quotaForecast, quotaRefresh, quotaSettingsSupported, resetCredits, quotaCredits } = props.account.capabilities
-  return hasPersonalInfo.value || quotaForecast || quotaRefresh || quotaSettingsSupported || resetCredits || quotaCredits
+  return props.account.capabilities.devices || hasPersonalInfo.value || quotaForecast || quotaRefresh || quotaSettingsSupported || resetCredits || quotaCredits
 })
 const lastRefreshed = computed(() => {
   const { upstream, quota } = props.account
@@ -112,6 +114,15 @@ watch(() => props.account.capabilities.quotaForecast, (available) => {
           @click="profileOpen = true"
         >
           <UserRound class="size-3.5" />
+        </QuotaActionButton>
+        <QuotaActionButton
+          v-if="account.capabilities.devices"
+          :label="t('accounts.devices.title')"
+          :pressed="devicesOpen"
+          aria-haspopup="dialog"
+          @click="devicesOpen = true"
+        >
+          <MonitorSmartphone class="size-3.5" />
         </QuotaActionButton>
         <QuotaSettings
           v-if="account.capabilities.quotaSettingsSupported"
@@ -181,6 +192,7 @@ watch(() => props.account.capabilities.quotaForecast, (available) => {
     </div>
   </section>
 
+  <AccountDevicesModal v-if="account.capabilities.devices" v-model="devicesOpen" :account="account" />
   <AccountProfileModal
     v-if="hasPersonalInfo"
     v-model="profileOpen"

@@ -20,6 +20,7 @@ pub(super) enum AccountEndpoint {
     ResetCredits,
     Profile,
     Subscription,
+    Devices,
 }
 
 impl CodexResponsesRequest {
@@ -205,8 +206,10 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<HeaderMap> {
         let profile = self.profile.snapshot();
-        // 账号接口按所选账号已冻结画像（优先账号绑定画像，否则全局画像）选择 Desktop 或 CLI 头
-        let headers = if profile.client_kind == ClientKind::Desktop {
+        // 登录设备只有 Desktop 调用链，其他账号接口按所选账号已冻结画像（优先账号绑定画像，否则全局画像）选择 Desktop 或 CLI 头
+        let headers = if profile.client_kind == ClientKind::Desktop
+            || matches!(endpoint, AccountEndpoint::Devices)
+        {
             desktop_webview_headers(&profile, context, endpoint)?
         } else {
             build_codex_account_headers(&profile, context.authorization, context.account_id)?
