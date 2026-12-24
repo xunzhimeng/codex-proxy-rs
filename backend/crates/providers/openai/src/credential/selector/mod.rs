@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gateway_core::account::{AccountFeedbackStats, CredentialRevision, ProviderAccountId};
 use gateway_core::concurrency::{ConcurrencyWaitQueue, QueueRejection};
@@ -291,7 +291,7 @@ pub enum CredentialSelectionError {
     #[error("session bound account is refreshing authentication credentials")]
     SessionAuthRefreshing { retry_after: Duration },
     #[error("all eligible Codex accounts have exhausted their quota")]
-    QuotaExhausted,
+    QuotaExhausted { reset_at: Option<SystemTime> },
     #[error("Codex account capacity is unavailable")]
     CapacityUnavailable { retry_after: Option<Duration> },
     #[error("Codex account data is invalid")]
