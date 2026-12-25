@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::billing::{OpenAiBillingUsage, openai_billing_breakdown_with_override};
 use crate::credential::{
-    CodexCredentialLease, CodexCredentialQuotaService, CodexCredentialSelector, CodexOAuthSecret,
+    CodexCredentialLease, CodexCredentialQuotaService, CodexCredentialSelector,
     CredentialSelectionError,
 };
 use crate::provider::execution::{build_cookie_header, codex_request_context};
@@ -120,10 +120,7 @@ pub(crate) fn run_codex_video_read_bridge(params: CodexVideoBridgeParams) -> Eve
             .authentication()
             .authorization_header()
             .map_err(|_| provider_error(ProviderErrorKind::Unauthorized, UpstreamSendState::NotSent))?;
-        let is_fedramp = lease
-            .authentication()
-            .oauth()
-            .is_some_and(CodexOAuthSecret::has_fedramp_routing_claim);
+        let is_fedramp = lease.authentication().fedramp_routing();
         let profile = client.profile_state().snapshot();
         let remote = CodexVideoRemote::new(
             client.http_client().clone(),

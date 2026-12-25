@@ -16,7 +16,7 @@ use crate::profile::CodexWireProfileState;
 use crate::transport::subscription::CodexSubscription;
 use crate::transport::{
     CodexBackendClient, CodexClientError, CodexProfileAvatar, CodexProfileAvatarFetchError,
-    CodexProfileStatistics, fetch_profile_avatar,
+    CodexProfileStatistics,
 };
 
 use super::{CodexCredentialRepository, account_request::AccountRequestIdentity};
@@ -133,21 +133,25 @@ impl CodexCredentialProfileService {
         }
     }
 
-    async fn account_profile_client(
+    async fn account_client(
         &self,
-        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+        identity: &AccountRequestIdentity,
     ) -> Result<CodexBackendClient, CodexProfileStatisticsError> {
         let profile = self
             .profile
-            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
+            .resolve_account_request_profile(
+                self.runtime_policy.as_ref(),
+                identity.account.client_profile(),
+            )
             .await
             .map_err(|_| CodexProfileStatisticsError::TransportUnavailable)?;
-        Ok(CodexBackendClient::new(
+        let client = CodexBackendClient::new(
             self.http.clone(),
             self.base_url.clone(),
             self.profile.clone(),
         )
-        .with_request_profile(profile))
+        .with_request_profile(profile);
+        identity.client(&client).map_err(map_client_error)
     }
 
     /// 订阅只按需读取；不缓存、不刷新凭据，也不更新额度状态
@@ -161,13 +165,9 @@ impl CodexCredentialProfileService {
             return Ok(None);
         };
         let request_id = format!("subscription_{}", Uuid::now_v7().simple());
-        let subscription = identity
-            .client(
-                &self
-                    .account_profile_client(account.client_profile())
-                    .await?,
-            )
-            .map_err(map_client_error)?
+        let subscription = self
+            .account_client(&identity)
+            .await?
             .fetch_subscription(identity.context(&request_id), upstream_account_id)
             .await;
         // 请求期间重新授权、换绑或删除账号时，丢弃旧身份的结果
@@ -194,9 +194,7 @@ impl CodexCredentialProfileService {
         account_id: &ProviderAccountId,
     ) -> Result<CodexProfileStatistics, CodexProfileStatisticsError> {
         let identity = self.account_authentication(account_id).await?;
-        let client = self
-            .account_profile_client(identity.account.client_profile())
-            .await?;
+        let client = self.account_client(&identity).await?;
         self.fetch_profile_statistics(&client, &identity).await
     }
 
@@ -206,9 +204,7 @@ impl CodexCredentialProfileService {
         identity: &AccountRequestIdentity,
     ) -> Result<CodexProfileStatistics, CodexProfileStatisticsError> {
         let request_id = format!("profile_statistics_{}", Uuid::now_v7().simple());
-        let statistics = identity
-            .client(client)
-            .map_err(map_client_error)?
+        let statistics = client
             .fetch_profile_statistics(identity.context(&request_id))
             .await
             .map_err(map_client_error)?;
@@ -254,9 +250,7 @@ impl CodexCredentialProfileService {
     ) -> Result<CodexProfileAvatar, CodexProfileAvatarError> {
         let identity = self.account_authentication(account_id).await?;
         let account = &identity.account;
-        let client = self
-            .account_profile_client(account.client_profile())
-            .await?;
+        let client = self.account_client(&identity).await?;
         let source = match self
             .cached_avatar_source(&crate::request_identity::oauth_identity_key(account))
         {
@@ -267,24 +261,10 @@ impl CodexCredentialProfileService {
                 .image_url
                 .ok_or(CodexProfileAvatarError::Missing)?,
         };
-        let http = if account.outbound_proxy().is_some() {
-            crate::transport::client::build_account_http_client(
-                account.id().as_str(),
-                account.outbound_proxy(),
-            )
-            .map_err(|_| CodexProfileAvatarError::TransportUnavailable)?
-        } else {
-            self.http.clone()
-        };
-        fetch_profile_avatar(
-            &http,
-            &self.base_url,
-            &client.profile_state().snapshot(),
-            &source,
-            identity.context("profile_avatar"),
-        )
-        .await
-        .map_err(map_avatar_fetch_error)
+        client
+            .fetch_profile_avatar(&source, identity.context("profile_avatar"))
+            .await
+            .map_err(map_avatar_fetch_error)
     }
 
     fn cached_avatar_source(&self, identity: &str) -> Option<String> {

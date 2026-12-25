@@ -148,6 +148,7 @@ impl StubAccountStore {
                 principal: None,
                 installation_id: uuid::Uuid::new_v4().to_string(),
                 access_token: access_token.to_owned(),
+                pat_fedramp: false,
                 refresh_token: None,
                 id_token: None,
                 client_id: None,

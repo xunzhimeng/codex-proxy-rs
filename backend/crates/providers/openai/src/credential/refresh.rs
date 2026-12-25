@@ -64,8 +64,10 @@ fn build_rotated_secret(current: CodexOAuthSecret, tokens: &TokenPair) -> CodexO
         access_token: current_access_token,
         refresh_token: current_refresh_token,
         id_token: current_id_token,
+        ..
     } = current;
     CodexOAuthSecret {
+        pat_fedramp: false,
         access_token: tokens
             .access_token
             .as_deref()

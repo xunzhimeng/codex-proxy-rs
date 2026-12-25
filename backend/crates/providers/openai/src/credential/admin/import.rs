@@ -83,17 +83,13 @@ impl CodexCredentialAdminService {
             .starts_with("at-")
         {
             let token = secret.access_token.expose_secret().trim();
-            let metadata = self
+            let (verified, metadata) = self
                 .personal_access_token_client
                 .as_ref()
                 .ok_or(PersonalAccessTokenError::Unavailable)?
-                .personal_access_token_metadata(token, proxy)
+                .verify_personal_access_token(token, proxy)
                 .await?;
-            secret = CodexOAuthSecret {
-                access_token: SecretString::from(token),
-                refresh_token: None,
-                id_token: None,
-            };
+            secret = verified;
             access_token_expires_at = None;
             metadata
         } else {
@@ -151,6 +147,7 @@ impl CodexCredentialAdminService {
                 return Err(CodexCredentialAdminError::InvalidCredential);
             }
             let secret = CodexOAuthSecret {
+                pat_fedramp: false,
                 access_token: SecretString::from(access_token),
                 refresh_token: refresh_token.map(SecretString::from),
                 id_token,
@@ -177,6 +174,7 @@ impl CodexCredentialAdminService {
             .filter(|value| !value.trim().is_empty())
             .ok_or(CodexCredentialAdminError::InvalidCredential)?;
         let secret = CodexOAuthSecret {
+            pat_fedramp: false,
             access_token: SecretString::from(access_token),
             // RT 未轮换或为空时仍保留导入提供的 RT，保证本次补全不会丢失后续刷新能力
             refresh_token: tokens
