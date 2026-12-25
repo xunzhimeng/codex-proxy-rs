@@ -150,6 +150,11 @@ async fn http_history_follows_completed_output_on_its_own_connection() {
             .iter()
             .find(|event| event["stage"] == "provider.request.outbound")
             .unwrap()["data"];
+        assert_eq!(
+            outbound["input"]["items"],
+            sent["input"].as_array().unwrap().len(),
+            "turn {turn}"
+        );
         if matches!(turn, 1 | 2 | 4 | 8 | 9 | 10 | 12 | 15) {
             assert_eq!(sent["previous_response_id"], format!("resp_{}", turn - 1));
             let delta = if turn == 12 {
@@ -158,7 +163,7 @@ async fn http_history_follows_completed_output_on_its_own_connection() {
                 json!([history.last().unwrap()])
             };
             assert_eq!(sent["input"], delta, "turn {turn}");
-            assert!(outbound["fields"]["previous_response_id"].is_object());
+            assert_eq!(outbound["hasPreviousResponse"], true);
             assert_eq!(outbound["input"]["reasoningItems"], 0);
             assert_eq!(
                 outbound["input"].get("firstReasoningIndex"),
@@ -167,6 +172,7 @@ async fn http_history_follows_completed_output_on_its_own_connection() {
         } else {
             assert!(sent.get("previous_response_id").is_none(), "turn {turn}");
             assert_eq!(sent["input"], json!(history));
+            assert_eq!(outbound["hasPreviousResponse"], false);
             if turn > 0 {
                 assert_eq!(outbound["input"]["reasoningItems"], 1);
                 assert_eq!(outbound["input"]["firstReasoningIndex"], 1);

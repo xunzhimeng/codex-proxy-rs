@@ -1,117 +1,101 @@
-//! 从已解析的 Responses 对象提取安全证据，不改变正文或协议处理
+//! 从已解析的 Responses 对象提取诊断计数和关联标识，不遍历正文内容
 
 use std::collections::BTreeMap;
 
-use gateway_core::diagnostics::{TraceContext, body_fingerprint, json_fingerprint};
+use gateway_core::diagnostics::{TraceContext, body_fingerprint};
+use gateway_core::operation::GenerateRequest;
 use gateway_protocol::openai::events::extract_usage;
 use serde_json::{Map, Value, json};
 
 use crate::transport::protocol::responses::CodexResponsesRequest;
 
-const INPUT_ITEM_SAMPLE: usize = 64;
-const INPUT_BLOCK_SIZE: usize = 16;
-const MAX_INPUT_BLOCKS: usize = 32;
+pub(crate) fn record_input(trace: &TraceContext, request: &GenerateRequest) {
+    if !trace.is_enabled() {
+        return;
+    }
+    let body = request.protocol_payload().body();
+    trace.record_evidence(
+        "provider.request.input",
+        json!({
+            "transport": "provider_input",
+            "tools": tool_count(body),
+            "input": input_summary(body),
+        }),
+    );
+}
 
-pub(crate) fn record_request(
+pub(crate) fn record_outbound(
     trace: &TraceContext,
     stage: &'static str,
     body: &Map<String, Value>,
     transport: &'static str,
-    headers: Option<&reqwest::header::HeaderMap>,
+    headers: &reqwest::header::HeaderMap,
 ) {
     if !trace.is_enabled() {
         return;
     }
-    let fields = [
-        "model",
-        "client_metadata",
-        "prompt_cache_key",
-        "instructions",
-        "tools",
-        "reasoning",
-        "text",
-        "service_tier",
-        "tool_choice",
-        "parallel_tool_calls",
-        "previous_response_id",
-    ]
-    .into_iter()
-    .map(|key| {
-        (
-            key.to_owned(),
-            body.get(key).map_or(Value::Null, json_fingerprint),
-        )
-    })
-    .collect::<Map<_, _>>();
-    let input = body.get("input");
-    let items = input.and_then(Value::as_array);
-    // 统计当前阶段的完整数组，增量出站时不补回已省略的历史
+    let correlation = [
+        "session_id", "thread_id", "x-codex-session-id", "x-codex-thread-id",
+        "x-codex-window-id", "x-codex-turn-state", "x-codex-client-metadata",
+    ].into_iter().map(|name| {
+        let values = headers.get_all(name);
+        (name.to_owned(), json!({
+            "values": values.iter().take(4).map(|value| body_fingerprint(value.as_bytes())).collect::<Vec<_>>(),
+            "omittedValues": values.iter().count().saturating_sub(4),
+        }))
+    }).collect::<Map<_, _>>();
+    // 缓存键按 JSON 字符串编码，与已存重放记录使用同一比较口径
+    let fields = match body.get("prompt_cache_key") {
+        None => json!({"prompt_cache_key": null}),
+        Some(key) => {
+            identifier(key).map_or_else(|| json!({}), |id| json!({"prompt_cache_key": id}))
+        }
+    };
+    trace.record_evidence(
+        stage,
+        json!({
+            "transport": transport,
+            "correlation": correlation,
+            "fields": fields,
+            "hasPreviousResponse": body.get("previous_response_id").is_some_and(Value::is_string),
+            "tools": tool_count(body),
+            "input": input_summary(body),
+        }),
+    );
+}
+
+fn tool_count(body: &Map<String, Value>) -> Option<usize> {
+    body.get("tools").and_then(Value::as_array).map(Vec::len)
+}
+
+// 仅查看每项的类型和角色，增量出站时不补回已省略的历史
+fn input_summary(body: &Map<String, Value>) -> Value {
+    let items = body.get("input").and_then(Value::as_array);
+    let mut messages = 0_usize;
     let mut reasoning_items = 0_usize;
     let mut first_reasoning_index = None;
     for (index, item) in items.into_iter().flatten().enumerate() {
-        if item.get("type").and_then(Value::as_str) == Some("reasoning") {
-            reasoning_items += 1;
-            first_reasoning_index.get_or_insert(index);
+        match item.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {
+                reasoning_items += 1;
+                first_reasoning_index.get_or_insert(index);
+            }
+            Some("message") => messages += 1,
+            None if item.get("role").is_some() => messages += 1,
+            _ => {}
         }
     }
-    // 仅存白名单分类，未知类型不能把客户端提供的标识写入诊断
-    let item_kinds = items
-        .into_iter()
-        .flatten()
-        .take(INPUT_ITEM_SAMPLE)
-        .map(|item| match item.get("type").and_then(Value::as_str) {
-            Some(
-                "function_call_output"
-                | "custom_tool_call_output"
-                | "computer_call_output"
-                | "local_shell_call_output"
-                | "tool_search_output",
-            ) => "tool_result",
-            Some("message") => "message",
-            None if item.get("role").is_some() => "message",
-            _ => "item",
-        })
-        .collect::<Vec<_>>();
-    let item_hashes = items
-        .into_iter()
-        .flatten()
-        .take(INPUT_ITEM_SAMPLE)
-        .map(json_fingerprint)
-        .collect::<Vec<_>>();
-    let block_hashes = items
-        .into_iter()
-        .flat_map(|items| items.chunks(INPUT_BLOCK_SIZE))
-        .take(MAX_INPUT_BLOCKS)
-        .map(json_fingerprint)
-        .collect::<Vec<_>>();
-    let correlation = headers.map(|headers| {
-        [
-            "session_id", "thread_id", "x-codex-session-id", "x-codex-thread-id",
-            "x-codex-window-id", "x-codex-turn-state", "x-codex-client-metadata",
-        ].into_iter().map(|name| {
-            let values = headers.get_all(name);
-            (name.to_owned(), json!({
-                "values": values.iter().take(4).map(|value| body_fingerprint(value.as_bytes())).collect::<Vec<_>>(),
-                "omittedValues": values.iter().count().saturating_sub(4),
-            }))
-        }).collect::<Map<_, _>>()
-    });
-    trace.record_evidence(stage, json!({
-        "transport": transport,
-        "correlation": correlation,
-        "fields": fields,
-        "input": {
-            "fingerprint": input.map(json_fingerprint),
-            "items": items.map(Vec::len),
-            "reasoningItems": items.map(|_| reasoning_items),
-            "firstReasoningIndex": first_reasoning_index,
-            "itemHashes": item_hashes,
-            "itemKinds": item_kinds,
-            "blockSize": INPUT_BLOCK_SIZE,
-            "blockHashes": block_hashes,
-            "omittedItems": items.map(|items| items.len().saturating_sub(INPUT_BLOCK_SIZE * MAX_INPUT_BLOCKS)),
-        },
-    }));
+    json!({
+        "items": items.map(Vec::len),
+        "messages": items.map(|_| messages),
+        "reasoningItems": items.map(|_| reasoning_items),
+        "firstReasoningIndex": first_reasoning_index,
+    })
+}
+
+fn identifier(value: &Value) -> Option<Value> {
+    let encoded = serde_json::to_vec(value.as_str()?).ok()?;
+    Some(body_fingerprint(&encoded))
 }
 
 pub(crate) fn request_state(request: &CodexResponsesRequest) -> Value {
@@ -122,9 +106,9 @@ pub(crate) fn request_state(request: &CodexResponsesRequest) -> Value {
         "conversation": fingerprint(request.local_conversation_id.as_deref()),
         "window": fingerprint(request.codex_window_id.as_deref()),
         "turnState": fingerprint(request.turn_state.as_deref()),
-        "metadataTurnState": request.client_metadata().and_then(|metadata| metadata.get("x-codex-turn-state")).map(json_fingerprint),
+        "metadataTurnState": request.client_metadata().and_then(|metadata| metadata.get("x-codex-turn-state")).and_then(identifier),
         "previousResponse": fingerprint(request.previous_response_id()),
-        "promptCacheKey": request.body().get("prompt_cache_key").map(json_fingerprint),
+        "promptCacheKey": request.body().get("prompt_cache_key").and_then(identifier),
     })
 }
 
@@ -156,7 +140,7 @@ pub(crate) fn record_response_usage(trace: &TraceContext, event_type: &str, valu
     let parsed = extract_usage(response);
     trace.record_evidence("provider.response.usage", json!({
         "eventType": event_type,
-        "responseId": response.get("id").map(json_fingerprint),
+        "responseId": response.get("id").and_then(identifier),
         "boundary": "terminal_event_observed",
         "inputTransformations": input_transformations(value.pointer("/response/input_transformations")),
         "usageState": match usage { None => "missing", Some(Value::Object(_)) => "object", Some(_) => "invalid" },

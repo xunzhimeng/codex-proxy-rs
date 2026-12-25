@@ -31,7 +31,7 @@ use crate::transport::{
     headers::websocket_header_pairs,
     protocol::{
         responses::{
-            CodexResponsesRequest, HistoryProtocol, TransportRequirement,
+            CodexResponsesRequest, HistoryProtocol, TransportRequirement, encode_request_body,
             is_replaceable_response_prelude, transport_requirement,
         },
         websocket::{
@@ -153,15 +153,13 @@ impl CodexBackendClient {
                     Some(&mut projection.input_edits),
                 );
             }
-            let encoded = serde_json::to_vec(&projection.body)
-                .map_err(CodexClientError::RequestBodyEncode)?;
             let trace = context
                 .trace
                 .cloned()
                 .unwrap_or_default()
                 .exchange("http_sse");
             if let Some(body) = projection.body.as_object() {
-                super::super::diagnostics::evidence::record_request(
+                super::super::diagnostics::evidence::record_outbound(
                     &trace,
                     if self.outbound_middleware.is_some() {
                         "provider.request.native"
@@ -170,9 +168,11 @@ impl CodexBackendClient {
                     },
                     body,
                     "http_sse",
-                    Some(&headers),
+                    &headers,
                 );
             }
+            let encoded = encode_request_body(&projection.body)
+                .map_err(CodexClientError::RequestBodyEncode)?;
             (encoded, trace)
         };
         let body = if compress {
@@ -195,7 +195,7 @@ impl CodexBackendClient {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_bytes())),
         );
-        trace.capture(
+        trace.capture_request(
             "upstream.request.body",
             outbound
                 .body()
@@ -391,12 +391,12 @@ impl CodexBackendClient {
         privacy_result?;
         let trace = context.trace.cloned().unwrap_or_default();
         let record_body = |stage, request: &CodexResponsesRequest| {
-            super::super::diagnostics::evidence::record_request(
+            super::super::diagnostics::evidence::record_outbound(
                 &trace,
                 stage,
                 request.body(),
                 "websocket",
-                Some(&headers),
+                &headers,
             );
         };
         // 出站插件接管完整帧，原生帧则在连接内历史匹配后再改写

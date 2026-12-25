@@ -335,12 +335,7 @@ fn only_top_level_headers_in_controlled_upstream_frames_keep_correlation_values(
 
 #[test]
 fn body_capture_never_infers_controlled_headers_from_client_supplied_type() {
-    for stage in [
-        "client.request.body",
-        "upstream.request.body",
-        "upstream.response.body",
-        "upstream.error.body",
-    ] {
+    for stage in ["upstream.response.body", "upstream.error.body"] {
         let trace = TraceContext::new("req_untrusted");
         trace.capture(
             stage,
@@ -403,10 +398,35 @@ fn unknown_deltas_coalesce_by_summary_without_merging_distinct_event_types() {
 }
 
 #[test]
+fn request_capture_records_only_wire_size_for_json_and_opaque_payloads() {
+    let trace = TraceContext::new("req_size");
+    let large = "PRIVATE_REQUEST".repeat(150_000);
+    let requests = [
+        (
+            "client.request.body",
+            br#"{"input":"PRIVATE_INPUT"}"#.as_slice(),
+        ),
+        ("upstream.request.body", large.as_bytes()),
+        ("upstream.request.body", &[0xff, 0x00, 0xfe]),
+    ];
+    for (stage, body) in requests {
+        trace.capture_request(stage, body);
+    }
+    let snapshot = trace.snapshot().unwrap();
+    let events = snapshot["events"].as_array().unwrap();
+    assert_eq!(events.len(), requests.len());
+    for (event, (stage, body)) in events.iter().zip(requests) {
+        assert_eq!(event["stage"], stage);
+        assert_eq!(event["data"], json!({"body": {"bytes": body.len()}}));
+    }
+    assert!(!snapshot.to_string().contains("PRIVATE_"));
+}
+
+#[test]
 fn size_gaps_and_truncated_events_do_not_reintroduce_user_content() {
     let trace = TraceContext::new("req_limits");
     let private = "PRIVATE_OVERSIZE".repeat(10_000);
-    trace.capture("client.request.body", private.as_bytes());
+    trace.capture("upstream.response.body", private.as_bytes());
     let fields: serde_json::Map<_, _> = (0..48)
         .map(|i| (format!("PRIVATE_FIELD_{i}"), json!("PRIVATE_VALUE")))
         .collect();
@@ -450,7 +470,7 @@ fn ordinary_trace_logs_and_serialized_snapshots_share_the_sanitized_capture_boun
     let snapshot = tracing::subscriber::with_default(TraceLog(Arc::clone(&logs)), || {
         let trace = TraceContext::new("req_feedback");
         let exchange = trace.attempt(2).exchange("websocket");
-        exchange.capture(
+        exchange.capture_request(
             "client.request.body",
             br#"{"type":"PRIVATE_EVENT","metadata":{"PRIVATE_KEY":"PRIVATE_VALUE","x-request-id":"PRIVATE_HEADER"},"input":[{"role":"user","content":[{"type":"input_text","text":"PRIVATE_PROMPT"}]}]}"#,
         );

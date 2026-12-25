@@ -37,13 +37,7 @@ impl CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
-        crate::transport::diagnostics::evidence::record_request(
-            &context.trace(),
-            "provider.request.input",
-            generate.protocol_payload().body(),
-            "provider_input",
-            None,
-        );
+        crate::transport::diagnostics::evidence::record_input(&context.trace(), &generate);
         let mut upstream = encode_generate_payload(&generate, upstream_model.as_str(), || {
             lease.should_replace_none_with_low(&upstream_model)
         })

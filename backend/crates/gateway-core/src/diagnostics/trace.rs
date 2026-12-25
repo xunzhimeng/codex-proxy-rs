@@ -214,11 +214,19 @@ impl TraceContext {
         }
     }
 
-    /// 入站 JSON 先记录再解析业务语义，包括未知事件和 metadata
+    /// 记录响应正文和传输事件，包括未知事件和 metadata
     /// 原文仅在现有 request_dump 开关打开时写入其独立文件
     pub fn capture(&self, stage: &'static str, bytes: &[u8]) {
         self.dump(stage, bytes);
         self.capture_named_event(stage, bytes, None);
+    }
+
+    /// 请求只记录当前传输阶段的字节数，显式开启原文转储时沿用独立出口
+    pub fn capture_request(&self, stage: &'static str, bytes: &[u8]) {
+        if self.is_enabled() {
+            self.dump(stage, bytes);
+            self.record(stage, json!({"body": {"bytes": bytes.len()}}));
+        }
     }
 
     /// 已转储原始数据时，只提取完整事件的安全摘要
