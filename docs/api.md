@@ -580,7 +580,7 @@ Responses API Key 与 OAuth 共用[客户端身份设置](#provider-客户端身
 Responses 正文的 `client_metadata["x-codex-installation-id"]` 与 turn metadata 中已有的安装 ID 使用同一身份。
 Key 配置种子时，网关按种子、Key ID 和选中账号 ID 稳定派生安装 ID；其余请求使用账号持久化的安装 ID。
 所有 Core 画像向配置的上游发送已认证的普通 Responses 请求时，HTTP 请求头和 WebSocket 握手头都携带同值的 `x-codex-installation-id`。
-Guardian 的 classifier 和 housekeeper 走专用采样路径，只改写已有的正文安装字段。Images、Search、视频、Live、模型目录和账号接口均不主动添加独立安装头。下游同名头由网关过滤。
+Guardian 的 classifier 和 housekeeper 走专用采样路径，只改写已有的正文安装字段。Images、Search、视频、Live、模型目录和账号接口均不主动添加 `x-codex-installation-id`。下游同名头由网关过滤。桌面账号请求的 `oai-did` 见 [Codex 账号辅助请求](#codex-账号辅助请求)。
 
 `x-openai-internal-codex-residency` 和 `x-openai-account-routing-override` 由运行设置
 [`openaiRequestSettings`](#数据驻留与路由) 控制，覆盖客户端同名头
@@ -2364,6 +2364,18 @@ OpenAI 授权码交换与令牌刷新请求的连接超时为 30 秒，单次上
 等价 USD 费用不是订阅价格或额度承诺，30 天折算不是自然月额度，记录覆盖率也不代表预测准确率
 
 ### Codex 账号辅助请求
+
+额度刷新、重置卡查询与消费、个人资料统计和订阅查询优先使用账号固定画像，未固定时使用 [OpenAI 全局客户端身份](#openai-上游客户端身份)。
+Bearer、账号头、设备 ID 和出站代理来自同一账号快照。OAuth 令牌声明 FedRAMP 时附加 `x-openai-fedramp: true`。
+点数余额随额度响应的 `credits` 返回，不额外发起请求。
+
+- Desktop 使用稳定桌面 UA、`originator`、`x-openai-web-frontend: codex_webview`、`x-openai-codex-window-type: electron` 和 `OAI-Language: en`。
+  `oai-did` 取该账号持久化的安装 ID。已知桌面版本时附加 `x-openai-codex-desktop-version`，版本非 `0.0.0` 时另带 `x-openai-codex-desktop-build-flavor: prod`。
+  仅额度请求附加 `OAI-App-Brand: chatgpt` 和 `x-openai-codex-pricing-chooser: 1`。
+- CLI 使用 Core 账号请求的 UA 和认证头，省略 `originator`、模型 `version` 和桌面专用头。完整自定义 UA 保留原文，按解析出的客户端类型选择上述规则。
+
+订阅请求保留 `account_id` 查询参数，不单独设置 `Origin`、`Referer` 或 `Accept`。桌面端请求头参考本机 Desktop `26.1215.41732` 的 CodexRequest 和宿主转发逻辑。
+服务端不模拟 Electron 自动生成的浏览器 UA、Client Hints 或 Cookie，也不向上游发送内部 `X-OpenAI-Attach-Auth` 指令。
 
 OAuth 账号的额度、个人资料、订阅与重置卡请求先使用 `openai.api.base_url`。自定义上游明确返回 HTTP 404 时，
 仅回退一次到官方账号接口，沿用当前账号凭据与出站代理；其他状态码、解析错误或传输失败不触发回退。

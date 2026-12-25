@@ -14,11 +14,6 @@ struct FetchedCodexQuota {
     value: Value,
 }
 
-enum CodexQuotaFetchAttemptError {
-    InvalidCredential,
-    Upstream(CodexClientError),
-}
-
 enum CodexQuotaFetchError {
     InvalidCredential,
     Upstream {
@@ -947,32 +942,23 @@ impl CodexCredentialQuotaService {
         client: &CodexBackendClient,
         account: &ProviderAccount,
     ) -> Result<FetchedCodexQuota, CodexQuotaFetchError> {
-        let credential = self
+        let identity = self
             .repository
-            .load_runtime_credential(account)
+            .load_account_request_identity(account.clone())
             .await
             .map_err(|_| CodexQuotaFetchError::InvalidCredential)?;
-        let prepared = PreparedCodexRuntimeCredential {
-            account: account.clone(),
-            credential,
-        };
         let result =
-            fetch_usage_with_5xx_retry(client, &prepared, &self.base_url, &self.infra_cookies)
+            fetch_usage_with_5xx_retry(client, &identity, &self.base_url, &self.infra_cookies)
                 .await;
         match result {
             Ok(value) => Ok(FetchedCodexQuota {
-                account: prepared.account,
+                account: identity.account,
                 value,
             }),
-            Err(CodexQuotaFetchAttemptError::InvalidCredential) => {
-                Err(CodexQuotaFetchError::InvalidCredential)
-            }
-            Err(CodexQuotaFetchAttemptError::Upstream(error)) => {
-                Err(CodexQuotaFetchError::Upstream {
-                    account: Box::new(prepared.account),
-                    error: Box::new(error),
-                })
-            }
+            Err(error) => Err(CodexQuotaFetchError::Upstream {
+                account: Box::new(identity.account),
+                error: Box::new(error),
+            }),
         }
     }
 }
@@ -1005,30 +991,25 @@ fn interleave_accounts_by_egress(accounts: Vec<ProviderAccount>) -> Vec<Provider
 
 async fn fetch_usage_once(
     client: &CodexBackendClient,
-    prepared: &PreparedCodexRuntimeCredential,
+    identity: &AccountRequestIdentity,
     base_url: &str,
     infra_cookies: &super::super::InfraCookiePool,
-) -> Result<Value, CodexQuotaFetchAttemptError> {
-    let authorization = prepared
-        .credential
-        .authentication
-        .authorization_header()
-        .map_err(|_| CodexQuotaFetchAttemptError::InvalidCredential)?;
+) -> Result<Value, CodexClientError> {
     let request_id = format!("quota_{}", Uuid::now_v7().simple());
     let target_url = crate::transport::usage_endpoint_url(base_url);
     let parsed_target = url::Url::parse(&target_url).ok();
     let persistent_cookie =
-        crate::credential::replay_cookie_header(&prepared.credential.cookies, &target_url);
+        crate::credential::replay_cookie_header(identity.cookies(), &target_url);
     let cookie_header = match parsed_target.as_ref() {
         Some(url) => match infra_cookies.merge_cookie_header(
             persistent_cookie.clone(),
-            &prepared.account,
+            &identity.account,
             url,
         ) {
             Ok(merged) => merged,
             Err(error) => {
                 tracing::warn!(
-                    account_id = %prepared.account.id(),
+                    account_id = %identity.account.id(),
                     ?error,
                     "OpenAI quota infra cookie merge rejected"
                 );
@@ -1037,26 +1018,15 @@ async fn fetch_usage_once(
         },
         None => persistent_cookie,
     };
-    let installation_id = (!prepared.credential.installation_id.is_empty())
-        .then_some(prepared.credential.installation_id.as_str());
-    let mut context = CodexRequestContext::auxiliary(
-        authorization.expose_secret(),
-        prepared.account.upstream_account_id(),
-        &request_id,
-        installation_id,
-    );
+    let mut context = identity.context(&request_id);
     context.cookie_header = cookie_header.as_ref().map(ExposeSecret::expose_secret);
-    let fetched = client
-        .for_account(&prepared.account)
-        .map_err(CodexQuotaFetchAttemptError::Upstream)?
-        .fetch_usage_with_cookies(context)
-        .await;
+    let fetched = client.fetch_usage_with_cookies(context).await;
     match fetched {
         Ok((value, response_origin, set_cookie_headers)) => {
             if !set_cookie_headers.is_empty()
                 && let Some(origin) = response_origin.as_ref().or(parsed_target.as_ref())
             {
-                infra_cookies.capture(&prepared.account, origin, &set_cookie_headers);
+                infra_cookies.capture(&identity.account, origin, &set_cookie_headers);
             }
             Ok(value)
         }
@@ -1074,9 +1044,9 @@ async fn fetch_usage_once(
                     .as_ref()
                     .or(parsed_target.as_ref())
             {
-                infra_cookies.capture(&prepared.account, origin, set_cookie_headers);
+                infra_cookies.capture(&identity.account, origin, set_cookie_headers);
             }
-            Err(CodexQuotaFetchAttemptError::Upstream(error))
+            Err(error)
         }
     }
 }
@@ -1086,28 +1056,25 @@ async fn fetch_usage_once(
 /// 4xx（含 402/429）不重试：它们已经走额度状态转换，重试只会放大上游负载
 async fn fetch_usage_with_5xx_retry(
     client: &CodexBackendClient,
-    prepared: &PreparedCodexRuntimeCredential,
+    identity: &AccountRequestIdentity,
     base_url: &str,
     infra_cookies: &super::super::InfraCookiePool,
-) -> Result<Value, CodexQuotaFetchAttemptError> {
+) -> Result<Value, CodexClientError> {
+    let client = identity.client(client)?;
     let mut attempt = 0_u32;
     loop {
-        let result = fetch_usage_once(client, prepared, base_url, infra_cookies).await;
-        let retryable = match &result {
-            Ok(_) => false,
-            Err(CodexQuotaFetchAttemptError::Upstream(CodexClientError::Upstream {
-                status,
-                ..
-            })) => status.is_server_error(),
-            Err(_) => false,
-        };
+        let result = fetch_usage_once(&client, identity, base_url, infra_cookies).await;
+        let retryable = matches!(
+            &result,
+            Err(CodexClientError::Upstream { status, .. }) if status.is_server_error()
+        );
         if !retryable || attempt >= QUOTA_FETCH_5XX_MAX_RETRIES {
             return result;
         }
         attempt += 1;
         let delay = QUOTA_FETCH_5XX_BASE_DELAY.saturating_mul(attempt);
         tracing::warn!(
-            account_id = %prepared.account.id(),
+            account_id = %identity.account.id(),
             retry_attempt = attempt,
             retry_delay_ms = delay.as_millis(),
             "OpenAI quota usage 5xx upstream rejection; retrying with backoff"

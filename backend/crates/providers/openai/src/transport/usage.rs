@@ -8,6 +8,7 @@ use super::{
     CodexBackendClient, CodexClientError, CodexClientResult, CodexRequestContext,
     client::{read_capped_response_body, retry_after_seconds, truncate_for_error},
     endpoints::usage_endpoint_url,
+    headers::AccountEndpoint,
     response_meta,
 };
 
@@ -26,7 +27,7 @@ impl CodexBackendClient {
         &self,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<(Value, Option<url::Url>, Vec<String>)> {
-        let headers = self.account_request_headers(context)?;
+        let headers = self.account_request_headers(AccountEndpoint::Usage, context)?;
         let request = |base_url| {
             self.client
                 .get(usage_endpoint_url(base_url))
