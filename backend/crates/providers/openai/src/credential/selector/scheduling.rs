@@ -184,6 +184,7 @@ struct CredentialSelectionInput<'a> {
 enum SelectionReason {
     Unbound,
     PrimaryHit,
+    TurnStateOwner,
     TemporaryOverflow,
     UnavailableMigration,
     PolicyChoice,
@@ -343,6 +344,7 @@ impl<'a> AffinitySelection<'a> {
         context: &AccountSelectionContext,
         excluded: &BTreeSet<ProviderAccountId>,
         follow_account: Option<&ProviderAccountId>,
+        fallback_to_preferred_bound: bool,
     ) -> Result<Option<AccountSelection<'c>>, CredentialSelectionError> {
         if selection.is_some_and(AccountSelection::is_policy_choice) {
             return Ok(selection);
@@ -352,7 +354,8 @@ impl<'a> AffinitySelection<'a> {
                 return Err(CredentialSelectionError::PolicyFiltered);
             }
             account
-        } else if context.policy.account_affinity() == AccountAffinity::Preferred
+        } else if (context.policy.account_affinity() == AccountAffinity::Preferred
+            || fallback_to_preferred_bound)
             && let Some(account) = self.preferred_account()
         {
             account
@@ -361,6 +364,7 @@ impl<'a> AffinitySelection<'a> {
         };
         let mut follow_context = context.clone();
         follow_context.now = SystemTime::now();
+        follow_context.preferred_account = Some(target.clone());
         follow_context.excluded_accounts.extend(
             candidates
                 .iter()
@@ -411,6 +415,7 @@ impl<'a> AffinitySelection<'a> {
         &self,
         selected_account: &ProviderAccountId,
         cache_preference: bool,
+        turn_state_hit: bool,
     ) -> AffinityTelemetry {
         AffinityTelemetry {
             affinity_hit: self.preferred_account() == Some(selected_account),
@@ -418,8 +423,10 @@ impl<'a> AffinitySelection<'a> {
                 Self::Escaped(_, reason) => Some(*reason),
                 _ => None,
             },
-            // 临时溢出未迁移原会话绑定，但仍属跨账号发送，须保留 account_switch=true 以触发跨号上下文剥离
+            // 临时溢出未迁移原会话绑定，但仍属跨账号发送，须保留 account_switch=true 以触发跨号上下文剥离；
+            // 命中已验签 turn_state 归属账号时，请求沿续该账号既有轮次上下文，不视作本次跨号切换
             account_switch: !cache_preference
+                && !turn_state_hit
                 && self
                     .bound_account()
                     .is_some_and(|bound| bound != selected_account),
@@ -1326,8 +1333,13 @@ impl CodexCredentialSelector {
                 .cloned();
             queued_binding = binding.clone();
             let (projection, projection_fill) = match (projection_key.as_ref(), binding.as_ref()) {
-                (Some(key), Some(_))
-                    if !force_full && queued_account.is_none() && !using_child_binding =>
+                (Some(key), Some(binding))
+                    if !force_full
+                        && queued_account.is_none()
+                        && !using_child_binding
+                        && !request
+                            .turn_state_verified_owner
+                            .is_some_and(|owner| binding.account_id() != owner) =>
                 {
                     self.scheduling_projection.read(key).await
                 }
@@ -1743,10 +1755,35 @@ impl CodexCredentialSelector {
                 }
             };
             loop {
-                let preferred = pinned_account.or_else(|| affinity.preferred_account());
+                let now = SystemTime::now();
+                let mut turn_state_preferred = (!diagnostic
+                    && !cache_preference
+                    && !using_child_binding
+                    && pinned_account.is_none()
+                    && auth_failed.is_none()
+                    && follow_account.is_none()
+                    && affinity_mode != AccountAffinity::Relaxed)
+                    .then_some(request.turn_state_verified_owner)
+                    .flatten()
+                    .filter(|owner| {
+                        bound_account != Some(*owner)
+                            && candidates.iter().any(|c| {
+                                c.account.id() == *owner
+                                    && !excluded.contains(*owner)
+                                    && request
+                                        .attempt
+                                        .account_scope()
+                                        .is_none_or(|scope| scope.allows(owner))
+                                    && c.account.status_projection(now, c.signals.cooldown).status
+                                        == AccountStatus::Normal
+                            })
+                    });
+                let mut preferred = pinned_account
+                    .or(turn_state_preferred)
+                    .or_else(|| affinity.preferred_account());
                 let mut context = AccountSelectionContext {
                     policy,
-                    now: SystemTime::now(),
+                    now,
                     excluded_accounts: excluded.clone(),
                     busy_accounts: busy_accounts.clone(),
                     preferred_account: preferred.cloned(),
@@ -1772,6 +1809,14 @@ impl CodexCredentialSelector {
                     return Err(CredentialSelectionError::ContinuationOwnerChanged);
                 }
                 let binding_off_shift = bound_account.is_some_and(off_shift);
+                if turn_state_preferred.is_some_and(|owner| {
+                    off_shift(owner) || context.preferred_account.as_ref() != Some(owner)
+                }) {
+                    turn_state_preferred = None;
+                    preferred = pinned_account.or_else(|| affinity.preferred_account());
+                    context.preferred_account = preferred.cloned();
+                    context.prefer_retained_shift_owner(&candidates);
+                }
                 for candidate in &candidates {
                     if !waiting.can_try(candidate.account.id()) {
                         context.busy_accounts.insert(candidate.account.id().clone());
@@ -1799,9 +1844,9 @@ impl CodexCredentialSelector {
                     effective_limits.insert(candidate.account.id().clone(), effective);
                 }
                 let continuation_blocks_overflow = request.continuation_requested
-                    || request
-                        .turn_state_verified_owner
-                        .is_some_and(|owner| bound_account == Some(owner));
+                    || request.turn_state_verified_owner.is_some_and(|owner| {
+                        bound_account == Some(owner) || turn_state_preferred == Some(owner)
+                    });
                 let has_bound_session =
                     binding.is_some() && affinity_mode != AccountAffinity::Relaxed;
                 // 已持有独立子绑定的线程禁止再做临时溢出（保持健康子线程留在 B 上等待，避免续接状态散落至 C）；
@@ -1946,13 +1991,23 @@ impl CodexCredentialSelector {
                     wait_candidates.retain(|account| account == preferred);
                 }
                 let capacity = AccountSelector.capacity_snapshot(&candidates, &context);
-                let selection = affinity.apply_preference(
-                    selection,
-                    &candidates,
-                    &context,
-                    &excluded,
-                    follow_account,
-                )?;
+                let turn_state_selected = turn_state_preferred.is_some_and(|owner| {
+                    selection
+                        .as_ref()
+                        .is_some_and(|sel| sel.candidate().account.id() == owner)
+                });
+                let selection = if turn_state_selected {
+                    selection
+                } else {
+                    affinity.apply_preference(
+                        selection,
+                        &candidates,
+                        &context,
+                        &excluded,
+                        follow_account,
+                        turn_state_preferred.is_some() && preferred_wait.is_none(),
+                    )?
+                };
                 let previous_model = self.session_previous_model(binding_key, model.model());
                 let model_mismatch = previous_model.is_some();
                 let model_switch_recent = match (previous_model.as_deref(), bound_account) {
@@ -2009,6 +2064,16 @@ impl CodexCredentialSelector {
                         refresh_candidates = true;
                         continue 'capacity;
                     }
+                };
+                let selection_reason = if selection_reason != SelectionReason::PolicyChoice
+                    && turn_state_preferred.is_some_and(|owner| {
+                        selection
+                            .as_ref()
+                            .is_some_and(|sel| sel.candidate().account.id() == owner)
+                    }) {
+                    SelectionReason::TurnStateOwner
+                } else {
+                    selection_reason
                 };
                 // 临时溢出已选中等权替代账号，不再被严格亲和的等待过滤丢弃
                 let selection = selection.filter(|selection| {
@@ -2269,13 +2334,17 @@ impl CodexCredentialSelector {
                 } else {
                     None
                 };
+                let turn_state_hit = turn_state_preferred == Some(account.id());
                 let (claim_key, claim_expected, claim_account, admitted_session) =
                     if claim_independent_child_binding {
                         (child_binding_key, None, account.id(), child_binding_key)
                     } else {
                         let mut binding_account = image_primary_to_keep.unwrap_or(account.id());
                         if let Some(primary) = binding.as_ref()
-                            && temporary_overflow
+                            && (temporary_overflow
+                                || turn_state_hit
+                                || (turn_state_preferred.is_some()
+                                    && bound_eligible_except_capacity))
                         {
                             binding_account = primary.account_id();
                         } else if affinity_mode == AccountAffinity::Preferred
@@ -2294,6 +2363,12 @@ impl CodexCredentialSelector {
                         }
                         (binding_key, binding.as_ref(), binding_account, binding_key)
                     };
+                let borrowed_for_turn_state = !claim_independent_child_binding
+                    && turn_state_preferred.is_some()
+                    && binding.as_ref().is_some_and(|primary| {
+                        claim_account == primary.account_id()
+                            && primary.account_id() != account.id()
+                    });
                 let claim = claim_key.map(|key| ProviderSessionClaim {
                     key,
                     expected: claim_expected,
@@ -2338,6 +2413,7 @@ impl CodexCredentialSelector {
                 let session_distinct_accounts = if !diagnostic
                     && !cache_preference
                     && !temporary_overflow
+                    && !borrowed_for_turn_state
                     && image_primary_to_keep.is_none()
                     && affinity_mode != AccountAffinity::Relaxed
                     && let Some(session_key) = binding_key
@@ -2364,10 +2440,13 @@ impl CodexCredentialSelector {
                 let mut final_affinity = affinity;
                 if temporary_overflow {
                     final_affinity.escape(AffinityEscapeReason::LeaseSaturated);
-                } else {
+                } else if !turn_state_hit
+                    && final_affinity.preferred_account() != Some(account.id())
+                {
                     final_affinity.observe_preferred_selection(selection.preferred());
                 }
-                let affinity_telemetry = final_affinity.telemetry(account.id(), cache_preference);
+                let affinity_telemetry =
+                    final_affinity.telemetry(account.id(), cache_preference, turn_state_hit);
                 let affinity_observation = request.session_affinity_observation;
                 tracing::info!(
                     request_id = %request.attempt.request_id(),
@@ -2420,6 +2499,7 @@ impl CodexCredentialSelector {
                 }
                 self.record_account_dispatch(account.id(), Instant::now());
                 if !temporary_overflow
+                    && !borrowed_for_turn_state
                     && !cache_preference
                     && let (Some(key), Some(model_name)) = (binding_key, model.model())
                 {
@@ -2446,7 +2526,7 @@ impl CodexCredentialSelector {
                     borrowed_image_account: image_primary_to_keep.is_some(),
                     // 仅纯临时借用（未建立独立子绑定）抑制根会话 401 锁；
                     // 首次建立独立 child_binding_key -> B 时，B 的 401 仍应保护 child_binding_key 而不触及根 A
-                    temporary_overflow_borrow: temporary_overflow
+                    temporary_overflow_borrow: (temporary_overflow || borrowed_for_turn_state)
                         && !claim_independent_child_binding,
                     admitted_auth_failure_generation,
                     capacity: capacity.map(AccountCapacitySnapshot::with_acquired_request),

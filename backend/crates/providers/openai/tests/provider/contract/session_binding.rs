@@ -7023,3 +7023,1675 @@ async fn first_time_child_overflow_401_locks_child_binding_and_leaves_root_unloc
     }
     server.verify().await;
 }
+
+#[tokio::test]
+async fn temporary_overflow_verified_turn_state_sticks_to_overflow_owner_without_ping_pong() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_ts_ovf_a", "acct_ts_ovf_b", "acct_ts_ovf_c"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            ["acct_ts_ovf_a", "acct_ts_ovf_b", "acct_ts_ovf_c"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-overflow-owner")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ts_ovf\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ts_ovf\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let a = ProviderAccountId::new("acct_ts_ovf_a").unwrap();
+    let root_key = test_root_affinity_key("sess-ts-pingpong", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_smart = |req_id: &str, trace: gateway_core::diagnostics::TraceContext| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            )
+            .with_trace(trace),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-ts-pingpong")),
+            ("thread_id".to_owned(), json!("sess-ts-pingpong")),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([["x-jx-client-tier", STANDARD.encode("auto")]]),
+            ),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-jx-client-tier", STANDARD.encode("auto")],
+                    ["x-codex-turn-state", STANDARD.encode(ts)]
+                ]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-ts-pingpong",
+                            "thread_id": "sess-ts-pingpong"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+    let header_str = |req: &wiremock::Request, name: &str| -> Option<String> {
+        req.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let trace_event = |trace: &gateway_core::diagnostics::TraceContext, stage: &str| {
+        trace
+            .snapshot()
+            .unwrap()
+            .get("events")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|event| event["stage"] == stage)
+    };
+
+    // 1. 根绑定 A 在途 in_flight=1，Smart+Strict 触发临时溢出，落到替代号 B（或 C）并签发 turn_state
+    let trace1 = gateway_core::diagnostics::TraceContext::new("req_ts_ovf_1");
+    let mut r1 = provider
+        .clone()
+        .execute(
+            make_turn(None),
+            strict_smart("req_ts_ovf_1", trace1.clone()),
+        )
+        .await
+        .unwrap();
+    let owner = r1.metadata().provider_account_id().clone();
+    assert_ne!(
+        owner, a,
+        "Turn 1 must temporarily overflow away from busy A"
+    );
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+    let scope1 = trace_event(&trace1, "provider.request.account_scope").unwrap();
+    assert_eq!(scope1["data"]["accountSwitch"], json!(true));
+    assert_eq!(scope1["data"]["scope"], json!("different"));
+
+    // 2. Turn 2 携带已验签的 turn_state（归属 owner），即使 owner 刚跑过有 recentRequests=1，
+    //    也必须固定回到 owner，不得横跳到第三号，且必须保留 turn_state 与 session/thread 头、
+    //    accountSwitch=false、无虚假 session_hop_observed
+    let trace2 = gateway_core::diagnostics::TraceContext::new("req_ts_ovf_2");
+    let mut r2 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-overflow-owner")),
+            strict_smart("req_ts_ovf_2", trace2.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.metadata().provider_account_id(),
+        &owner,
+        "Turn 2 with verified turn_state must stick to overflow owner"
+    );
+    while let Some(ev) = r2.next().await {
+        ev.expect("turn 2 ok");
+    }
+    let scope2 = trace_event(&trace2, "provider.request.account_scope").unwrap();
+    assert_eq!(
+        scope2["data"]["accountSwitch"],
+        json!(false),
+        "turn_state_preferred hit must not trigger accountSwitch"
+    );
+    assert_eq!(
+        scope2["data"]["turnStateVerification"],
+        json!("verified_same")
+    );
+    assert_eq!(scope2["data"]["scope"], json!("unknown"));
+    assert!(
+        trace_event(&trace2, "account.session_hop_observed").is_none(),
+        "turn_state_preferred hit must not emit spurious session_hop_observed"
+    );
+
+    // 3. A 恢复空闲（in_flight=0）后，Turn 3 再次携带同一 verified turn_state，仍固定在 owner，
+    //    继续保留出站 turn_state/session-id/thread-id，且根绑定 A 保持不动
+    leases.signals.lock().unwrap().clear();
+    let trace3 = gateway_core::diagnostics::TraceContext::new("req_ts_ovf_3");
+    let mut r3 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-overflow-owner")),
+            strict_smart("req_ts_ovf_3", trace3.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r3.metadata().provider_account_id(),
+        &owner,
+        "Turn 3 with verified turn_state must remain on overflow owner even after A is idle"
+    );
+    while let Some(ev) = r3.next().await {
+        ev.expect("turn 3 ok");
+    }
+    let scope3 = trace_event(&trace3, "provider.request.account_scope").unwrap();
+    assert_eq!(scope3["data"]["accountSwitch"], json!(false));
+    assert_eq!(scope3["data"]["scope"], json!("unknown"));
+    assert!(trace_event(&trace3, "account.session_hop_observed").is_none());
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(header_str(&requests[0], "session-id"), None);
+    assert_eq!(header_str(&requests[0], "thread-id"), None);
+    let turn2_session_id = header_str(&requests[1], "session-id");
+    let turn2_thread_id = header_str(&requests[1], "thread-id");
+    assert!(
+        turn2_session_id.as_deref().is_some_and(|s| !s.is_empty()),
+        "Turn 2 must preserve outbound session-id"
+    );
+    assert!(
+        turn2_thread_id.as_deref().is_some_and(|s| !s.is_empty()),
+        "Turn 2 must preserve outbound thread-id"
+    );
+    for (idx, req) in requests[1..].iter().enumerate() {
+        assert_eq!(
+            header_str(req, "x-codex-turn-state").as_deref(),
+            Some("ts-overflow-owner"),
+            "Turn {} must preserve outbound x-codex-turn-state",
+            idx + 2
+        );
+        assert_eq!(
+            header_str(req, "session-id"),
+            turn2_session_id,
+            "Turn {} must preserve deterministic outbound session-id",
+            idx + 2
+        );
+        assert_eq!(
+            header_str(req, "thread-id"),
+            turn2_thread_id,
+            "Turn {} must preserve deterministic outbound thread-id",
+            idx + 2
+        );
+    }
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a),
+        "root binding A must remain untouched while overflowed turns stick to turn_state owner"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn turn_state_preferred_hit_401_does_not_poison_root_session_lock() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_ts401_a", "acct_ts401_b"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            ["acct_ts401_a", "acct_ts401_b"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    // Turn 1 on B succeeds and issues turn_state
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_ts401_b",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-401-owner")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ts401_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ts401_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Turn 2 on B returns 401
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_ts401_b",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "message": "Invalid authentication credentials",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Turn 3 on healthy root A must still succeed 200
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer at-acct_ts401_a",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ts401_root\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ts401_root\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let a = ProviderAccountId::new("acct_ts401_a").unwrap();
+    let b = ProviderAccountId::new("acct_ts401_b").unwrap();
+    let root_key = test_root_affinity_key("sess-ts-401-guard", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_smart = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-ts-401-guard")),
+            ("thread_id".to_owned(), json!("sess-ts-401-guard")),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([["x-jx-client-tier", STANDARD.encode("auto")]]),
+            ),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-jx-client-tier", STANDARD.encode("auto")],
+                    ["x-codex-turn-state", STANDARD.encode(ts)]
+                ]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-ts-401-guard",
+                            "thread_id": "sess-ts-401-guard"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // Turn 1 overflows to B and records ts-401-owner -> B
+    let mut r1 = provider
+        .clone()
+        .execute(make_turn(None), strict_smart("req_ts401_1"))
+        .await
+        .unwrap();
+    assert_eq!(r1.metadata().provider_account_id(), &b);
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+
+    // Turn 2 routes to B via turn_state_preferred and gets 401 -> must NOT lock root_key onto B
+    let mut r2 = provider
+        .clone()
+        .execute(make_turn(Some("ts-401-owner")), strict_smart("req_ts401_2"))
+        .await
+        .unwrap();
+    assert_eq!(r2.metadata().provider_account_id(), &b);
+    let mut saw_401 = false;
+    while let Some(ev) = r2.next().await {
+        if let Err(err) = ev {
+            assert_eq!(err.upstream_status(), Some(401));
+            saw_401 = true;
+            break;
+        }
+    }
+    assert!(saw_401, "Turn 2 must observe upstream 401 on B");
+
+    // Turn 3 with B disabled and A idle must succeed on root A without 401 session lock blocking it
+    leases.signals.lock().unwrap().clear();
+    store.set_enabled(&b, false).await.unwrap();
+    let mut r3 = provider
+        .execute(make_turn(None), strict_smart("req_ts401_3"))
+        .await
+        .expect("healthy root A must remain usable after 401 on turn_state_preferred B");
+    assert_eq!(r3.metadata().provider_account_id(), &a);
+    while let Some(ev) = r3.next().await {
+        ev.expect("turn 3 ok");
+    }
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a)
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn turn_state_preferred_saturated_strict_handles_queue_and_no_queue_without_overwriting_root()
+{
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_tssat_a", "acct_tssat_b", "acct_tssat_c"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            ["acct_tssat_a", "acct_tssat_b", "acct_tssat_c"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    // Only Turn 1 (on overflow owner) issues ts-sat-strict so fallback turns on A/C never re-own it
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-sat-strict")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tssat_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tssat_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tssat\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tssat\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let a = ProviderAccountId::new("acct_tssat_a").unwrap();
+    let b = ProviderAccountId::new("acct_tssat_b").unwrap();
+    let c = ProviderAccountId::new("acct_tssat_c").unwrap();
+    let root_key = test_root_affinity_key("sess-ts-sat-strict", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let make_ctx =
+        |req_id: &str, max_waiting: u32, trace: gateway_core::diagnostics::TraceContext| {
+            AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(req_id).unwrap(),
+                    ClientApiKeyId::new("key_contract").unwrap(),
+                )
+                .with_trace(trace),
+                NonZeroU32::new(1).unwrap(),
+                SystemTime::now() + Duration::from_secs(5),
+                AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                    .with_account_affinity(AccountAffinity::Strict)
+                    .with_queue(ConcurrencyQueuePolicy {
+                        max_waiting,
+                        timeout: Duration::from_millis(80),
+                    }),
+                AccountAttemptContext::new(BTreeSet::new(), None, None)
+                    .with_account_scope(scope.clone()),
+                None,
+                CancellationToken::new(),
+            )
+        };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-ts-sat-strict")),
+            ("thread_id".to_owned(), json!("sess-ts-sat-strict")),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([["x-jx-client-tier", STANDARD.encode("auto")]]),
+            ),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-jx-client-tier", STANDARD.encode("auto")],
+                    ["x-codex-turn-state", STANDARD.encode(ts)]
+                ]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-ts-sat-strict",
+                            "thread_id": "sess-ts-sat-strict"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // Turn 1 overflows A -> owner (B or C)
+    let mut r1 = provider
+        .clone()
+        .execute(
+            make_turn(None),
+            make_ctx(
+                "req_tssat_1",
+                0,
+                gateway_core::diagnostics::TraceContext::new("req_tssat_1"),
+            ),
+        )
+        .await
+        .unwrap();
+    let owner = r1.metadata().provider_account_id().clone();
+    let other = if owner == b { c.clone() } else { b.clone() };
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+
+    // 1. Strict + max_waiting > 0: owner 满载、A/other 空闲时必须等待 owner（超时拒单而非横跳）
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        signals.clear();
+        signals.insert(owner.clone(), make_signals(4, 0, None));
+    }
+    let queued_err = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-sat-strict")),
+            make_ctx(
+                "req_tssat_wait",
+                2,
+                gateway_core::diagnostics::TraceContext::new("req_tssat_wait"),
+            ),
+        )
+        .await
+        .err()
+        .expect("Strict + max_waiting > 0 must wait on saturated turn_state owner");
+    assert_eq!(
+        queued_err.kind(),
+        ProviderErrorKind::ConcurrencyQueueTimeout
+    );
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a)
+    );
+
+    // 2. Strict + max_waiting == 0: owner 满载但根 A 健康空闲 -> 回退到根 A（而非第三号 other）
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        signals.clear();
+        signals.insert(owner.clone(), make_signals(4, 0, None));
+        signals.insert(a.clone(), make_signals(0, 5, None));
+    }
+    let trace_fallback_a = gateway_core::diagnostics::TraceContext::new("req_tssat_fallback_a");
+    let mut r2 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-sat-strict")),
+            make_ctx("req_tssat_fallback_a", 0, trace_fallback_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.metadata().provider_account_id(),
+        &a,
+        "Strict + max_waiting == 0 with saturated owner and healthy A must fall back to root A"
+    );
+    while let Some(ev) = r2.next().await {
+        ev.expect("turn 2 ok");
+    }
+    let scope_a = trace_fallback_a
+        .snapshot()
+        .unwrap()
+        .get("events")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["stage"] == "provider.request.account_scope")
+        .unwrap()
+        .clone();
+    assert_eq!(scope_a["data"]["accountSwitch"], json!(false));
+    assert_eq!(scope_a["data"]["foreignTurnState"], json!(true));
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a)
+    );
+
+    // 3. Strict + max_waiting == 0: owner 与 A 均满载，落到第三号 other，必须保留根绑定 A 不被改写成 A -> other
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        signals.clear();
+        signals.insert(owner.clone(), make_signals(4, 0, None));
+        signals.insert(a.clone(), make_signals(4, 0, None));
+    }
+    let trace_fallback_c = gateway_core::diagnostics::TraceContext::new("req_tssat_fallback_c");
+    let mut r3 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-sat-strict")),
+            make_ctx("req_tssat_fallback_c", 0, trace_fallback_c.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.metadata().provider_account_id(), &other);
+    while let Some(ev) = r3.next().await {
+        ev.expect("turn 3 ok");
+    }
+    let scope_c = trace_fallback_c
+        .snapshot()
+        .unwrap()
+        .get("events")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["stage"] == "provider.request.account_scope")
+        .unwrap()
+        .clone();
+    assert_eq!(scope_c["data"]["accountSwitch"], json!(true));
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a),
+        "Strict + max_waiting == 0 fallthrough to C must not overwrite root binding A -> C"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        !requests[2].headers.contains_key("x-codex-turn-state"),
+        "fallthrough to C must strip B's turn_state"
+    );
+    assert!(
+        !requests[2].headers.contains_key("session-id"),
+        "fallthrough to C must strip cross-account session-id"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn turn_state_preferred_saturated_preferred_affinity_falls_back_to_root_and_preserves_binding()
+ {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_tspref_a", "acct_tspref_b", "acct_tspref_c"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            ["acct_tspref_a", "acct_tspref_b", "acct_tspref_c"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    // Only Turn 1 (on overflow owner) issues ts-sat-pref so fallback turns on A/C never re-own it
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-sat-pref")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tspref_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tspref_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tspref\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tspref\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let a = ProviderAccountId::new("acct_tspref_a").unwrap();
+    let b = ProviderAccountId::new("acct_tspref_b").unwrap();
+    let c = ProviderAccountId::new("acct_tspref_c").unwrap();
+    let root_key = test_root_affinity_key("sess-ts-sat-pref", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let make_ctx = |req_id: &str, mode: AccountAffinity| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(mode)
+                .with_queue(ConcurrencyQueuePolicy {
+                    max_waiting: 4,
+                    timeout: Duration::from_millis(50),
+                }),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-ts-sat-pref")),
+            ("thread_id".to_owned(), json!("sess-ts-sat-pref")),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([["x-jx-client-tier", STANDARD.encode("auto")]]),
+            ),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-jx-client-tier", STANDARD.encode("auto")],
+                    ["x-codex-turn-state", STANDARD.encode(ts)]
+                ]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-ts-sat-pref",
+                            "thread_id": "sess-ts-sat-pref"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // Turn 1 overflows A -> owner (B or C)
+    let mut r1 = provider
+        .clone()
+        .execute(
+            make_turn(None),
+            make_ctx("req_tspref_1", AccountAffinity::Strict),
+        )
+        .await
+        .unwrap();
+    let owner = r1.metadata().provider_account_id().clone();
+    let other = if owner == b { c.clone() } else { b.clone() };
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+
+    // 1. Preferred 模式下 owner 满载、A 健康（即使 A 有更高 recentRequests）-> 必须回退到根 A 而非散落到 other
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        signals.clear();
+        signals.insert(owner.clone(), make_signals(4, 0, None));
+        signals.insert(a.clone(), make_signals(0, 8, None));
+    }
+    let mut r2 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-sat-pref")),
+            make_ctx("req_tspref_2", AccountAffinity::Preferred),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.metadata().provider_account_id(),
+        &a,
+        "Preferred mode must fall back to healthy bound root A when turn_state owner is saturated"
+    );
+    while let Some(ev) = r2.next().await {
+        ev.expect("turn 2 ok");
+    }
+
+    // 2. Preferred 模式下 owner 与 A 均满载 -> 落到 other，但根绑定 A 仍不得被覆盖成 A -> other
+    {
+        let mut signals = leases.signals.lock().unwrap();
+        signals.clear();
+        signals.insert(owner.clone(), make_signals(4, 0, None));
+        signals.insert(a.clone(), make_signals(4, 0, None));
+    }
+    let mut r3 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-sat-pref")),
+            make_ctx("req_tspref_3", AccountAffinity::Preferred),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.metadata().provider_account_id(), &other);
+    while let Some(ev) = r3.next().await {
+        ev.expect("turn 3 ok");
+    }
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a),
+        "Preferred fallthrough to C while healthy A is saturated must preserve root binding A"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn turn_state_preferred_does_not_hijack_independent_child_binding() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_tschild_a", "acct_tschild_b", "acct_tschild_c"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            ["acct_tschild_a", "acct_tschild_b", "acct_tschild_c"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-owned-by-c")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tschild\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tschild\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let a = ProviderAccountId::new("acct_tschild_a").unwrap();
+    let b = ProviderAccountId::new("acct_tschild_b").unwrap();
+    let c = ProviderAccountId::new("acct_tschild_c").unwrap();
+    let root_key = test_root_affinity_key("root-ts-child", "key_contract");
+    let child_key =
+        test_child_affinity_key("root-ts-child", "child-ts-independent", "key_contract");
+    let seed_c_key = test_root_affinity_key("seed-c-session", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    affinity
+        .bind(&provider_kind, &child_key, &b, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    affinity
+        .bind(&provider_kind, &seed_c_key, &c, Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_smart = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    // 1. 先经独立会话在 C 上签发并缓存 ts-owned-by-c -> C
+    let seed_req = planned_request(
+        "openai",
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                json!({
+                    "model": "gpt-5.4",
+                    "input": "seed c",
+                    "client_metadata": {
+                        "session_id": "seed-c-session",
+                        "thread_id": "seed-c-session"
+                    }
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([
+                ("use_websocket".to_owned(), json!(false)),
+                ("session_id".to_owned(), json!("seed-c-session")),
+                ("thread_id".to_owned(), json!("seed-c-session")),
+            ])),
+        )),
+    );
+    let mut r_seed = provider
+        .clone()
+        .execute(seed_req, strict_smart("req_tschild_seed"))
+        .await
+        .unwrap();
+    assert_eq!(r_seed.metadata().provider_account_id(), &c);
+    while let Some(ev) = r_seed.next().await {
+        ev.expect("seed ok");
+    }
+
+    // 2. 已独立绑定到 B 的子线程携带归属 C 的 turn_state，必须留在 B 上不得被劫持到 C
+    let child_req = planned_request(
+        "openai",
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                json!({
+                    "model": "gpt-5.4",
+                    "input": "child turn",
+                    "client_metadata": {
+                        "session_id": "root-ts-child",
+                        "thread_id": "child-ts-independent"
+                    }
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([
+                ("use_websocket".to_owned(), json!(false)),
+                ("session_id".to_owned(), json!("root-ts-child")),
+                ("thread_id".to_owned(), json!("child-ts-independent")),
+                ("turn_state".to_owned(), json!("ts-owned-by-c")),
+                (
+                    "opaque_request_headers".to_owned(),
+                    json!([
+                        ["x-openai-subagent", STANDARD.encode("explore")],
+                        ["x-jx-client-tier", STANDARD.encode("auto")],
+                        ["x-codex-turn-state", STANDARD.encode("ts-owned-by-c")]
+                    ]),
+                ),
+            ])),
+        )),
+    );
+    let mut r_child = provider
+        .clone()
+        .execute(child_req, strict_smart("req_tschild_turn"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r_child.metadata().provider_account_id(),
+        &b,
+        "independent child binding B must not be hijacked by C's turn_state"
+    );
+    while let Some(ev) = r_child.next().await {
+        ev.expect("child ok");
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[1].headers.contains_key("x-codex-turn-state"),
+        "foreign C turn_state on child B must be stripped"
+    );
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &child_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&b)
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn turn_state_preferred_reconciles_off_shift_retained_root_and_rejects_ineligible_owner() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+        duty::{AccountSchedules, OffShiftSession, SchedulePolicy},
+    };
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+    use gateway_core::routing::{AccountGroupId, RoutingGroupSnapshot};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_tsshift_a", "acct_tsshift_b"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_tsshift_a").unwrap();
+    let b = ProviderAccountId::new("acct_tsshift_b").unwrap();
+
+    let server = MockServer::start().await;
+    // Only Turn 1 (on B) issues ts-shift-b so subsequent turns on A never re-own it
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-shift-b")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tsshift_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tsshift_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tsshift\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tsshift\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let root_key = test_root_affinity_key("sess-ts-shift", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+
+    let make_scope = |schedules: AccountSchedules, allow_b: bool| {
+        let group_a = AccountGroupId::new("grp_000000000000000000000000000000a1").unwrap();
+        let group_b = AccountGroupId::new("grp_000000000000000000000000000000b2").unwrap();
+        let client_scope = if allow_b {
+            ClientRoutingScope::all_accounts()
+        } else {
+            ClientRoutingScope::restricted(
+                vec![RoutingGroupSnapshot::new(group_a.clone(), "Group A".into())],
+                BTreeSet::from([group_a.clone()]),
+                BTreeSet::from([provider_kind.clone()]),
+            )
+            .unwrap()
+        };
+        Arc::new(FrozenAccountScope::new(
+            Arc::new(
+                RuntimeAccountDirectory::new(BTreeMap::from([
+                    (
+                        a.clone(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::from([group_a])),
+                    ),
+                    (
+                        b.clone(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::from([group_b])),
+                    ),
+                ]))
+                .with_schedules(schedules),
+            ),
+            client_scope,
+        ))
+    };
+    let make_ctx = |req_id: &str,
+                    scope: Arc<FrozenAccountScope>,
+                    excluded: BTreeSet<ProviderAccountId>,
+                    max_waiting: u32| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Strict)
+                .with_queue(ConcurrencyQueuePolicy {
+                    max_waiting,
+                    timeout: Duration::from_millis(80),
+                }),
+            AccountAttemptContext::new(excluded, None, None).with_account_scope(scope),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-ts-shift")),
+            ("thread_id".to_owned(), json!("sess-ts-shift")),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([["x-jx-client-tier", STANDARD.encode("auto")]]),
+            ),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-jx-client-tier", STANDARD.encode("auto")],
+                    ["x-codex-turn-state", STANDARD.encode(ts)]
+                ]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-ts-shift",
+                            "thread_id": "sess-ts-shift"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // 1. Turn 1 临时溢出到 B 并签发 ts-shift-b -> B
+    let all_on_duty = make_scope(AccountSchedules::default(), true);
+    let mut r1 = provider
+        .clone()
+        .execute(
+            make_turn(None),
+            make_ctx("req_tsshift_1", all_on_duty.clone(), BTreeSet::new(), 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.metadata().provider_account_id(), &b);
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+    leases.signals.lock().unwrap().clear();
+
+    // 2. 根 A 下班且 OffShiftSession::Keep，B 在班：prefer_retained_shift_owner 选 A，
+    //    turn_state_preferred/preferred 必须与 A 对齐（不发生选 A 等 B 脑裂）
+    let mut a_off_shift = AccountSchedules {
+        policy: SchedulePolicy {
+            enabled: true,
+            off_shift_session: OffShiftSession::Keep,
+            early_finish: false,
+            limit_percent: 80,
+        },
+        ..AccountSchedules::default()
+    };
+    a_off_shift.accounts.insert(a.as_str().to_owned(), vec![]);
+    let scope_a_off = make_scope(a_off_shift, true);
+    let mut r2 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-shift-b")),
+            make_ctx("req_tsshift_2", scope_a_off.clone(), BTreeSet::new(), 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.metadata().provider_account_id(),
+        &a,
+        "retained off-shift root A must take precedence over B's turn_state"
+    );
+    while let Some(ev) = r2.next().await {
+        ev.expect("turn 2 ok");
+    }
+
+    // 2b. 当离班保留的 A 满载且不可溢出（Sticky）、max_waiting > 0、B 空闲时，
+    //     preferred_wait 必须等待 A（超时拒单而非因 preferred=B 脑裂漏等打到 B）
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(4, 0, None));
+    let wait_a_ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_tsshift_wait_a").unwrap(),
+            ClientApiKeyId::new("key_contract").unwrap(),
+        ),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(5),
+        AccountSelectionPolicy::new(RotationStrategy::Sticky, NonZeroU32::new(4).unwrap())
+            .with_account_affinity(AccountAffinity::Strict)
+            .with_queue(ConcurrencyQueuePolicy {
+                max_waiting: 2,
+                timeout: Duration::from_millis(80),
+            }),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope_a_off),
+        None,
+        CancellationToken::new(),
+    );
+    let wait_a_err = provider
+        .clone()
+        .execute(make_turn(Some("ts-shift-b")), wait_a_ctx)
+        .await
+        .err()
+        .expect("saturated retained off-shift root A must queue on A instead of spilling to B");
+    assert_eq!(
+        wait_a_err.kind(),
+        ProviderErrorKind::ConcurrencyQueueTimeout
+    );
+    leases.signals.lock().unwrap().clear();
+
+    // 3. B 被 excluded 时忽略 turn_state_preferred，回落到根 A
+    let mut r3 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-shift-b")),
+            make_ctx(
+                "req_tsshift_excl",
+                all_on_duty.clone(),
+                BTreeSet::from([b.clone()]),
+                0,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.metadata().provider_account_id(), &a);
+    while let Some(ev) = r3.next().await {
+        ev.expect("excluded ok");
+    }
+
+    // 4. B 下班（OffDuty）时忽略 turn_state_preferred，回落到根 A
+    let mut b_off_shift = AccountSchedules {
+        policy: SchedulePolicy {
+            enabled: true,
+            off_shift_session: OffShiftSession::Keep,
+            early_finish: false,
+            limit_percent: 80,
+        },
+        ..AccountSchedules::default()
+    };
+    b_off_shift.accounts.insert(b.as_str().to_owned(), vec![]);
+    let scope_b_off = make_scope(b_off_shift, true);
+    let mut r4 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-shift-b")),
+            make_ctx("req_tsshift_boff", scope_b_off, BTreeSet::new(), 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.metadata().provider_account_id(), &a);
+    while let Some(ev) = r4.next().await {
+        ev.expect("b off-shift ok");
+    }
+
+    // 5. B 超出 client account_scope 时忽略 turn_state_preferred，回落到根 A
+    let scope_only_a = make_scope(AccountSchedules::default(), false);
+    let mut r5 = provider
+        .clone()
+        .execute(
+            make_turn(Some("ts-shift-b")),
+            make_ctx("req_tsshift_scope", scope_only_a, BTreeSet::new(), 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r5.metadata().provider_account_id(), &a);
+    while let Some(ev) = r5.next().await {
+        ev.expect("out of scope ok");
+    }
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn turn_state_preferred_bypasses_warm_scheduling_projection_for_newly_available_owner() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_tsproj_a", "acct_tsproj_b"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(
+            ["acct_tsproj_a", "acct_tsproj_b"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        ProviderAccountId::new(id).unwrap(),
+                        RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                    )
+                })
+                .collect(),
+        )),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let server = MockServer::start().await;
+    // Only Turn 1 (on B) issues ts-proj-b so warm-up Turn on A never overwrites its owner
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-proj-b")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tsproj_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tsproj_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tsproj\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tsproj\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let a = ProviderAccountId::new("acct_tsproj_a").unwrap();
+    let b = ProviderAccountId::new("acct_tsproj_b").unwrap();
+    let root_key = test_root_affinity_key("sess-ts-proj", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(1, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let strict_smart = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-ts-proj")),
+            ("thread_id".to_owned(), json!("sess-ts-proj")),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([["x-jx-client-tier", STANDARD.encode("auto")]]),
+            ),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-jx-client-tier", STANDARD.encode("auto")],
+                    ["x-codex-turn-state", STANDARD.encode(ts)]
+                ]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-ts-proj",
+                            "thread_id": "sess-ts-proj"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // 1. Turn 1 溢出到 B 并缓存 ts-proj-b -> B
+    let mut r1 = provider
+        .clone()
+        .execute(make_turn(None), strict_smart("req_tsproj_1"))
+        .await
+        .unwrap();
+    assert_eq!(r1.metadata().provider_account_id(), &b);
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+
+    // 2. 停用 B 并在根 A 上跑一次无 turn_state 请求，把“B 不可用”写入 200ms 调度投影缓存
+    leases.signals.lock().unwrap().clear();
+    store.set_enabled(&b, false).await.unwrap();
+    let mut r_warm = provider
+        .clone()
+        .execute(make_turn(None), strict_smart("req_tsproj_warm"))
+        .await
+        .unwrap();
+    assert_eq!(r_warm.metadata().provider_account_id(), &a);
+    while let Some(ev) = r_warm.next().await {
+        ev.expect("warm ok");
+    }
+
+    // 3. 在 200ms 投影缓存仍然有效期内立刻恢复 B，并携带 ts-proj-b 请求：
+    //    必须绕过过期投影发现新恢复的 B，直接命中 B 并保留出站 x-codex-turn-state
+    store.set_enabled(&b, true).await.unwrap();
+    let mut r2 = provider
+        .clone()
+        .execute(make_turn(Some("ts-proj-b")), strict_smart("req_tsproj_2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.metadata().provider_account_id(),
+        &b,
+        "verified turn_state owner must bypass stale warm scheduling_projection and reach recovered B"
+    );
+    while let Some(ev) = r2.next().await {
+        ev.expect("turn 2 ok");
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2]
+            .headers
+            .get("x-codex-turn-state")
+            .and_then(|v| v.to_str().ok()),
+        Some("ts-proj-b")
+    );
+    server.verify().await;
+}

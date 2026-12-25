@@ -1,3 +1,10 @@
+# v3.67.22
+
+修复 `Smart` 策略下临时溢出（`TemporaryOverflow`）续轮忽略已验签 `turn_state_verified_owner` 导致多账号反复横跳与缓存清零的问题。
+
+- `provider-openai`：`scheduling.rs` 新增 `SelectionReason::TurnStateOwner` 与 `turn_state_preferred` 优先锁定逻辑，当溢出续轮携带已验签的 `x-codex-turn-state` 且归属账号健康可用（未排除、在班次与作用域内、非子绑定）时直接锁回该归属账号，阻断二次溢出并保留出站 `x-codex-turn-state`/`session-id`/`thread-id` 与被动轮换监控，同时保持原根绑定不被覆盖且不污染 401 会话锁与根遥测；同步跳过 200ms `scheduling_projection` 缓存避免隐藏刚恢复归属号。
+- `tests`：在 `session_binding.rs` 补充溢出 `turn_state` 锁号、401 根锁隔离、`Strict`/`Preferred` 并发满载回退、子绑定隔离、下班保留一致性及投影缓存绕过等 7 组回归测试。
+
 # v3.67.21
 
 修复 `v3.67.20` CI 阻断并正式发布按 `(Client Key, 账号 installation_id)` 隔离 `ws_request_header_oai_client_session` 及 `ws_request_header_*` 会话标识的完整改动。
