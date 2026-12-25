@@ -162,6 +162,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
             provider_data: None,
         }],
         credits: None,
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });

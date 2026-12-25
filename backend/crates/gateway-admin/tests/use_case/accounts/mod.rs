@@ -2596,6 +2596,7 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -3571,6 +3572,7 @@ async fn accounts_list_should_attach_local_usage_to_quota_windows() {
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -3756,6 +3758,7 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
                 provider_data: None,
             },
         ],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     };
@@ -4037,6 +4040,7 @@ fn empty_quota() -> ProviderQuota {
         observed_at: None,
         refresh_token_expires_at: None,
         windows: Vec::new(),
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     }
