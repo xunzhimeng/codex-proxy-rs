@@ -296,23 +296,21 @@ impl fmt::Debug for RefreshUpstreamFailure {
     }
 }
 
-/// 官方 Codex OAuth `/oauth/token` 刷新原因
+/// 只报告实际触发交换的原因，后台任务按访问令牌的到期时间调度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshReason {
-    ProactiveExpiry,
-    Scheduled,
-    UnauthorizedRecovery,
     Forced,
+    ProactiveExpiry,
+    UnauthorizedRecovery,
 }
 
 impl RefreshReason {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ProactiveExpiry => "proactive_expiry",
-            Self::Scheduled => "scheduled",
-            Self::UnauthorizedRecovery => "unauthorized_recovery",
             Self::Forced => "forced",
+            Self::ProactiveExpiry => "proactive_expiry",
+            Self::UnauthorizedRecovery => "unauthorized_recovery",
         }
     }
 }
@@ -613,8 +611,7 @@ struct RefreshTokenRequest<'a> {
     client_id: &'a str,
     grant_type: &'static str,
     refresh_token: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    refresh_reason: Option<&'static str>,
+    refresh_reason: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -678,7 +675,7 @@ impl OpenAiTokenClient {
     async fn refresh_with_reason(
         &self,
         refresh_token: &str,
-        reason: Option<RefreshReason>,
+        reason: RefreshReason,
         account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<TokenPair, RefreshFailure> {
         let profile = self
@@ -705,7 +702,7 @@ impl OpenAiTokenClient {
                 client_id: self.config.client_id.as_str(),
                 grant_type: "refresh_token",
                 refresh_token,
-                refresh_reason: reason.map(RefreshReason::as_str),
+                refresh_reason: reason.as_str(),
             })
             .send()
             .await
@@ -753,7 +750,7 @@ impl TokenRefresher for OpenAiTokenClient {
                 message: "account OAuth egress unavailable".to_owned(),
                 source: Some(source.into()),
             })?
-            .refresh_with_reason(refresh_token, Some(reason), None)
+            .refresh_with_reason(refresh_token, reason, None)
             .await
     }
     async fn refresh_with_proxy_reason_and_profile(
@@ -769,11 +766,12 @@ impl TokenRefresher for OpenAiTokenClient {
                 message: "account OAuth egress unavailable".to_owned(),
                 source: Some(source.into()),
             })?
-            .refresh_with_reason(refresh_token, Some(reason), account_profile)
+            .refresh_with_reason(refresh_token, reason, account_profile)
             .await
     }
     async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
-        self.refresh_with_reason(refresh_token, None, None).await
+        self.refresh_with_reason(refresh_token, RefreshReason::Forced, None)
+            .await
     }
 }
 
@@ -781,19 +779,12 @@ impl OpenAiTokenClient {
     async fn exchange_authorization_code_with_profile(
         &self,
         grant: AuthorizationCodeGrant,
-        account_profile: Option<&gateway_core::account::OpaqueProviderData>,
+        _account_profile: Option<&gateway_core::account::OpaqueProviderData>,
     ) -> Result<AuthorizationTokenSet, AuthorizationCodeExchangeError> {
-        let profile = self
-            .profile
-            .resolve_account_request_profile(self.runtime_policy.as_ref(), account_profile)
-            .await
-            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
-        let headers = build_codex_profile_headers(&profile)
-            .map_err(|_| AuthorizationCodeExchangeError::Unavailable)?;
+        // 与官方登录流程一致，PKCE 表单使用基础 HTTP 客户端，不注入 Core 身份头
         let response = self
             .client
             .post(&self.config.token_endpoint)
-            .headers(headers)
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("client_id", self.config.client_id.as_str()),

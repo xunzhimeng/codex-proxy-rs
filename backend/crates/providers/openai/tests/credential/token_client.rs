@@ -49,14 +49,14 @@ async fn refresh_and_code_exchange_use_the_selected_account_proxy() {
 }
 
 #[tokio::test]
-async fn authentication_requests_track_global_identity_and_releases() {
+async fn only_refresh_tracks_global_identity_and_releases_during_oauth() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "access_token": "audit-access", "refresh_token": "audit-refresh", "id_token": "header.e30.signature"
         })))
-        .expect(4)
+        .expect(5)
         .mount(&server)
         .await;
     let profile = provider_openai::profile::CodexWireProfileState::new(Default::default());
@@ -116,13 +116,26 @@ async fn authentication_requests_track_global_identity_and_releases() {
             exchange.headers["content-type"],
             "application/x-www-form-urlencoded"
         );
-        assert_eq!(
-            exchange.headers["user-agent"],
-            refresh.headers["user-agent"]
-        );
-        assert_eq!(exchange.headers["originator"], "Codex Desktop");
+        for name in [
+            "user-agent",
+            "originator",
+            "x-openai-internal-codex-residency",
+            "x-openai-account-routing-override",
+        ] {
+            assert!(
+                !exchange.headers.contains_key(name),
+                "code exchange: {name}"
+            );
+        }
         for request in [refresh, exchange] {
-            for name in ["authorization", "chatgpt-account-id", "version"] {
+            assert_eq!(request.headers["accept"], "*/*");
+            for name in [
+                "authorization",
+                "chatgpt-account-id",
+                "version",
+                "cookie",
+                "x-openai-fedramp",
+            ] {
                 assert!(!request.headers.contains_key(name), "auth request: {name}");
             }
         }
@@ -132,16 +145,14 @@ async fn authentication_requests_track_global_identity_and_releases() {
         client.refresh("audit-refresh").await,
         Err(RefreshFailure::RetryableTransport { .. })
     ));
-    assert!(matches!(
-        client
-            .exchange_authorization_code(AuthorizationCodeGrant {
-                code: SecretString::from("audit-code"),
-                code_verifier: SecretString::from("audit-verifier")
-            })
-            .await,
-        Err(AuthorizationCodeExchangeError::Unavailable)
-    ));
-    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    client
+        .exchange_authorization_code(AuthorizationCodeGrant {
+            code: SecretString::from("audit-code"),
+            code_verifier: SecretString::from("audit-verifier"),
+        })
+        .await
+        .expect("code exchange does not depend on the runtime profile");
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
 }
 
 fn client(server: &MockServer) -> OpenAiTokenClient {
@@ -311,7 +322,8 @@ async fn refresh_should_exchange_the_official_json_fields() {
         serde_json::json!({
             "client_id": "test-public-client",
             "grant_type": "refresh_token",
-            "refresh_token": "refresh secret"
+            "refresh_token": "refresh secret",
+            "refresh_reason": "forced"
         })
     );
     assert_eq!(
@@ -522,14 +534,13 @@ async fn refresh_with_proxy_and_reason_sends_exact_official_refresh_reason() {
             "refresh_token": "new-refresh",
             "expires_in": 3600
         })))
-        .expect(4)
+        .expect(3)
         .mount(&server)
         .await;
 
     let client = client(&server);
     let cases = [
         (RefreshReason::ProactiveExpiry, "proactive_expiry"),
-        (RefreshReason::Scheduled, "scheduled"),
         (RefreshReason::UnauthorizedRecovery, "unauthorized_recovery"),
         (RefreshReason::Forced, "forced"),
     ];

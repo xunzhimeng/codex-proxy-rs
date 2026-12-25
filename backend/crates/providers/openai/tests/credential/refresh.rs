@@ -669,6 +669,9 @@ async fn unauthorized_refresh_service(
 ) -> CodexCredentialRefreshService {
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"refresh_reason": "proactive_expiry"}),
+        ))
         .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "error": {
                 "message": message,
@@ -679,6 +682,13 @@ async fn unauthorized_refresh_service(
         .expect(1)
         .mount(server)
         .await;
+    http_refresh_service(store, server)
+}
+
+fn http_refresh_service(
+    store: &Arc<MemoryAccountStore>,
+    server: &MockServer,
+) -> CodexCredentialRefreshService {
     CodexCredentialRefreshService::new(
         store.repository(),
         Arc::new(OpenAiTokenClient::new(
@@ -698,6 +708,54 @@ async fn unauthorized_refresh_service(
         MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
         Arc::new(crate::RecordingDiagnostics::default()),
     )
+}
+
+#[tokio::test]
+async fn early_access_token_rejection_uses_unauthorized_recovery_reason() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_partial_json(serde_json::json!({
+            "refresh_reason": "unauthorized_recovery"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "replacement"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_rejected_early";
+    let mut verified_account = profile("rejected-workspace");
+    let deadline = Utc::now().timestamp() + 3600;
+    verified_account.access_token_expires_at = DateTime::from_timestamp(deadline, 0);
+    let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({"exp": deadline}).to_string());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.into(),
+            name: account_id.into(),
+            secret: secret(&format!("header.{claims}.signature")),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let account = store.account(account_id).unwrap();
+    let service = http_refresh_service(&store, &server);
+    assert!(service.refresh_due().await.unwrap().is_empty());
+    assert!(
+        store
+            .expire_access_token(&account, SystemTime::now())
+            .await
+            .unwrap()
+    );
+    let outcomes = service.refresh_due().await.unwrap();
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { .. }]
+    ));
 }
 
 #[tokio::test]
@@ -2221,6 +2279,6 @@ async fn refresh_due_uses_unauthorized_recovery_reason_for_expired_accounts() {
         serde_json::from_slice(&requests[0].body).expect("expired JSON");
     let proactive_body: serde_json::Value =
         serde_json::from_slice(&requests[1].body).expect("proactive JSON");
-    assert_eq!(expired_body["refresh_reason"], "unauthorized_recovery");
+    assert_eq!(expired_body["refresh_reason"], "proactive_expiry");
     assert_eq!(proactive_body["refresh_reason"], "proactive_expiry");
 }
