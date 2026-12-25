@@ -138,7 +138,8 @@ impl CodexBackendClient {
             {
                 crate::compat::normalize_codex_outbound_input(
                     body,
-                    projection.original_items.as_mut(),
+                    projection.original.account_switched,
+                    projection.input_edits.as_mut(),
                 );
             }
             let encoded = serde_json::to_vec(&projection.body)
@@ -385,7 +386,8 @@ impl CodexBackendClient {
             if self.protocol == OpenAiUpstreamProtocol::Codex {
                 crate::compat::normalize_codex_outbound_input(
                     frame.body_mut(),
-                    projection.original_items.as_mut(),
+                    request.account_switched,
+                    projection.input_edits.as_mut(),
                 );
             }
         };
