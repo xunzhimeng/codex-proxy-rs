@@ -48,9 +48,11 @@ fn shared_scope_intersects_groups_models_and_request_restrictions() {
     assert!(!scope.allows_model(&direct, "unshared-model"));
     assert!(scope.allows(&forwarded));
     assert!(!scope.allows(&unshared));
+    assert!(scope.excluded_by_client_groups(&unshared));
     let restricted = scope.restricted_to(&BTreeSet::new(), &BTreeSet::from([forwarded]));
     assert!(!restricted.provider_kinds().is_empty());
     assert!(!restricted.allows(&direct));
+    assert!(!restricted.excluded_by_client_groups(&direct));
     assert!(!scope.excluding_account(direct.clone()).allows(&direct));
     assert!(
         !FrozenAccountScope::new(directory, ClientRoutingScope::AllAccounts)

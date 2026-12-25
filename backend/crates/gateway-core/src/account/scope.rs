@@ -308,6 +308,8 @@ pub struct FrozenAccountScope {
     request_profiles: BTreeMap<ProviderKind, super::OpaqueProviderData>,
     directory: Arc<RuntimeAccountDirectory>,
     client_scope: ClientRoutingScope,
+    // 功能权限只收窄本次请求，不能覆盖 Key 原有的启用分组
+    request_group_ids: Option<Arc<BTreeSet<AccountGroupId>>>,
     provider_kinds: Arc<BTreeSet<ProviderKind>>,
     allowed_account_ids: Option<Arc<BTreeSet<ProviderAccountId>>>,
     excluded_account_ids: Arc<BTreeSet<ProviderAccountId>>,
@@ -403,9 +405,18 @@ impl FrozenAccountScope {
 
     #[must_use]
     pub fn new(directory: Arc<RuntimeAccountDirectory>, client_scope: ClientRoutingScope) -> Self {
-        let provider_kinds = match &client_scope {
-            ClientRoutingScope::AllAccounts => Arc::new(directory.providers_with_accounts.clone()),
-            ClientRoutingScope::Restricted { provider_kinds, .. } => Arc::clone(provider_kinds),
+        let (provider_kinds, request_group_ids) = match &client_scope {
+            ClientRoutingScope::AllAccounts => {
+                (Arc::new(directory.providers_with_accounts.clone()), None)
+            }
+            ClientRoutingScope::Restricted {
+                provider_kinds,
+                enabled_group_ids,
+                ..
+            } => (
+                Arc::clone(provider_kinds),
+                Some(Arc::clone(enabled_group_ids)),
+            ),
         };
         Self {
             allow_image_generation: true,
@@ -414,6 +425,7 @@ impl FrozenAccountScope {
             request_profiles: BTreeMap::new(),
             directory,
             client_scope,
+            request_group_ids,
             provider_kinds,
             allowed_account_ids: None,
             excluded_account_ids: Arc::default(),
@@ -469,6 +481,20 @@ impl FrozenAccountScope {
         Arc::make_mut(&mut self.excluded_account_ids).extend(accounts);
     }
 
+    /// 仅判断目录中的账号是否已不属于 Key 的任何启用分组，不用于请求准入
+    #[must_use]
+    pub fn excluded_by_client_groups(&self, account_id: &ProviderAccountId) -> bool {
+        let ClientRoutingScope::Restricted {
+            enabled_group_ids, ..
+        } = &self.client_scope
+        else {
+            return false;
+        };
+        self.directory
+            .account(account_id)
+            .is_some_and(|account| account.group_ids().is_disjoint(enabled_group_ids))
+    }
+
     #[must_use]
     pub fn allows(&self, account_id: &ProviderAccountId) -> bool {
         self.allows_with_policy(account_id, |_| true)
@@ -492,12 +518,7 @@ impl FrozenAccountScope {
         {
             return false;
         }
-        match &self.client_scope {
-            ClientRoutingScope::AllAccounts => true,
-            ClientRoutingScope::Restricted { .. } => {
-                self.matching_groups(account, accepts).next().is_some()
-            }
-        }
+        self.request_group_ids.is_none() || self.matching_groups(account, accepts).next().is_some()
     }
 
     fn matching_groups<'a>(
@@ -505,12 +526,7 @@ impl FrozenAccountScope {
         account: &'a RuntimeAccount,
         accepts: impl Fn(&AccountModelAccess) -> bool + 'a,
     ) -> impl Iterator<Item = &'a AccountGroupId> {
-        let enabled = match &self.client_scope {
-            ClientRoutingScope::AllAccounts => None,
-            ClientRoutingScope::Restricted {
-                enabled_group_ids, ..
-            } => Some(enabled_group_ids),
-        };
+        let enabled = self.request_group_ids.as_deref();
         account.group_ids().iter().filter(move |id| {
             enabled.is_some_and(|groups| groups.contains(*id))
                 && self
@@ -547,10 +563,7 @@ impl FrozenAccountScope {
     /// 只报告所有已启用绑定分组均明确拒绝模型的情况，空池沿用原路由错误
     #[must_use]
     pub fn groups_deny_model(&self, upstream_model: Option<&str>) -> bool {
-        let ClientRoutingScope::Restricted {
-            enabled_group_ids, ..
-        } = &self.client_scope
-        else {
+        let Some(enabled_group_ids) = &self.request_group_ids else {
             return false;
         };
         !enabled_group_ids.is_empty()

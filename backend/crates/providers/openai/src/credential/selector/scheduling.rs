@@ -27,7 +27,7 @@ use gateway_core::provider_ports::{
     ProviderSchedulingLeaseRequest, ProviderSessionAffinityKey, ProviderSessionBinding,
     ProviderSessionClaim, ProviderSessionExclusions, ProviderStoreError,
 };
-use gateway_core::routing::{ProviderKind, UpstreamModelId};
+use gateway_core::routing::{FrozenAccountScope, ProviderKind, UpstreamModelId};
 use gateway_protocol::request::Daybreak;
 use url::Url;
 
@@ -2416,6 +2416,7 @@ impl CodexCredentialSelector {
                                 || !self
                                     .preferred_primary_needs_migration(
                                         primary,
+                                        requirements.scope,
                                         queue_policy.timeout,
                                     )
                                     .await?)
@@ -2932,12 +2933,16 @@ impl CodexCredentialSelector {
         }
     }
 
-    /// 只按账号整体的当前事实迁移主绑定，临时容量和单模型限制仍允许恢复热缓存
+    /// 只按 Key 分组授权和账号整体状态迁移，临时分流仍允许恢复热缓存
     async fn preferred_primary_needs_migration(
         &self,
         binding: &ProviderSessionBinding,
+        scope: Option<&FrozenAccountScope>,
         recovery_window: Duration,
     ) -> Result<bool, CredentialSelectionError> {
+        if scope.is_some_and(|scope| scope.excluded_by_client_groups(binding.account_id())) {
+            return Ok(true);
+        }
         let Some(account) = self
             .repository
             .store()
