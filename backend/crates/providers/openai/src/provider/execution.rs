@@ -1029,9 +1029,11 @@ impl CodexProvider {
             lease.installation_id(),
         );
         let body = match &request.target {
-            JsonTarget::Video(video) => {
-                video.scoped_body(context.client_api_key_ref(), &installation_id)
-            }
+            JsonTarget::Video(video) => video.scoped_body(
+                context.client_api_key_ref(),
+                lease.account_id(),
+                &installation_id,
+            ),
             JsonTarget::Native(_) => body,
         };
         let turn_metadata = payload_context
@@ -1316,6 +1318,7 @@ pub(super) fn codex_request_context<'a>(
 ) -> CodexRequestContext<'a> {
     CodexRequestContext {
         client_api_key_id: Some(context.client_api_key_ref()),
+        provider_account_id: Some(account.id()),
         cookie_header: cookie_header.map(ExposeSecret::expose_secret),
         account_selection,
         ..CodexRequestContext::auxiliary(
@@ -1376,6 +1379,7 @@ async fn create_json_attempt(
         Some(&request.installation_id),
     );
     request_context.client_api_key_id = Some(request.context.client_api_key_ref());
+    request_context.provider_account_id = Some(account.id());
     request_context.trace = Some(&trace);
     request_context.cookie_header = cookie_header.map(ExposeSecret::expose_secret);
     request_context.turn_metadata = request.turn_metadata.as_deref();

@@ -69,9 +69,6 @@ const ACCOUNT_BOUND_STATE_KEYS: &[&str] = &[
 const TURN_METADATA_KEYS: &[&str] = &["turnMetadata", "turn_metadata", "x-codex-turn-metadata"];
 
 const CROSS_ACCOUNT_CLIENT_HEADERS: &[&str] = &[
-    "session-id",
-    "thread-id",
-    "x-codex-window-id",
     "traceparent",
     "tracestate",
     "sentry-trace",
@@ -620,16 +617,16 @@ pub(crate) fn clear_cross_account_trace_and_turn_state(request: &mut CodexRespon
             && let Ok(raw) = value.to_str()
         {
             let mut stripped = raw.to_owned();
-            if clear_cross_account_turn_metadata(&mut stripped, &[], false)
+            if clear_cross_account_turn_metadata(&mut stripped, false)
                 && let Ok(encoded) = HeaderValue::from_str(&stripped)
             {
                 *value = encoded;
             }
         }
     }
-    clear_cross_account_client_metadata(request.body_mut(), &[], false);
+    clear_cross_account_client_metadata(request.body_mut(), false);
     if let Some(raw) = &mut request.turn_metadata {
-        clear_cross_account_turn_metadata(raw, &[], false);
+        clear_cross_account_turn_metadata(raw, false);
     }
 }
 
@@ -647,8 +644,8 @@ pub(crate) fn scope_request_to_account(
     guardian: Option<CodexGuardianRole>,
 ) {
     // 全量请求缺少续接归属并不表示换号，客户端回传的轮次 token 不依赖本地缓存
-    request.omit_session_ids = account_scope == RequestAccountScope::Different;
-    if request.omit_session_ids {
+    request.account_switched = account_scope == RequestAccountScope::Different;
+    if request.account_switched {
         clear_request_turn_state(request);
         clear_cross_account_client_context(request);
     }
@@ -752,48 +749,25 @@ pub(crate) fn scope_request_to_account(
 }
 
 fn clear_cross_account_client_context(request: &mut CodexResponsesRequest) {
-    // 选号与连接归属已确定，只清理本次出站投影，即使缓存键和会话 ID 相同也保留缓存键
-    let session_ids = [
-        request.client_session_id.take(),
-        request.client_thread_id.take(),
-        request.codex_window_id.take(),
-    ];
-    // 请求 ID 有时复用线程或会话 ID，独立值仍按原规则传递
-    if request.client_request_id.is_some() && session_ids.contains(&request.client_request_id) {
-        request.client_request_id = None;
-    }
-    request.passthrough_headers.retain(|name, value| {
-        !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name.as_str())
-            && !(name == "x-client-request-id"
-                && session_ids
-                    .iter()
-                    .flatten()
-                    .any(|id| value.as_bytes() == id.as_bytes()))
-    });
-    clear_cross_account_client_metadata(request.body_mut(), &session_ids, true);
+    // 会话标识随后按当前账号域重新映射，跨账号追踪与客户端会话状态仍只在换号本次清理
+    request
+        .passthrough_headers
+        .retain(|name, _| !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name.as_str()));
+    clear_cross_account_client_metadata(request.body_mut(), true);
     if let Some(raw) = &mut request.turn_metadata {
-        clear_cross_account_turn_metadata(raw, &session_ids, true);
+        clear_cross_account_turn_metadata(raw, true);
     }
 }
 
 fn clear_cross_account_client_metadata(
     metadata: &mut Map<String, Value>,
-    session_ids: &[Option<String>],
-    omit_session_ids: bool,
+    drop_client_session: bool,
 ) -> bool {
     let original_len = metadata.len();
-    metadata.retain(|key, value| {
+    metadata.retain(|key, _| {
         let name = key.strip_prefix("ws_request_header_").unwrap_or(key);
-        if omit_session_ids && name == "x-client-request-id" {
-            return !session_ids.iter().flatten().any(|id| value == id);
-        }
-        let drop_session_field = omit_session_ids
-            && (key == "ws_request_header_oai_client_session"
-                || matches!(
-                    name,
-                    "session_id" | "thread_id" | "window_id" | "codexWindowId"
-                ));
-        !drop_session_field && !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name)
+        !(drop_client_session && key == "ws_request_header_oai_client_session")
+            && !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name)
     });
     let mut changed = metadata.len() != original_len;
     // 只处理协议 metadata 容器，业务输入和工具结果保持原始内容
@@ -804,10 +778,10 @@ fn clear_cross_account_client_metadata(
     {
         match metadata.get_mut(key) {
             Some(Value::Object(value)) => {
-                changed |= clear_cross_account_client_metadata(value, session_ids, omit_session_ids)
+                changed |= clear_cross_account_client_metadata(value, drop_client_session)
             }
             Some(Value::String(raw)) => {
-                changed |= clear_cross_account_turn_metadata(raw, session_ids, omit_session_ids)
+                changed |= clear_cross_account_turn_metadata(raw, drop_client_session)
             }
             _ => {}
         }
@@ -815,13 +789,9 @@ fn clear_cross_account_client_metadata(
     changed
 }
 
-fn clear_cross_account_turn_metadata(
-    raw: &mut String,
-    session_ids: &[Option<String>],
-    omit_session_ids: bool,
-) -> bool {
+fn clear_cross_account_turn_metadata(raw: &mut String, drop_client_session: bool) -> bool {
     if let Ok(Value::Object(mut metadata)) = serde_json::from_str(raw)
-        && clear_cross_account_client_metadata(&mut metadata, session_ids, omit_session_ids)
+        && clear_cross_account_client_metadata(&mut metadata, drop_client_session)
         && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(metadata))
     {
         *raw = encoded;

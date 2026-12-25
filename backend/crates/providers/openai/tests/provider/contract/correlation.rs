@@ -485,7 +485,7 @@ async fn client_account_correlation_isolates_accounts_and_keys_across_transports
 }
 
 #[tokio::test]
-async fn account_switch_omits_session_fields_from_turn_metadata_and_desktop_git() {
+async fn account_switch_remaps_session_fields_in_turn_metadata_and_desktop_git() {
     let payload = payload(false, 1);
     let mut context = payload.context().clone();
     context.insert("client_request_id".into(), json!(SESSION_ID));
@@ -502,7 +502,7 @@ async fn account_switch_omits_session_fields_from_turn_metadata_and_desktop_git(
     )
     .await;
     let body = captured_request_body(&request);
-    assert_ne!(
+    assert_eq!(
         request.headers["x-client-request-id"],
         body["prompt_cache_key"].as_str().unwrap()
     );
@@ -513,9 +513,15 @@ async fn account_switch_omits_session_fields_from_turn_metadata_and_desktop_git(
             .unwrap(),
     ] {
         let turn: Value = serde_json::from_str(encoded).unwrap();
-        for key in ["session_id", "thread_id", "window_id"] {
-            assert!(turn.get(key).is_none(), "{key}");
-        }
+        assert_eq!(turn["session_id"], body["prompt_cache_key"]);
+        assert_eq!(
+            turn["thread_id"],
+            request.headers["thread-id"].to_str().unwrap()
+        );
+        assert_eq!(
+            turn["window_id"],
+            request.headers["x-codex-window-id"].to_str().unwrap()
+        );
         assert_scoped_id(
             turn["context_window_id"].as_str().unwrap(),
             CONTEXT_WINDOW_ID,
@@ -528,8 +534,11 @@ async fn account_switch_omits_session_fields_from_turn_metadata_and_desktop_git(
         &body["input"][1]["output"],
     ] {
         let git = desktop_git_state(context.as_str().unwrap());
-        assert!(git.get("sessionId").is_none());
-        assert!(git.get("threadId").is_none());
+        assert_eq!(git["sessionId"], body["prompt_cache_key"]);
+        assert_eq!(
+            git["threadId"],
+            request.headers["thread-id"].to_str().unwrap()
+        );
         assert_eq!(git["clientUserMessageId"], "source-turn");
         assert_eq!(git["path"], "/workspace/project");
     }
@@ -638,7 +647,7 @@ async fn image_generation_and_edit_preserve_the_client_turn_identity() {
 }
 
 #[tokio::test]
-async fn guardian_cache_keys_reference_the_scoped_source_thread_on_http_and_websocket() {
+async fn internal_cache_keys_reference_the_scoped_source_thread_on_http_and_websocket() {
     for websocket in [false, true] {
         for (source, prefix, cache_id, linked) in [
             ("guardian_review", "guardian", THREAD_ID, true),
@@ -646,11 +655,29 @@ async fn guardian_cache_keys_reference_the_scoped_source_thread_on_http_and_webs
             ("guardian_classifier", "guardian-v2", SESSION_ID, false),
             ("guardian_classifier", "custom", THREAD_ID, false),
             ("ordinary", "guardian", THREAD_ID, false),
+            (
+                "memory_consolidation",
+                "memory_consolidation",
+                THREAD_ID,
+                true,
+            ),
+            (
+                "memory_consolidation",
+                "memory_consolidation",
+                SESSION_ID,
+                false,
+            ),
+            ("ordinary", "memory_consolidation", THREAD_ID, false),
         ] {
             let cache = format!("{prefix}:{cache_id}");
+            let subagent = if source == "memory_consolidation" {
+                "memory_consolidation"
+            } else {
+                "guardian"
+            };
             let body = capture_downstream_request(json!({
                 "model":"gpt-5.4","input":[],"prompt_cache_key":cache,"client_metadata":{
-                    "x-openai-subagent":"guardian", "x-codex-parent-thread-id":THREAD_ID,
+                    "x-openai-subagent":subagent, "x-codex-parent-thread-id":THREAD_ID,
                     "x-codex-turn-metadata":json!({"thread_source":source, "guardian_classifier_source_thread_id":THREAD_ID}).to_string()
                 }
             }), false, websocket, false).await;

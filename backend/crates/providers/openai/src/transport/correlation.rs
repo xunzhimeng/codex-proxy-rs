@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use gateway_core::policy::ClientApiKeyId;
+use gateway_core::{account::ProviderAccountId, policy::ClientApiKeyId};
 use gateway_protocol::openai::CodexGuardianRole;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{Map, Value};
@@ -12,13 +12,18 @@ use sha2::{Digest, Sha256};
 use super::request::serialize_ascii_turn_metadata;
 use crate::automatic_context::{locate_contexts, rewrite_git_context};
 
-/// 模型会话按 (Client Key, 账号安装身份) 隔离，确保换号时会话/线程/缓存标识彻底切换；
-/// 仅在缺省其一时退化为单维度作用域
+/// 模型会话按 `(Client Key, provider_account_id, installation_id)` 隔离，确保换号或更换安装种子时
+/// 会话/线程/缓存标识彻底切换；仅在缺省部分维度时按剩余维度降级
 #[derive(Clone, Copy)]
 pub(super) enum CorrelationScope<'a> {
     ClientAccount {
         client_key: &'a ClientApiKeyId,
+        provider_account_id: Option<&'a ProviderAccountId>,
         installation_id: &'a str,
+    },
+    ClientKeyAccount {
+        client_key: &'a ClientApiKeyId,
+        provider_account_id: &'a ProviderAccountId,
     },
     ClientKey(&'a ClientApiKeyId),
     AccountInstallation(&'a str),
@@ -27,17 +32,25 @@ pub(super) enum CorrelationScope<'a> {
 impl<'a> CorrelationScope<'a> {
     pub(super) fn for_request(
         client_api_key_id: Option<&'a ClientApiKeyId>,
+        provider_account_id: Option<&'a ProviderAccountId>,
         installation_id: Option<&'a str>,
     ) -> Option<Self> {
         let installation_id = installation_id.filter(|id| !id.is_empty());
-        match (client_api_key_id, installation_id) {
-            (Some(client_key), Some(installation_id)) => Some(Self::ClientAccount {
+        match (client_api_key_id, provider_account_id, installation_id) {
+            (Some(client_key), provider_account_id, Some(installation_id)) => {
+                Some(Self::ClientAccount {
+                    client_key,
+                    provider_account_id,
+                    installation_id,
+                })
+            }
+            (Some(client_key), Some(provider_account_id), None) => Some(Self::ClientKeyAccount {
                 client_key,
-                installation_id,
+                provider_account_id,
             }),
-            (Some(client_key), None) => Some(Self::ClientKey(client_key)),
-            (None, Some(installation_id)) => Some(Self::AccountInstallation(installation_id)),
-            (None, None) => None,
+            (Some(client_key), None, None) => Some(Self::ClientKey(client_key)),
+            (None, _, Some(installation_id)) => Some(Self::AccountInstallation(installation_id)),
+            (None, _, None) => None,
         }
     }
 }
@@ -91,10 +104,28 @@ fn update_scope_digest(digest: &mut Sha256, scope: CorrelationScope<'_>) {
     match scope {
         CorrelationScope::ClientAccount {
             client_key,
+            provider_account_id,
             installation_id,
         } => {
             digest.update(b"codex-client-account-correlation-v1\0");
-            for part in [client_key.as_str(), installation_id] {
+            for part in [
+                Some(client_key.as_str()),
+                provider_account_id.map(ProviderAccountId::as_str),
+                Some(installation_id),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                digest.update((part.len() as u64).to_be_bytes());
+                digest.update(part.as_bytes());
+            }
+        }
+        CorrelationScope::ClientKeyAccount {
+            client_key,
+            provider_account_id,
+        } => {
+            digest.update(b"codex-client-key-account-correlation-v1\0");
+            for part in [client_key.as_str(), provider_account_id.as_str()] {
                 digest.update((part.len() as u64).to_be_bytes());
                 digest.update(part.as_bytes());
             }
@@ -254,9 +285,12 @@ pub(crate) fn scope_file_thread_range(
     range: Range<usize>,
     original: &str,
     key: &ClientApiKeyId,
+    account: &ProviderAccountId,
     installation_id: &str,
 ) -> Bytes {
-    let Some(scope) = CorrelationScope::for_request(Some(key), Some(installation_id)) else {
+    let Some(scope) =
+        CorrelationScope::for_request(Some(key), Some(account), Some(installation_id))
+    else {
         return body.clone();
     };
     let replacement = format!("\"{}\"", scoped_id(scope, original));
@@ -298,9 +332,12 @@ fn map_fields(
 pub(crate) fn scope_mcp_metadata(
     meta: &mut Map<String, Value>,
     key: &ClientApiKeyId,
+    account: &ProviderAccountId,
     installation_id: &str,
 ) {
-    let Some(scope) = CorrelationScope::for_request(Some(key), Some(installation_id)) else {
+    let Some(scope) =
+        CorrelationScope::for_request(Some(key), Some(account), Some(installation_id))
+    else {
         return;
     };
     map_fields(meta, scope, &["threadId", "sessionId", "windowId"]);
@@ -371,22 +408,27 @@ pub(super) fn scope_headers(headers: &mut HeaderMap, scope: Option<CorrelationSc
     }
 }
 
-fn guardian_cache_key(
+fn internal_cache_key(
     metadata: &Value,
-    role: CodexGuardianRole,
+    role: Option<CodexGuardianRole>,
     cache: &str,
     scope: CorrelationScope<'_>,
 ) -> Option<String> {
     let (prefix, original) = cache.split_once(':')?;
     uuid::Uuid::parse_str(original).ok()?;
     let source = match (role, prefix) {
-        (CodexGuardianRole::Reviewer, "guardian") => {
+        (Some(CodexGuardianRole::Reviewer), "guardian") => {
             metadata.get("x-codex-parent-thread-id")?.as_str()? == original
         }
-        (CodexGuardianRole::Classifier, "guardian-v2") => {
+        (Some(CodexGuardianRole::Classifier), "guardian-v2") => {
             let turn: Value =
                 serde_json::from_str(metadata.get("x-codex-turn-metadata")?.as_str()?).ok()?;
             turn.get("guardian_classifier_source_thread_id")?.as_str()? == original
+        }
+        (None, "memory_consolidation")
+            if metadata.get("x-openai-subagent")?.as_str()? == "memory_consolidation" =>
+        {
+            metadata.get("x-codex-parent-thread-id")?.as_str()? == original
         }
         _ => return None,
     };
@@ -397,7 +439,6 @@ pub(super) fn scope_request(
     body: &mut Value,
     headers: &mut HeaderMap,
     scope: Option<CorrelationScope<'_>>,
-    omit_session_ids: bool,
     guardian: Option<CodexGuardianRole>,
 ) {
     scope_headers(headers, scope);
@@ -406,14 +447,13 @@ pub(super) fn scope_request(
     };
     if let Some(object) = body.as_object_mut() {
         map_correlation_fields(object, scope);
-        // 官方 Guardian 的复合缓存键引用父线程；自定义键仍作为一个整体隔离
+        // 官方内部任务的复合缓存键引用来源线程；自定义键仍作为一个整体隔离
         if let Some(cache) =
             gateway_protocol::request::prompt_cache_key(object).filter(|v| !v.is_empty())
         {
-            let mapped = guardian
-                .and_then(|role| {
-                    guardian_cache_key(object.get("client_metadata")?, role, cache, scope)
-                })
+            let mapped = object
+                .get("client_metadata")
+                .and_then(|metadata| internal_cache_key(metadata, guardian, cache, scope))
                 .unwrap_or_else(|| scoped_id(scope, cache));
             object.insert("prompt_cache_key".into(), Value::from(mapped));
         }
@@ -447,14 +487,7 @@ pub(super) fn scope_request(
         }
         let _ = rewrite_git_context(text, 1024 * 1024, |value| {
             Ok(value.as_object_mut().map_or(0, |object| {
-                if omit_session_ids {
-                    let before = object.len();
-                    object.remove("sessionId");
-                    object.remove("threadId");
-                    before - object.len()
-                } else {
-                    map_fields(object, scope, &["sessionId", "threadId"])
-                }
+                map_fields(object, scope, &["sessionId", "threadId"])
             }))
         });
     }

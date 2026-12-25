@@ -2578,13 +2578,15 @@ async fn strict_session_observes_multi_account_hops_without_blocking_failover() 
                 .unwrap();
         }
     }
-    // 3 个账号切号全部放行；首跳保留 session-id，后续切号按 omit_session_ids 省略 session-id，
-    // 且各自生成完全独立的 prompt_cache_key
+    // 3 个账号切号全部放行；每次切号都将 session-id 与 prompt_cache_key 重映射到目标账号隔离域，
+    // 三跳的 session-id 与 prompt_cache_key 各自独立且互不相同
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3);
-    assert!(requests[0].headers.contains_key("session-id"));
-    assert!(!requests[1].headers.contains_key("session-id"));
-    assert!(!requests[2].headers.contains_key("session-id"));
+    let session_ids: BTreeSet<_> = requests
+        .iter()
+        .map(|req| req.headers["session-id"].to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(session_ids.len(), 3);
     let cache_keys: BTreeSet<_> = requests
         .iter()
         .map(|req| {
@@ -6330,8 +6332,6 @@ async fn temporary_overflow_strips_cross_account_trace_and_session_headers() {
         "tracestate",
         "sentry-trace",
         "baggage",
-        "session-id",
-        "thread-id",
         "x-jx-client-tier",
     ] {
         assert!(
@@ -6339,6 +6339,18 @@ async fn temporary_overflow_strips_cross_account_trace_and_session_headers() {
             "temporary overflow from A to B must enter RequestAccountScope::Different and strip {header}"
         );
     }
+    let mapped_session = received[0]
+        .headers
+        .get("session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("temporary overflow must remap session-id to account B's isolated scope");
+    let mapped_thread = received[0]
+        .headers
+        .get("thread-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("temporary overflow must remap thread-id to account B's isolated scope");
+    assert_scoped_id(mapped_session, "root-xacct");
+    assert_scoped_id(mapped_thread, "child-xacct");
     server.verify().await;
 }
 
@@ -7248,17 +7260,25 @@ async fn temporary_overflow_verified_turn_state_sticks_to_overflow_owner_without
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3);
-    assert_eq!(header_str(&requests[0], "session-id"), None);
-    assert_eq!(header_str(&requests[0], "thread-id"), None);
-    let turn2_session_id = header_str(&requests[1], "session-id");
-    let turn2_thread_id = header_str(&requests[1], "thread-id");
+    let turn1_session_id = header_str(&requests[0], "session-id");
+    let turn1_thread_id = header_str(&requests[0], "thread-id");
     assert!(
-        turn2_session_id.as_deref().is_some_and(|s| !s.is_empty()),
-        "Turn 2 must preserve outbound session-id"
+        turn1_session_id.as_deref().is_some_and(|s| !s.is_empty()),
+        "Turn 1 overflow must remap outbound session-id to overflow owner's scope"
     );
     assert!(
-        turn2_thread_id.as_deref().is_some_and(|s| !s.is_empty()),
-        "Turn 2 must preserve outbound thread-id"
+        turn1_thread_id.as_deref().is_some_and(|s| !s.is_empty()),
+        "Turn 1 overflow must remap outbound thread-id to overflow owner's scope"
+    );
+    let turn2_session_id = header_str(&requests[1], "session-id");
+    let turn2_thread_id = header_str(&requests[1], "thread-id");
+    assert_eq!(
+        turn2_session_id, turn1_session_id,
+        "Turn 2 must keep the same scoped outbound session-id as Turn 1 on the overflow owner"
+    );
+    assert_eq!(
+        turn2_thread_id, turn1_thread_id,
+        "Turn 2 must keep the same scoped outbound thread-id as Turn 1 on the overflow owner"
     );
     for (idx, req) in requests[1..].iter().enumerate() {
         assert_eq!(
@@ -7793,9 +7813,19 @@ async fn turn_state_preferred_saturated_strict_handles_queue_and_no_queue_withou
         !requests[2].headers.contains_key("x-codex-turn-state"),
         "fallthrough to C must strip B's turn_state"
     );
-    assert!(
-        !requests[2].headers.contains_key("session-id"),
-        "fallthrough to C must strip cross-account session-id"
+    let b_session = requests[1]
+        .headers
+        .get("session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("B session-id");
+    let c_session = requests[2]
+        .headers
+        .get("session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("C remapped session-id");
+    assert_ne!(
+        c_session, b_session,
+        "fallthrough to C must remap session-id into C's isolated account scope"
     );
     server.verify().await;
 }

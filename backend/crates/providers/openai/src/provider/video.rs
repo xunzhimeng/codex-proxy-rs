@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use gateway_core::{
+    account::ProviderAccountId,
     operation::{ProviderHttpMethod, ProviderHttpRequest},
     policy::ClientApiKeyId,
     provider_ports::ResourceUpdate,
@@ -343,8 +344,13 @@ impl VideoRequest {
             .or_else(|| root_session_affinity(thread.as_deref(), key))
     }
 
-    /// 选号完成后按 `(Client Key, installation_id)` 隔离请求体内的线程与会话标识
-    pub(super) fn scoped_body(&self, key: &ClientApiKeyId, installation_id: &str) -> Bytes {
+    /// 选号完成后按 `(Client Key, provider_account_id, installation_id)` 隔离请求体内的线程与会话标识
+    pub(super) fn scoped_body(
+        &self,
+        key: &ClientApiKeyId,
+        account: &ProviderAccountId,
+        installation_id: &str,
+    ) -> Bytes {
         match &self.action {
             Action::Create {
                 thread_replace: Some((range, thread)),
@@ -354,11 +360,12 @@ impl VideoRequest {
                 range.clone(),
                 thread,
                 key,
+                account,
                 installation_id,
             ),
             Action::Call { meta_patch, .. } => {
                 let mut meta = meta_patch.meta.clone();
-                crate::transport::scope_mcp_metadata(&mut meta, key, installation_id);
+                crate::transport::scope_mcp_metadata(&mut meta, key, account, installation_id);
                 let encoded = Value::Object(meta).to_string();
                 let replacement = if meta_patch.append_field {
                     format!(r#","_meta":{encoded}}}"#)

@@ -77,8 +77,11 @@ impl CodexBackendClient {
         super::super::correlation::scope_request(
             body,
             headers,
-            CorrelationScope::for_request(context.client_api_key_id, context.installation_id),
-            request.omit_session_ids,
+            CorrelationScope::for_request(
+                context.client_api_key_id,
+                context.provider_account_id,
+                context.installation_id,
+            ),
             (self.protocol == OpenAiUpstreamProtocol::Codex)
                 .then_some(request.guardian_role)
                 .flatten(),
