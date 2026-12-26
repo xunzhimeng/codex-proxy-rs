@@ -40,6 +40,7 @@ const fallbackPalettes = [
 // 已知套餐按展示名配色，Provider 的不同别名共享颜色
 const planPalettes = new Map([
   ['api', palettes.cyan],
+  ['siwc', palettes.green],
   ['free', palettes.cyan],
   ['go', palettes.cyan],
   ['plus', palettes.blue],
@@ -61,7 +62,7 @@ const displayText = computed(() => {
   if (props.authenticationKind === 'api_key')
     return 'API'
   if (props.authenticationKind === 'siwc' && !props.planType?.trim())
-    return 'Agent'
+    return 'SIWC'
   return props.planTypeDisplay
 })
 

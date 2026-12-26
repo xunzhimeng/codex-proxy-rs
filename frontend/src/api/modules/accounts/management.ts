@@ -46,6 +46,7 @@ interface AccountListParams {
   pageSize: number
   search?: string
   provider?: string
+  authenticationKind?: string
   status?: string
   groupId?: string
   sortBy?: string

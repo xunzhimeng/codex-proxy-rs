@@ -7,7 +7,7 @@ import { Download, ListTodo, MoreHorizontal, Pencil, Search, Trash2, Upload } fr
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ProviderFilter from '@/components/ProviderFilter.vue'
-import { accountStatusFilterOptions } from '../constants'
+import { accountAuthenticationKindFilterOptions, accountStatusFilterOptions } from '../constants'
 
 const props = defineProps<{
   hasImportTasks: boolean
@@ -32,6 +32,7 @@ const { t } = useI18n({ useScope: 'global' })
 
 const search = defineModel<string>('search', { required: true })
 const status = defineModel<string>('status', { required: true })
+const authenticationKind = defineModel<string>('authenticationKind', { required: true })
 const provider = defineModel<string>('provider', { required: true })
 const group = defineModel<string>('group', { required: true })
 const groupOptions = computed(() => [
@@ -59,13 +60,13 @@ const groupOptions = computed(() => [
     :aria-label="t('accounts.filters.label')"
   >
     <div
-      class="grid w-full min-w-0 grid-cols-2 items-center gap-2 @xl/page:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10.25rem] wide-page:flex wide-page:max-w-210 wide-page:flex-[1_1_42.5rem] wide-page:gap-3"
+      class="grid w-full min-w-0 grid-cols-2 items-center gap-2 @xl/page:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_10.25rem] wide-page:flex wide-page:max-w-248 wide-page:flex-[1_1_50rem] wide-page:gap-3"
     >
       <ZInput
         v-model="search"
         :aria-label="t('accounts.filters.searchLabel')"
         :placeholder="t('accounts.filters.searchLabel')"
-        class="col-span-2 min-w-0 @xl/page:col-span-3 wide-page:flex-1"
+        class="col-span-2 min-w-0 @xl/page:col-span-4 wide-page:flex-1"
       >
         <template #prefix>
           <Search class="size-4.5 text-z-text-tertiary" />
@@ -76,7 +77,14 @@ const groupOptions = computed(() => [
         v-model="status"
         :options="accountStatusFilterOptions"
         :aria-label="t('accounts.filters.statusLabel')"
-        class="w-full min-w-0 wide-page:w-40 wide-page:shrink-0"
+        class="w-full min-w-0 wide-page:w-36 wide-page:shrink-0"
+      />
+
+      <ZSelect
+        v-model="authenticationKind"
+        :options="accountAuthenticationKindFilterOptions"
+        :aria-label="t('accounts.filters.authKindLabel')"
+        class="w-full min-w-0 wide-page:w-36 wide-page:shrink-0"
       />
 
       <ZSelect
@@ -89,7 +97,7 @@ const groupOptions = computed(() => [
 
       <ProviderFilter
         v-model="provider"
-        class="col-span-2 w-full @xl/page:col-span-1 wide-page:w-auto wide-page:shrink-0"
+        class="w-full @xl/page:col-span-1 wide-page:w-auto wide-page:shrink-0"
       />
     </div>
 

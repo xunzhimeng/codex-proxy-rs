@@ -84,6 +84,7 @@ const {
   refreshAccountsSilently,
   searchQuery,
   providerQuery,
+  authenticationKindQuery,
   statusQuery,
   groupQuery,
   sort,
@@ -189,6 +190,7 @@ const {
         <AccountFilters
           v-model:search="searchQuery"
           v-model:status="statusQuery"
+          v-model:authentication-kind="authenticationKindQuery"
           v-model:provider="providerQuery"
           v-model:group="groupQuery"
           :groups="groups"

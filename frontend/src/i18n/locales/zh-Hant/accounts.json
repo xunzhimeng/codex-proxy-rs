@@ -339,11 +339,13 @@
     },
     "filters": {
       "allGroups": "全部分組",
+      "allAuthKinds": "全部認證",
       "ungroupedAccounts": "未分組賬號",
       "disabled": "{name}（已禁用）",
       "label": "賬號篩選與操作",
       "searchLabel": "搜索賬號",
       "statusLabel": "按賬號狀態篩選",
+      "authKindLabel": "按認證方式篩選",
       "groupLabel": "按賬號分組篩選",
       "deleteSelected": "刪除 ({count})",
       "exportSelected": "導出 ({count})",

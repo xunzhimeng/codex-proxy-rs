@@ -339,11 +339,13 @@
     },
     "filters": {
       "allGroups": "All groups",
+      "allAuthKinds": "All auth types",
       "ungroupedAccounts": "Ungrouped",
       "disabled": "{name} (disabled)",
       "label": "Account filters and actions",
       "searchLabel": "Search accounts",
       "statusLabel": "Filter by account status",
+      "authKindLabel": "Filter by authentication type",
       "groupLabel": "Filter by account group",
       "deleteSelected": "Delete ({count})",
       "exportSelected": "Export ({count})",

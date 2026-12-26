@@ -3,7 +3,7 @@ import { defineTableColumns } from '@codex-proxy/ui'
 import { computed } from 'vue'
 import { quotaLimitLabel } from '@/components/account-usage-window/presenter'
 import { t } from '@/i18n'
-import { formatProviderLabel } from '@/providers/catalog'
+import { formatAuthenticationLabel, formatProviderLabel } from '@/providers/catalog'
 import { actionColumn } from '@/utils/table'
 
 export interface AccountQuotaWindowEntry {
@@ -135,6 +135,25 @@ export const accountStatusFilterOptions = computed(() => ([
   { label: statusLabels.value.rate_limited, value: 'rate_limited' },
   { label: statusLabels.value.disabled, value: 'disabled' },
   { label: statusLabels.value.error, value: 'error' },
+]))
+
+export const accountAuthenticationKindFilterOptions = computed(() => ([
+  {
+    label: t('accounts.filters.allAuthKinds'),
+    value: '',
+  },
+  {
+    label: formatAuthenticationLabel('oauth'),
+    value: 'oauth',
+  },
+  {
+    label: formatAuthenticationLabel('siwc'),
+    value: 'siwc',
+  },
+  {
+    label: formatAuthenticationLabel('api_key'),
+    value: 'api_key',
+  },
 ]))
 
 /** `error` 分类下具体原因的展示文案（对应后端 `errorReason`）。 */

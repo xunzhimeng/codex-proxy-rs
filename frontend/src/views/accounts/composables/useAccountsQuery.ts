@@ -11,6 +11,7 @@ import { accountColumns } from '../constants'
 export function useAccountsQuery() {
   const searchQuery = shallowRef('')
   const providerQuery = shallowRef('')
+  const authenticationKindQuery = shallowRef('')
   const statusQuery = shallowRef('')
   const groupQuery = shallowRef('')
   const sort = useTableSort(accountColumns, 'accounts')
@@ -32,6 +33,7 @@ export function useAccountsQuery() {
         pageSize,
         search: searchQuery.value,
         provider: providerQuery.value || undefined,
+        authenticationKind: authenticationKindQuery.value || undefined,
         status: statusQuery.value || undefined,
         groupId: groupQuery.value || undefined,
         sortBy: sort.value?.key,
@@ -117,7 +119,12 @@ export function useAccountsQuery() {
     onCleanup(() => clearTimeout(timer))
   })
 
-  watch([providerQuery, statusQuery, groupQuery], () => {
+  watch([
+    providerQuery,
+    authenticationKindQuery,
+    statusQuery,
+    groupQuery,
+  ], () => {
     void query.reloadFromStart()
   })
 
@@ -132,6 +139,7 @@ export function useAccountsQuery() {
     refreshAccountsSilently: () => query.execute({ silent: true }),
     searchQuery,
     providerQuery,
+    authenticationKindQuery,
     statusQuery,
     groupQuery,
     sort,

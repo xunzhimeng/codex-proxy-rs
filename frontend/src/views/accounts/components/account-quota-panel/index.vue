@@ -51,7 +51,11 @@ const quotaEntries = computed(() => {
 const creditsOpen = shallowRef(false)
 const profileOpen = shallowRef(false)
 const forecastOpen = shallowRef(false)
-const hasPlanBadge = computed(() => Boolean(props.account.planType) || props.account.authenticationKind === 'api_key')
+const hasPlanBadge = computed(() =>
+  Boolean(props.account.planType)
+  || props.account.authenticationKind === 'api_key'
+  || props.account.authenticationKind === 'siwc',
+)
 const hasPersonalInfo = computed(() => props.account.capabilities.profile || props.account.capabilities.subscription)
 const needsPeerDiscovery = computed(() => props.account.upstream?.discovered === false)
 const emptyQuotaTitle = computed(() => {

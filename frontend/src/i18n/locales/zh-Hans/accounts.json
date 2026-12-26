@@ -339,11 +339,13 @@
     },
     "filters": {
       "allGroups": "全部分组",
+      "allAuthKinds": "全部认证",
       "ungroupedAccounts": "未分组账号",
       "disabled": "{name}（已禁用）",
       "label": "账号筛选与操作",
       "searchLabel": "搜索账号",
       "statusLabel": "按账号状态筛选",
+      "authKindLabel": "按认证方式筛选",
       "groupLabel": "按账号分组筛选",
       "deleteSelected": "删除 ({count})",
       "exportSelected": "导出 ({count})",
