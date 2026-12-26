@@ -1,3 +1,19 @@
+# v3.67.24
+
+完整恢复 OpenAI SIWC（Sign in with ChatGPT）端到端支持，并完善账号列表的认证类型筛选与 SIWC 徽章展示；同时完整保留全部本地定制特性（`0061`–`0063` 迁移、账号级绑定客户端画像、周额度自动休眠与提前恢复、H2/TLS 隔离、被动 `turn_state` 轮换观测与已验签 `turn_state` 锁号、`video_read` 等）。
+
+- **完整恢复 OpenAI SIWC 支持**（`backend/migrations/0064_restore_openai_siwc.sql`、`provider-openai`、`gateway-core`、`gateway-store`、`gateway-admin`、`gateway-api`、`frontend`）：
+  - 新增 `0064_restore_openai_siwc.sql` 恢复 `provider_accounts_credentials_ck` 对 `'siwc'` 凭据载荷的支持（保持冻结迁移 `0001`–`0063` 及 `0059_retire_openai_siwc.sql` 原样不动，校验和 `.frozen-sha256` 64/64 通过）。
+  - 恢复 SIWC 动态客户端注册（DCR + `agentName`）、JWKS 预拉与 RS256 ID Token 验签、`chatgpt.tokens.use.direct` 作用域门控、定时刷新及目录/推理 401 即时刷新唤醒、CPR 导出/导入与同实例重导入 `installation_id`/`transport` 保留。
+  - 恢复 SIWC HTTP/SSE 与 WebSocket（`WithoutStorage`）双传输及 `max_output_tokens` 输出截断续接，严格仅携带最小 `Bearer` + `Accept` 请求头，与 Codex OAuth 画像头、Cookie 池、`client_profile_json`、FedRAMP 路由及被动 `turn_state` 观测完全隔离。
+  - 恢复 `subscription_sharing_usage_limit_exceeded` 单模型配额冷却与 `ModelQuotaProbe` 后台/手动连接测试恢复探针（含 Redis Lua 原子探针代际管理）。
+- **账号管理与 UI 体验优化**（`gateway-api`、`gateway-admin`、`gateway-store`、`frontend`）：
+  - `GET /api/admin/accounts` 与账号列表工具栏新增可选 `authenticationKind` 筛选参数（支持 `oauth` / `siwc` / `api_key`，缺省返回全部账号，100% 向后兼容）。
+  - SIWC 套餐徽章统一显示为 `SIWC`（独立绿色样式，不再显示 `Agent`），并在账号配额面板补全 SIWC 徽章展示与多语言文案（`en` / `zh-Hans` / `zh-Hant`）。
+- **升级须知**：
+  - 此前经由迁移 `0059` 归档至 `retired_openai_siwc_accounts` 的旧 SIWC 账号不会自动迁回，升级后需重新走 SIWC 授权（或按需手动处理归档数据）。
+  - 会话状态中的 `reasoning_effort_override` 已恢复为兼容非字符串值的 JSON `Value`；若回退至不含 SIWC 的旧版本，短时活跃会话状态可能无法反序列化，新建会话不受影响。
+
 # v3.67.23
 
 同步上游 `zyycn/codex-proxy-rs` 26 项零迁移 P0/P1 核心修复与性能优化（覆盖反封控/OAuth 协议对齐、跨账号会话隔离与 WebSocket 续接、流式入站安全与隐私改写、调度/额度统计及诊断减负），完整保留本地数据库迁移（`0061`–`0063`）、账号级绑定客户端画像、被动 `turn_state` 轮换观测与已验签 `turn_state` 锁号等全部定制能力。
