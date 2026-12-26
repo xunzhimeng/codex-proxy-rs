@@ -1,3 +1,18 @@
+# v3.67.23
+
+同步上游 `zyycn/codex-proxy-rs` 26 项零迁移 P0/P1 核心修复与性能优化（覆盖反封控/OAuth 协议对齐、跨账号会话隔离与 WebSocket 续接、流式入站安全与隐私改写、调度/额度统计及诊断减负），完整保留本地数据库迁移（`0061`–`0063`）、账号级绑定客户端画像、被动 `turn_state` 轮换观测与已验签 `turn_state` 锁号等全部定制能力。
+
+- **反封控、OAuth 与账号请求对齐**（`provider-openai`）：
+  - PKCE `authorization_code` 换取剥离 Codex 画像头，统一 3 态 `RefreshReason`（`forced`/`proactive_expiry`/`unauthorized_recovery` 并比对 JWT `exp`），保留本地 `400/401 invalid_grant` 分类、401 门控与账号级绑定画像刷新（`be3360b20`）。
+  - 账号级接口（`usage`/`reset_credits`/`profile_statistics`/`subscription`）对齐 Codex Desktop/CLI 请求头并全部接入本地 `client_profile_json`（`resolve_account_request_profile`），保留本地 `infra_cookies` 合并/捕获；支持 PAT/API Key FedRAMP 路由并修复 ChatGPT Auth0 CDN 头像请求头泄露，同步适配本地 `video_read/bridge.rs`（`c75506c99`、`0d24ccdb6`）。
+- **会话隔离、跨号续接与调度修复**（`provider-openai`、`gateway-api`、`gateway-admin`）：
+  - 跨号切换时按 `(client_key, provider_account_id, installation_id)` 隔离 Responses/Search/Images/`/v1/files`/Video MCP 与 `memory_consolidation:<uuid>` 缓存键，并将 `session-id`/`thread-id`/`x-codex-window-id` 干净重映射替代剥离，同时剥离跨号未引用加密 `reasoning`（`OutboundInputEdits`）保障换号后 WebSocket 续接；完整保留本地 `AccountAffinity::Relaxed`、UUIDv7 偏移、`ws_request_header_oai_client_session` 隔离及 `turn_state_verified_owner` 锁号（`15b22b28d` 选择性移植、`9a7821237`）。
+  - 严格会话子请求支持等待 `quota_paused` 父账号恢复或迁移，保留本地 401 切号防线；本地限额错误回报 `resets_at`/`resets_in_seconds` 并保留 WS `upstream_account_auth_failed` 401 脱敏；自动消耗重置卡后重试额度刷新，无需引入上游 `0064` 迁移（`0e4f766da`、`56110ea51`、`81ff5a540`）。
+  - 修复周额度自动休眠（`weekly_quota_exhausted`）在 OpenAI 全局提前重置周额度后仍死等原 `auto_resume_at` 的问题：巡检周期会检查休眠账号缓存的 `provider_quota_json`，一旦周窗口已恢复（`used_percent < 100%` 且未触及限额），即刻提前解禁并记录 `ProviderAccountWeeklyQuotaAutoResume` 审计事件。
+- **安全、隐私、传输与性能优化**（`gateway-protocol`、`gateway-core`、`gateway-api`、`gateway-store`、`provider-openai`、`provider-xai`、`frontend`）：
+  - `/v1/responses` 入站流式并行哈希并在读取上传前拒绝不支持/重复/堆叠 `Content-Encoding`；实时隐私规则免全量克隆适配大多模态请求；跳过大请求体 SHA-256 诊断指纹采集（保留本地被动 `turn_state` 轮换观测）并优化大字符串序列化扩容（`93dea1f87`、`6279ee832`、`cb89e2e7d`、`43fbb5a70`、`057cb74bd`、`e3fa37a7d`）。
+  - 修复 sqlx 0.9.1 PostgreSQL rustls TLS 会话复用、WebSocket 分片上传让出调度与握手进行中延迟 HTTP 回退、复用 WS 校验结果及按需克隆事件、保留视频工具 MCP `tool.meta`、取消的 4xx 不计入调用方错误、额度窗口按 `completed_at` 归集、请求记录展示上游 `cyber_policy` 警告及 `icanhazip` 双栈出口 IP 检测（`1b5280d1d`、`e574f4a00`、`9bc0b21d9`、`38af80c04`、`5042abacc`、`d46a42970`、`9cb444735`、`48e2e4583`、`ca6d568ea`、`27463ef54`、`63955e6d0`、`b8f8fac51`）。
+
 # v3.67.22
 
 修复 `Smart` 策略下临时溢出（`TemporaryOverflow`）续轮忽略已验签 `turn_state_verified_owner` 导致多账号反复横跳与缓存清零的问题。
