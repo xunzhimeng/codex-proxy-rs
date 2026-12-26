@@ -99,10 +99,12 @@ impl PreparedWebSocket {
         request: Option<&mut CodexResponsesRequest>,
         prefix: &mut Vec<serde_json::Value>,
         preserve_response_id: bool,
+        resume_after_output_limit: bool,
     ) {
         if preserve_response_id {
             // acquire 已校验物理连接和上一轮 ID，失败重试不能复用 HTTP 历史前缀
             self.connection.continuation.clear_http_history();
+            self.connection.continuation.resume_after_output_limit = resume_after_output_limit;
             return;
         }
         let previous = std::mem::take(&mut self.connection.continuation);
@@ -111,6 +113,7 @@ impl PreparedWebSocket {
         {
             self.connection.continuation = previous.begin_http_request(request, prefix);
         }
+        self.connection.continuation.resume_after_output_limit = resume_after_output_limit;
     }
 
     pub(crate) fn max_message_bytes(&self) -> Option<usize> {

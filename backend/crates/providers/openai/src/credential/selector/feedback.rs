@@ -284,7 +284,7 @@ impl CodexCredentialSelector {
         message: Option<String>,
     ) -> Result<bool, CredentialSelectionError> {
         // 空闲时保持到期写入与恢复标记先于 RT exchange；租约忙也不能丢弃 401
-        let guard = if sent.has_refresh_token() && authentication.oauth().is_some() {
+        let guard = if sent.has_refresh_token() && authentication.access_token().is_some() {
             self.credential_mutation_guard(sent).await?
         } else {
             None
@@ -344,8 +344,10 @@ impl CodexCredentialSelector {
         now: SystemTime,
         message: Option<String>,
     ) -> Result<CredentialExpiryAction, CredentialSelectionError> {
-        let oauth_refreshable = account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH
-            && account.has_refresh_token();
+        let oauth_refreshable = matches!(
+            account.authentication_kind(),
+            CODEX_AUTHENTICATION_KIND_OAUTH | super::super::SIWC
+        ) && account.has_refresh_token();
         let expires_at = account
             .access_token_expires_at()
             .filter(|_| oauth_refreshable);
@@ -515,7 +517,7 @@ impl CodexCredentialSelector {
         account_id: &ProviderAccountId,
         authentication: &CodexRuntimeAuthentication,
     ) -> Result<Option<ProviderAccount>, CredentialSelectionError> {
-        let Some(sent) = authentication.oauth() else {
+        let Some(sent) = authentication.access_token() else {
             return Ok(None);
         };
         let loaded = self
@@ -526,9 +528,10 @@ impl CodexCredentialSelector {
             .map_err(|error| CredentialSelectionError::Store(ErrorSource::new(error)))?;
         let runtime = self.repository.decode_runtime_credential(&loaded)?;
         Ok((loaded.account.enabled()
-            && runtime.authentication.oauth().is_some_and(|oauth| {
-                oauth.access_token.expose_secret() == sent.access_token.expose_secret()
-            }))
+            && runtime
+                .authentication
+                .access_token()
+                .is_some_and(|token| token.expose_secret() == sent.expose_secret()))
         .then_some(loaded.account))
     }
 

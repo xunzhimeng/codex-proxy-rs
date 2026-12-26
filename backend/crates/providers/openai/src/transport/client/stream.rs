@@ -79,6 +79,9 @@ impl CodexBackendClient {
         body: &mut serde_json::Value,
         headers: &mut HeaderMap,
     ) {
+        if self.protocol == OpenAiUpstreamProtocol::Siwc {
+            return;
+        }
         profile.apply_response_identity(body);
         super::super::correlation::scope_request(
             body,
@@ -351,14 +354,15 @@ impl CodexBackendClient {
             });
         }
 
-        let initial_start_ms = now_unix_timestamp_millis().to_string();
+        let initial_start_ms = (self.protocol != OpenAiUpstreamProtocol::Siwc)
+            .then(|| now_unix_timestamp_millis().to_string());
         let WebSocketProjection {
             projection,
             frame: websocket_request,
         } = &mut WebSocketProjection::new(request);
         let request = &*projection.original;
         let context = context.with_request(request);
-        project_websocket_request(websocket_request, &initial_start_ms);
+        project_websocket_request(websocket_request, initial_start_ms.as_deref());
         let profile = self.profile.snapshot();
         let mut headers =
             self.request_headers_for_websocket_response(&profile, websocket_request, context)?;
@@ -532,6 +536,7 @@ impl CodexBackendClient {
                 requirement == TransportRequirement::ExactWebSocketContinuation
                     && request.defer_failed_continuation
                     && plugin_payload.is_none(),
+                self.protocol == OpenAiUpstreamProtocol::Siwc,
             );
         }
         if plugin_payload.is_none() {
@@ -614,7 +619,9 @@ impl CodexBackendClient {
                     .and_then(|metadata| {
                         metadata.get_mut(X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY)
                     })
-                    && stamp.as_str() == Some(initial_start_ms.as_str())
+                    && initial_start_ms
+                        .as_deref()
+                        .is_some_and(|initial| stamp.as_str() == Some(initial))
                 {
                     *stamp = serde_json::Value::String(now_unix_timestamp_millis().to_string());
                 }

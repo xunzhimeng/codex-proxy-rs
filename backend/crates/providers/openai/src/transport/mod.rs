@@ -20,6 +20,7 @@ pub(crate) mod response_meta;
 pub use routing_affinity::ChatGptRoutingAffinity;
 pub(crate) mod routing_affinity;
 pub(crate) mod session;
+pub(crate) mod siwc;
 pub mod subscription;
 pub(crate) use endpoints::parse_upstream_base_url;
 pub mod tls;

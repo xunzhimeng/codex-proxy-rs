@@ -495,7 +495,10 @@ impl CodexCredentialCatalogService {
         };
         let source = crate::credential::refresh::ImmediateRefreshSource::CatalogRefresh;
         if account.provider().as_str() != "openai"
-            || account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+            || !matches!(
+                account.authentication_kind(),
+                crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH | crate::credential::SIWC
+            )
             || !account.has_refresh_token()
             || account.revision() != scope.revision
             || !matches!(
@@ -538,8 +541,11 @@ impl CodexCredentialCatalogService {
                 Ok(Some(latest)) => {
                     let check_at = SystemTime::now().max(observed_at);
                     if latest.provider().as_str() == "openai"
-                        && latest.authentication_kind()
-                            == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                        && matches!(
+                            latest.authentication_kind(),
+                            crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                                | crate::credential::SIWC
+                        )
                         && latest.has_refresh_token()
                         && latest.revision() == scope.revision
                         && matches!(
@@ -971,7 +977,9 @@ impl CodexCredentialCatalogService {
             };
         match fetched {
             Ok((snapshot, set_cookie_headers)) => {
-                if !set_cookie_headers.is_empty()
+                if account.authentication_kind()
+                    == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                    && !set_cookie_headers.is_empty()
                     && let Some(origin) = parsed_target.as_ref()
                 {
                     self.infra_cookies
@@ -991,12 +999,14 @@ impl CodexCredentialCatalogService {
                         "OpenAI catalog models request returned 401"
                     );
                 }
-                if let crate::transport::CodexClientError::Upstream {
-                    status,
-                    set_cookie_headers,
-                    diagnostics,
-                    ..
-                } = &error
+                if account.authentication_kind()
+                    == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                    && let crate::transport::CodexClientError::Upstream {
+                        status,
+                        set_cookie_headers,
+                        diagnostics,
+                        ..
+                    } = &error
                     && !matches!(status.as_u16(), 401 | 403 | 404)
                     && !set_cookie_headers.is_empty()
                     && let Some(origin) = diagnostics

@@ -18,6 +18,7 @@ mod refresh;
 mod repository;
 mod scheduling_projection;
 mod selector;
+mod siwc;
 pub mod token_client;
 mod transport;
 mod types;
@@ -32,6 +33,7 @@ pub(crate) use affinity::{
 };
 pub(crate) use eligibility::CodexSelectionModel;
 pub(crate) use oauth::oauth_owner_ref;
+pub(crate) use siwc::SIWC;
 pub(crate) use types::{parse_access_token_expiration, parse_access_token_issued_at};
 
 pub(crate) use crate::CODEX_AUTHENTICATION_KIND_API_KEY;
@@ -89,6 +91,7 @@ pub use selector::{
 pub(crate) use selector::{
     CodexCyberPolicyScope, GenerationConstraints, SelectCodexProviderEndpointCredential,
 };
+pub use siwc::SiwcCredential;
 pub use transport::ResponsesTransport;
 pub use types::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexAccountProfile, CodexCookie, CodexCookieCaptureOutcome,
@@ -100,7 +103,7 @@ mod diagnostics;
 
 /// 直连资格由 Provider 拥有，执行快照与只读导出使用同一判断
 pub(crate) fn is_direct_account_kind(authentication_kind: &str) -> bool {
-    authentication_kind == CODEX_AUTHENTICATION_KIND_OAUTH
+    matches!(authentication_kind, CODEX_AUTHENTICATION_KIND_OAUTH | SIWC)
 }
 
 /// 将出站代理 URL 归一化为 `(host, port)` 碰撞/错峰键；直连账号返回 `None`

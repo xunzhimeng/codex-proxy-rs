@@ -172,8 +172,16 @@ impl CodexBackendClient {
         profile: &CodexWireProfile,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<HeaderMap> {
-        // Responses 共用客户端画像，只有 OAuth 携带账号身份和 Cookie
+        // Responses 共用客户端画像，只有 OAuth 携带账号身份和 Cookie；SIWC 仅发 Bearer 与 Accept
         let (account_id, cookie_header) = match self.protocol {
+            OpenAiUpstreamProtocol::Siwc => {
+                let mut headers = HeaderMap::new();
+                let mut bearer = HeaderValue::from_str(context.authorization)?;
+                bearer.set_sensitive(true);
+                headers.insert(AUTHORIZATION, bearer);
+                headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+                return Ok(headers);
+            }
             OpenAiUpstreamProtocol::Codex => (context.account_id, context.cookie_header),
             OpenAiUpstreamProtocol::ResponsesApi => (None, None),
             OpenAiUpstreamProtocol::MessagesApi => {
@@ -224,6 +232,12 @@ impl CodexBackendClient {
         request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<HeaderMap> {
+        if self.protocol == OpenAiUpstreamProtocol::Siwc {
+            let mut headers = self.model_request_headers(profile, context)?;
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            return Ok(headers);
+        }
         let mut headers = self.response_headers(profile, request, context)?;
         self.append_middleware_headers(&mut headers)?;
         strip_reserved_internal_headers(&mut headers);
@@ -243,11 +257,16 @@ impl CodexBackendClient {
         request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<HeaderMap> {
-        let mut headers = self.response_headers(profile, request, context)?;
-        // WebSocket 逐帧回传轮次状态，握手不能把某一轮的 token 绑定到整条连接
-        headers.remove("x-codex-turn-state");
-        self.append_middleware_headers(&mut headers)?;
-        strip_reserved_internal_headers(&mut headers);
+        let mut headers = if self.protocol == OpenAiUpstreamProtocol::Siwc {
+            self.model_request_headers(profile, context)?
+        } else {
+            let mut headers = self.response_headers(profile, request, context)?;
+            // WebSocket 逐帧回传轮次状态，握手不能把某一轮的 token 绑定到整条连接
+            headers.remove("x-codex-turn-state");
+            self.append_middleware_headers(&mut headers)?;
+            strip_reserved_internal_headers(&mut headers);
+            headers
+        };
         headers.insert(
             HeaderName::from_static("openai-beta"),
             HeaderValue::from_static("responses_websockets=2026-02-06"),

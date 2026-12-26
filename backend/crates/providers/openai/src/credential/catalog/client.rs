@@ -62,10 +62,15 @@ fn candidate_accounts(
             continue;
         };
         candidates.insert(id.clone());
-        // 同一目录的账号可能绑定不同的适配器，不能让一个代表账号决定整组的档位
-        if has_upstream_adapters
-            && content.generation_protocol == protocol
+        // 同一目录下的账号可能绑定不同适配器，SIWC 与 API Key 也可能共用正文
+        if content.generation_protocol == protocol
             && !content.daybreak.is_empty()
+            && (has_upstream_adapters
+                || content
+                    .daybreak
+                    .values()
+                    .flatten()
+                    .any(|id| CodexSelectionModel::Requested(id).requires_api_key()))
         {
             candidates.extend(members.iter().filter(|id| scope.allows(id)).cloned());
             continue;

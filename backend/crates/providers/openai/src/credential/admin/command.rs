@@ -10,6 +10,7 @@ use gateway_core::account::{
 };
 use gateway_core::routing::ProviderKind;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::{
     CodexCredentialAdmin, CodexCredentialAdminError, ImportCodexOAuthCredential,
@@ -24,6 +25,74 @@ use crate::credential::codec::CodexCredentialCodec;
 use crate::credential::types::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexCredentialData, CodexOAuthMetadata, CodexOAuthSecret,
 };
+
+impl crate::credential::siwc::Grant {
+    pub(crate) fn create(
+        self,
+        name: String,
+    ) -> Result<NewProviderAccount, CodexCredentialAdminError> {
+        let account = ProviderAccount::new(
+            ProviderAccountId::new(format!("acct_{}", Uuid::now_v7().simple()))
+                .map_err(|_| CodexCredentialAdminError::InvalidInput)?,
+            ProviderKind::new(PROVIDER_NAME)
+                .map_err(|_| CodexCredentialAdminError::InvalidInput)?,
+            name,
+            Some(self.data.subject.clone()),
+            crate::credential::SIWC.to_owned(),
+            CredentialRevision::new(1).map_err(|_| CodexCredentialAdminError::InvalidCredential)?,
+            Some(self.expires_at),
+        )
+        .with_profile(self.email, None, None)
+        .with_account_facts(
+            true,
+            CredentialState::Ready,
+            QuotaState::unknown(),
+            None,
+            None,
+        )
+        .with_refresh_schedule(true, self.next_refresh_at);
+        let credential =
+            CodexCredentialCodec::encode_complete(CodexCredentialData::Siwc(self.data))
+                .map_err(|_| CodexCredentialAdminError::InvalidCredential)?;
+        Ok(NewProviderAccount {
+            account,
+            credential,
+            model_access: None,
+        })
+    }
+
+    pub(crate) fn rotation(
+        self,
+        account: &ProviderAccount,
+    ) -> Result<PreparedCodexCredentialRotation, CodexCredentialAdminError> {
+        if account.authentication_kind() != crate::credential::SIWC
+            || account.upstream_user_id() != Some(self.data.subject.as_str())
+        {
+            return Err(CodexCredentialAdminError::InvalidCredential);
+        }
+        let profile = crate::credential::repository::unchanged_profile(account);
+        let credential =
+            CodexCredentialCodec::encode_complete(CodexCredentialData::Siwc(self.data))
+                .map_err(|_| CodexCredentialAdminError::InvalidCredential)?;
+        let credential = CredentialCasUpdate::new(
+            account.id().clone(),
+            account.revision(),
+            profile.clone(),
+            credential,
+            true,
+            Some(self.expires_at),
+            self.next_refresh_at,
+        )
+        .map_err(|_| CodexCredentialAdminError::InvalidCredential)?
+        .preserving_profile();
+        Ok(PreparedCodexCredentialRotation {
+            profile,
+            credential,
+            replacement_identity: None,
+            refresh_guards: None,
+        })
+    }
+}
 
 impl CodexCredentialAdmin {
     pub(super) fn prepare_api_key(
@@ -132,9 +201,13 @@ impl CodexCredentialAdmin {
             .map_err(|_| CodexCredentialAdminError::InvalidInput)?;
         let mut data = CodexCredentialCodec::decode_complete(&current.credential)
             .map_err(|_| CodexCredentialAdminError::InvalidCredential)?;
-        data.oauth_mut()
-            .ok_or(CodexCredentialAdminError::InvalidCredential)?
-            .transport = connection.transport;
+        match &mut data {
+            CodexCredentialData::OAuth(data) => data.transport = connection.transport,
+            CodexCredentialData::Siwc(data) => data.transport = connection.transport,
+            CodexCredentialData::ApiKey(_) => {
+                return Err(CodexCredentialAdminError::InvalidCredential);
+            }
+        }
         let credential = CodexCredentialCodec::encode_complete(data)
             .map_err(|_| CodexCredentialAdminError::InvalidCredential)?;
         let profile = ProviderAccountUpdate {

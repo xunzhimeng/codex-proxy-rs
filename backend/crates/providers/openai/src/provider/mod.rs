@@ -80,7 +80,7 @@ use crate::transport::diagnostics::{
 };
 use crate::transport::protocol::responses::{
     CodexResponsesRequest, HistoryProtocol, PreviousResponseScope, ResponseEventSignals,
-    TransportRequirement, fast_policy_tier, transport_requirement,
+    TransportRequirement, WebSocketRequirement, fast_policy_tier, transport_requirement,
 };
 use crate::transport::request::{
     CodexRequestEncodeError, RequestAccountScope, align_structured_location_fields,
@@ -554,6 +554,17 @@ impl Provider for CodexProvider {
         let Operation::Generate(generate) = operation else {
             return Ok(true);
         };
+        // SIWC 也是直连账号，但专用审核模型只接受 Codex OAuth
+        let supports_review = |id: &gateway_core::account::ProviderAccountId| {
+            scope
+                .directory()
+                .account(id)
+                .and_then(|account| account.direct_authentication_kind())
+                == Some(crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH)
+        };
+        if !scope.allowed_account_ids().any(supports_review) {
+            return Ok(false);
+        }
         let payload = generate.protocol_payload();
         if policy.account_affinity() != AccountAffinity::Strict
             || !crate::request_identity::follows_session_with_headers(
@@ -575,7 +586,9 @@ impl Provider for CodexProvider {
             .lookup_session_affinity(affinity.key())
             .await
             .map_err(map_selection_error)?;
-        Ok(binding.is_none_or(|binding| scope.allows(binding.account_id())))
+        Ok(binding.is_none_or(|binding| {
+            scope.allows(binding.account_id()) && supports_review(binding.account_id())
+        }))
     }
 
     fn resolve_request_profile(
@@ -678,7 +691,9 @@ impl Provider for CodexProvider {
             .provider_session_state(PROVIDER_NAME)
             .filter(|state| state.extension_owner().is_none())
             .and_then(|_| decode_openai_session_state(request))
-            .and_then(|state| state.reasoning_effort_override);
+            .and_then(|state| state.reasoning_effort_override)
+            .as_ref()
+            .and_then(gateway_protocol::openai::codex::reasoning_effort_text);
         let previous_response_id = encoded.previous_response_id();
         let continuation = ContinuationRequestObservation {
             affinity_hash: derive_codex_session_affinity(&encoded, client_api_key_id)
@@ -844,7 +859,7 @@ impl Provider for CodexProvider {
             (
                 derive_codex_session_affinity(request, context.client_api_key_ref()),
                 derive_codex_cyber_policy_session_key(request, context.client_api_key_ref()),
-                false,
+                WebSocketRequirement::Optional,
             )
         });
         let direct_model = candidate.requires_direct_authentication();
@@ -880,14 +895,15 @@ impl Provider for CodexProvider {
         let (
             selection_session_affinity,
             selection_cyber_policy_key,
-            requires_websocket,
+            websocket_requirement,
             continuation_requested,
             turn_state_field_present,
             turn_state_verified_owner,
             client_tier,
         ) = preselection.map_or_else(
             || {
-                let (affinity, cyber, ws) = adapter_affinity.unwrap_or((None, None, false));
+                let (affinity, cyber, ws) =
+                    adapter_affinity.unwrap_or((None, None, WebSocketRequirement::Optional));
                 let headers = crate::transport::request::decode_passthrough_headers(
                     generate.protocol_payload().context(),
                 );
@@ -904,14 +920,18 @@ impl Provider for CodexProvider {
                 )
             },
             |prepared| {
-                let requires_websocket = !require_oauth_for_video
-                    && (transport_requirement(&prepared.upstream).requires_websocket()
-                        || (context.continuation_attempt() == ContinuationAttempt::Native
-                            && (prepared.previous_session.as_ref().is_some_and(|state| {
-                                state.continuation_scope
-                                    == OpenAiContinuationScope::ConnectionLocal
-                            }) || matches!(context.continuation(), Some(ContinuationBinding::Pinned(binding))
-                                    if binding.scope() == NativeContinuationScope::ConnectionLocal))));
+                let websocket_requirement = if require_oauth_for_video {
+                    WebSocketRequirement::Optional
+                } else if context.continuation_attempt() == ContinuationAttempt::Native
+                    && (prepared.previous_session.as_ref().is_some_and(|state| {
+                        state.continuation_scope == OpenAiContinuationScope::ConnectionLocal
+                    }) || matches!(context.continuation(), Some(ContinuationBinding::Pinned(binding))
+                        if binding.scope() == NativeContinuationScope::ConnectionLocal))
+                {
+                    WebSocketRequirement::Required
+                } else {
+                    WebSocketRequirement::for_request(&prepared.upstream)
+                };
                 // 与执行阶段复用同一套 token 提取（含 HTTP/WS 帧级覆盖），并区分“字段存在”与“已验签归属账号”
                 let turn_state_tokens =
                     crate::transport::request::request_turn_state_tokens(&prepared.upstream);
@@ -942,7 +962,7 @@ impl Provider for CodexProvider {
                 (
                     prepared.session_affinity,
                     prepared.cyber_policy_session_key,
-                    requires_websocket,
+                    websocket_requirement,
                     continuation,
                     turn_state_field_present,
                     turn_state_verified_owner,
@@ -996,7 +1016,7 @@ impl Provider for CodexProvider {
                     crate::credential::GenerationConstraints {
                         cyber_policy_session_key: selection_cyber_policy_key.as_ref(),
                         session_affinity: account_affinity,
-                        requires_websocket,
+                        websocket_requirement,
                         guardian,
                         daybreak: generate.daybreak(),
                         pinned_account_override: pinned_file_account.as_ref(),
@@ -1040,9 +1060,10 @@ impl Provider for CodexProvider {
         };
         let account_selection_wait_ms =
             u64::try_from(selection_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // 账号可能在快照编译后轮换认证方式；专用审核目标不能发给新换入的 API Key。
+        // 账号可能在快照编译后轮换认证方式，发送专用审核目标前复核实际凭据
         if direct_model
-            && !crate::credential::is_direct_account_kind(lease.account().authentication_kind())
+            && lease.account().authentication_kind()
+                != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
         {
             return Err(map_selection_error(
                 CredentialSelectionError::NoEligibleCredential,

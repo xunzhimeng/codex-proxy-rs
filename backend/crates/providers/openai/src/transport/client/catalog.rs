@@ -42,31 +42,37 @@ impl CodexBackendClient {
         client_version: Option<&str>,
     ) -> CodexClientResult<(CodexModelCatalogSnapshot, Vec<String>)> {
         let profile = self.profile.snapshot();
+        const MESSAGES_LIMIT: (&str, &str) = ("limit", "1000");
         let query = match self.protocol {
-            OpenAiUpstreamProtocol::Codex | OpenAiUpstreamProtocol::ResponsesApi => (
+            OpenAiUpstreamProtocol::Codex | OpenAiUpstreamProtocol::ResponsesApi => Some((
                 "client_version",
                 client_version.unwrap_or(&profile.codex_version),
-            ),
-            OpenAiUpstreamProtocol::MessagesApi => ("limit", "1000"),
+            )),
+            OpenAiUpstreamProtocol::Siwc => None,
+            OpenAiUpstreamProtocol::MessagesApi => Some(MESSAGES_LIMIT),
         };
-        let (body, etag, mut set_cookie_headers) =
-            match self.fetch_models_page(context, &profile, &[query]).await {
-                Err(CodexClientError::Upstream {
-                    status, ref body, ..
-                }) if self.protocol == OpenAiUpstreamProtocol::ResponsesApi
-                    && rejects_catalog_version(status, body) =>
-                {
-                    self.fetch_models_page(context, &profile, &[]).await?
-                }
-                result => result?,
-            };
+        let (body, etag, mut set_cookie_headers) = match self
+            .fetch_models_page(context, &profile, query.as_slice())
+            .await
+        {
+            Err(CodexClientError::Upstream {
+                status, ref body, ..
+            }) if self.protocol == OpenAiUpstreamProtocol::ResponsesApi
+                && rejects_catalog_version(status, body) =>
+            {
+                self.fetch_models_page(context, &profile, &[]).await?
+            }
+            result => result?,
+        };
         let snapshot = match self.protocol {
             OpenAiUpstreamProtocol::Codex => parse_codex_model_catalog(&body, etag.as_deref())?,
-            OpenAiUpstreamProtocol::ResponsesApi => super::super::catalog::parse_api_model_catalog(
-                &body,
-                etag.as_deref(),
-                self.protocol,
-            )?,
+            OpenAiUpstreamProtocol::ResponsesApi | OpenAiUpstreamProtocol::Siwc => {
+                super::super::catalog::parse_api_model_catalog(
+                    &body,
+                    etag.as_deref(),
+                    self.protocol,
+                )?
+            }
             OpenAiUpstreamProtocol::MessagesApi => {
                 let mut page = body;
                 let mut models = Vec::new();
@@ -94,7 +100,11 @@ impl CodexBackendClient {
                         return Err(super::super::CodexModelCatalogError::InvalidWire.into());
                     }
                     let (next_page, _, next_cookies) = self
-                        .fetch_models_page(context, &profile, &[query, ("after_id", cursor)])
+                        .fetch_models_page(
+                            context,
+                            &profile,
+                            &[MESSAGES_LIMIT, ("after_id", cursor)],
+                        )
                         .await?;
                     page = next_page;
                     set_cookie_headers.extend(next_cookies);
@@ -119,15 +129,19 @@ impl CodexBackendClient {
     ) -> CodexClientResult<(bytes::Bytes, Option<String>, Vec<String>)> {
         let path = match self.protocol {
             OpenAiUpstreamProtocol::Codex => "codex/models",
-            OpenAiUpstreamProtocol::ResponsesApi | OpenAiUpstreamProtocol::MessagesApi => "models",
+            OpenAiUpstreamProtocol::ResponsesApi
+            | OpenAiUpstreamProtocol::Siwc
+            | OpenAiUpstreamProtocol::MessagesApi => "models",
         };
         let headers = self.model_request_headers(profile, context)?;
-        let mut request = self
+        let mut builder = self
             .client
             .get(endpoint_url(&self.base_url, path))
-            .headers(headers)
-            .query(query)
-            .build()?;
+            .headers(headers);
+        if !query.is_empty() {
+            builder = builder.query(query);
+        }
+        let mut request = builder.build()?;
         if let Some(route) = self.route_to(request.url()) {
             request
                 .headers_mut()

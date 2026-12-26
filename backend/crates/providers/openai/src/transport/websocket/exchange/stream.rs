@@ -380,18 +380,22 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
                 json!({"kind": format!("{terminal:?}")}),
             );
             match terminal {
-                WebSocketTerminalKind::Completed | WebSocketTerminalKind::Interrupted => {
-                    metadata.response_metadata = opening_response_metadata;
-                    finish_stream_websocket(websocket, metadata, continuation, pool_return.take())
-                        .await;
-                }
-                WebSocketTerminalKind::Incomplete => {
+                WebSocketTerminalKind::Incomplete
+                    if continuation.latest_response_id().is_none() =>
+                {
                     discard_stream_websocket(
                         websocket,
                         pool_return,
                         StreamWebSocketDiscardReason::IncompleteResponse,
                     )
                     .await;
+                }
+                WebSocketTerminalKind::Completed
+                | WebSocketTerminalKind::Interrupted
+                | WebSocketTerminalKind::Incomplete => {
+                    metadata.response_metadata = opening_response_metadata;
+                    finish_stream_websocket(websocket, metadata, continuation, pool_return.take())
+                        .await;
                 }
                 WebSocketTerminalKind::Failed if defer_failed_continuation => {
                     // 交给解码该帧的 Provider 一次性裁决，期间保持独占，不能让其他请求取走连接

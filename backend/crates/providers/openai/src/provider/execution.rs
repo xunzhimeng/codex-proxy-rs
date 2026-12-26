@@ -11,7 +11,7 @@ impl CodexProvider {
     pub(super) async fn execute_selected_generate(
         self: Arc<Self>,
         operation: Operation,
-        middleware_headers: Vec<MiddlewareHeader>,
+        mut middleware_headers: Vec<MiddlewareHeader>,
         upstream_model: UpstreamModelId,
         context: AttemptContext,
         selected: SelectedGenerate,
@@ -103,11 +103,16 @@ impl CodexProvider {
         }
         let provider_kind = ProviderKind::new(PROVIDER_NAME)
             .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
-        let oauth_identity = matches!(
+        let codex_oauth = matches!(
             lease.authentication(),
             crate::credential::CodexRuntimeAuthentication::OAuth(_)
-        )
-        .then(|| crate::request_identity::oauth_identity_key(lease.account()));
+        );
+        let siwc = matches!(
+            lease.authentication(),
+            crate::credential::CodexRuntimeAuthentication::Siwc(_)
+        );
+        let oauth_identity = (codex_oauth || siwc)
+            .then(|| crate::request_identity::oauth_identity_key(lease.account()));
         let native_owner = context.continuation().and_then(ContinuationBinding::pinned);
         let state_owner_cross_account = native_owner
             .is_some_and(|owner| !owner.matches(&provider_kind, lease.account_id()))
@@ -217,11 +222,13 @@ impl CodexProvider {
             // 上一轮已确认需要重放，只有客户端持有完整历史
             return Err(continuation_replay_required_error("scope_unavailable"));
         }
+        if siwc {
+            crate::transport::siwc::validate(upstream_request.body())?;
+        }
         let trace = context.trace();
         let state_before = trace
             .is_enabled()
             .then(|| crate::transport::diagnostics::evidence::request_state(&upstream_request));
-        let codex_oauth = oauth_identity.is_some();
         let effective_guardian = upstream_request.effective_guardian_role(&middleware_headers);
         let guardian_role = effective_guardian.filter(|_| codex_oauth);
         let guardian_parent = (!state_owner_cross_account
@@ -440,19 +447,53 @@ impl CodexProvider {
                 stream
             });
         }
-        let requirement = transport_requirement(&upstream_request);
+        // 压缩请求的传输意图可能只在 client_metadata 中，出站裁剪前读取
         let http_only = lease.transport() == crate::credential::ResponsesTransport::Http;
+        let requested_transport = if http_only {
+            CodexProviderTransport::HttpOnly
+        } else {
+            selected_transport(&upstream_request, guardian_role)
+        };
+        // SIWC 出站会移除配置更新，原生续接仍需保存本轮生效的覆盖值
+        let reasoning_effort_override = gateway_protocol::openai::codex::reasoning_effort_override(
+            upstream_request.body(),
+            previous_session
+                .as_ref()
+                .and_then(|state| state.reasoning_effort_override.as_ref()),
+        )
+        .cloned();
+        crate::compat::normalize_responses_options(upstream_request.body_mut(), siwc);
+        if siwc {
+            crate::transport::siwc::prepare(
+                upstream_request.body_mut(),
+                reasoning_effort_override.as_ref(),
+            );
+            // SIWC 不发送业务头，不能用这些头拒绝握手或拆分同一上游连接
+            middleware_headers.clear();
+        }
+        if context.account_eligibility()
+            == gateway_core::account::AccountEligibilityPolicy::FreezeRecovery
+            && let Some(effort) = lease.lowest_reasoning_effort(&upstream_model)
+        {
+            upstream_request.body_mut().insert(
+                "reasoning".to_owned(),
+                serde_json::json!({"effort": effort}),
+            );
+        }
+        let requirement = transport_requirement(&upstream_request);
+        // SIWC 不持久化响应，只有连接池能证明原连接仍持有该响应
+        if siwc
+            && upstream_request.previous_response_id().is_some()
+            && requirement != TransportRequirement::ExactWebSocketContinuation
+        {
+            return Err(continuation_replay_required_error("scope_unavailable"));
+        }
         if http_only && requirement.requires_websocket() {
             return Err(provider_error(
                 ProviderErrorKind::Unsupported,
                 UpstreamSendState::NotSent,
             ));
         }
-        let requested_transport = if http_only {
-            CodexProviderTransport::HttpOnly
-        } else {
-            selected_transport(&upstream_request, guardian_role)
-        };
         let session_http_fallback = requested_transport == CodexProviderTransport::PreferWebSocket
             && requirement.allows_pre_send_http_fallback()
             && session_transport_key.as_ref().is_some_and(|key| {
@@ -516,13 +557,7 @@ impl CodexProvider {
                 )
                 .then_some(lease.account().revision().get()),
                 conversation_id: upstream_request.local_conversation_id.clone(),
-                reasoning_effort_override: upstream_request
-                    .semantics(
-                        previous_session
-                            .as_ref()
-                            .and_then(|state| state.reasoning_effort_override.as_deref()),
-                    )
-                    .reasoning_effort_override,
+                reasoning_effort_override,
                 response_store,
                 oversized_http: false,
                 continuation_scope: None,
@@ -1143,7 +1178,7 @@ pub(super) struct OpenAiSessionState {
     pub(super) oauth_identity: Option<String>,
     pub(super) conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) reasoning_effort_override: Option<String>,
+    pub(super) reasoning_effort_override: Option<Value>,
     pub(super) continuation_scope: OpenAiContinuationScope,
 }
 
@@ -1161,7 +1196,7 @@ struct OpenAiSessionCapture {
     credential_revision: Option<u64>,
     oauth_identity: Option<String>,
     conversation_id: Option<String>,
-    reasoning_effort_override: Option<String>,
+    reasoning_effort_override: Option<Value>,
     response_store: bool,
     oversized_http: bool,
     continuation_scope: Option<OpenAiContinuationScope>,
@@ -1892,7 +1927,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                             ),
                             &error,
                         );
-                        Err(map_stream_error(error))
+                        Err(map_stream_error(error, Some(&active_account)))
                     }
                     None => Ok(None),
                 },
@@ -2014,6 +2049,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 (
                     map_canonical_error(
                         error,
+                        &active_account,
                         &failure_diagnostics,
                         &failure_rate_limit_headers,
                         ReplayBoundary::from_semantic_output(
@@ -2188,6 +2224,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             (
                 map_canonical_error(
                     error,
+                    &active_account,
                     &failure_diagnostics,
                     &failure_rate_limit_headers,
                     ReplayBoundary::from_semantic_output(

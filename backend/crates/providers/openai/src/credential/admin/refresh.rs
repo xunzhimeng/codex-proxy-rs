@@ -15,7 +15,7 @@ use super::{
 use crate::credential::codec::CodexCredentialCodec;
 use crate::credential::recovery_log::CodexOAuthRecoveryOperation;
 use crate::credential::token_client::RefreshReason;
-use crate::credential::types::CodexOAuthSecret;
+use crate::credential::types::{CodexCredentialData, CodexOAuthSecret};
 
 impl CodexCredentialAdminService {
     /// 调用方必须在取得租约后重新读取凭据，并让租约覆盖交换与提交
@@ -72,8 +72,20 @@ impl CodexCredentialAdminService {
         if current.account.provider().as_str() != PROVIDER_NAME {
             return Err(CodexCredentialAdminError::NotFound);
         }
-        let runtime = CodexCredentialCodec::decode(&current.credential)
+        let data = CodexCredentialCodec::decode_complete(&current.credential)
             .map_err(|_| CodexCredentialAdminError::InvalidCredential)?;
+        if data.authentication_kind() != current.account.authentication_kind() {
+            return Err(CodexCredentialAdminError::InvalidCredential);
+        }
+        if let CodexCredentialData::Siwc(data) = data {
+            let grant = crate::credential::siwc::refresh(data, current.account.outbound_proxy())
+                .await
+                .map_err(map_refresh_failure)?;
+            let mut prepared = grant.rotation(&current.account)?;
+            prepared.refresh_guards = Some(guards);
+            return Ok(prepared);
+        }
+        let runtime = data.into_runtime();
         let oauth = runtime
             .authentication
             .oauth()

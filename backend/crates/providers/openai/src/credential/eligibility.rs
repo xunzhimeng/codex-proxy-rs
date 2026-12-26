@@ -11,6 +11,7 @@ use gateway_protocol::request::Daybreak;
 use super::api_key::ApiKeyProtocol;
 use super::catalog::CodexCredentialCatalogSnapshot;
 use super::types::CODEX_AUTHENTICATION_KIND_OAUTH;
+use crate::transport::protocol::responses::WebSocketRequirement;
 
 /// 冻结请求条件与每轮重读的账号、目录分开，等待和重选不扩大授权范围
 pub(super) struct CandidateRequirements<'a> {
@@ -19,7 +20,8 @@ pub(super) struct CandidateRequirements<'a> {
     pub(super) diagnostic: bool,
     pub(super) daybreak: Option<Daybreak>,
     pub(super) native_protocol: NativeProtocol,
-    pub(super) requires_websocket: bool,
+    pub(super) websocket_requirement: WebSocketRequirement,
+    pub(super) guardian: bool,
 }
 
 pub(super) enum CandidateRoute {
@@ -67,6 +69,9 @@ impl CandidateRequirements<'_> {
         now: SystemTime,
         pinned_account: Option<&ProviderAccountId>,
     ) -> CandidateRoute {
+        if account.authentication_kind() == super::SIWC && (adapter.is_some() || self.guardian) {
+            return CandidateRoute::Rejected;
+        }
         if adapter
             .is_some_and(|adapter| !adapter.supports_authentication(account.authentication_kind()))
         {
@@ -99,15 +104,22 @@ impl CandidateRequirements<'_> {
             NativeProtocol::Fixed(protocol) => Some(protocol),
             NativeProtocol::Chat => None,
         };
-        if account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH
+        if account.authentication_kind() != super::CODEX_AUTHENTICATION_KIND_API_KEY
             && protocol == Some(ApiKeyProtocol::Messages)
         {
             return CandidateRoute::Rejected;
         }
+        let check_websocket = pinned_account.is_none_or(|id| id == account.id())
+            && match self.websocket_requirement {
+                WebSocketRequirement::Optional => false,
+                WebSocketRequirement::WithoutStorage => {
+                    account.authentication_kind() == super::SIWC
+                }
+                WebSocketRequirement::Required => true,
+            };
         CandidateRoute::Native {
             protocol,
-            check_websocket: self.requires_websocket
-                && pinned_account.is_none_or(|id| id == account.id()),
+            check_websocket,
         }
     }
 }
@@ -158,8 +170,8 @@ impl<'a> CodexSelectionModel<'a> {
         }
     }
 
-    // 兼容上游可以提供 Grok，ChatGPT OAuth 不能因共用 Provider 被选中
-    fn requires_api_key(self) -> bool {
+    // 兼容上游可以提供 Grok，ChatGPT OAuth 和 SIWC 不能因共用 Provider 被选中
+    pub(super) fn requires_api_key(self) -> bool {
         self.model().is_some_and(|model| {
             let model = model.rsplit('/').next().unwrap_or(model);
             model.eq_ignore_ascii_case("grok")
@@ -170,7 +182,12 @@ impl<'a> CodexSelectionModel<'a> {
     }
 
     pub(crate) fn allows_account(self, account: &ProviderAccount) -> bool {
-        if account.authentication_kind() != CODEX_AUTHENTICATION_KIND_OAUTH {
+        if account.authentication_kind() == super::SIWC && !matches!(self, Self::Requested(_)) {
+            return false;
+        }
+        if account.authentication_kind() != CODEX_AUTHENTICATION_KIND_OAUTH
+            && account.authentication_kind() != super::SIWC
+        {
             // Live 和视频绑定 ChatGPT OAuth 身份；API Key 不套用 ChatGPT 套餐资格
             return !matches!(self, Self::Live(_) | Self::Video(..));
         }

@@ -31,6 +31,8 @@ use gateway_core::routing::{ProviderKind, UpstreamModelId};
 use gateway_protocol::request::Daybreak;
 use url::Url;
 
+use crate::transport::protocol::responses::WebSocketRequirement;
+
 use super::{
     CYBER_POLICY_TIMEOUT, CodexCredentialSelector, CodexCyberPolicyScope, CredentialSelectionError,
     MAX_ACCOUNT_SNAPSHOT_RETRIES, MAX_SESSION_ACCOUNT_HISTORY_ACCOUNTS, SessionAccountHistory,
@@ -144,7 +146,7 @@ pub(crate) struct SelectCodexProviderEndpointCredential<'a> {
 pub(crate) struct GenerationConstraints<'a> {
     pub cyber_policy_session_key: Option<&'a ProviderSessionAffinityKey>,
     pub session_affinity: Option<&'a CodexSessionAffinity>,
-    pub requires_websocket: bool,
+    pub websocket_requirement: WebSocketRequirement,
     pub guardian: bool,
     pub daybreak: Option<Daybreak>,
     pub pinned_account_override: Option<&'a ProviderAccountId>,
@@ -159,7 +161,7 @@ struct CredentialSelectionInput<'a> {
     daybreak: Option<Daybreak>,
     native_protocol: NativeProtocol,
     managed_upstream: bool,
-    requires_websocket: bool,
+    websocket_requirement: WebSocketRequirement,
     request_url: &'a Url,
     attempt: &'a AttemptContext,
     session_affinity_key: Option<&'a ProviderSessionAffinityKey>,
@@ -563,7 +565,7 @@ impl CodexCredentialSelector {
             daybreak: None,
             managed_upstream: false,
             native_protocol: NativeProtocol::for_source(request.protocol),
-            requires_websocket: false,
+            websocket_requirement: WebSocketRequirement::Optional,
             request_url: request.request_url,
             attempt: request.attempt,
             session_affinity_key: request.session_affinity_key,
@@ -756,7 +758,7 @@ impl CodexCredentialSelector {
             daybreak: constraints.daybreak,
             managed_upstream: true,
             native_protocol: NativeProtocol::for_source(request.protocol),
-            requires_websocket: constraints.requires_websocket,
+            websocket_requirement: constraints.websocket_requirement,
             request_url: request.request_url,
             attempt: request.attempt,
             session_affinity_key: request.session_affinity_key,
@@ -868,7 +870,7 @@ impl CodexCredentialSelector {
             daybreak: None,
             native_protocol: NativeProtocol::Fixed(ApiKeyProtocol::Responses),
             managed_upstream: false,
-            requires_websocket: false,
+            websocket_requirement: WebSocketRequirement::Optional,
             request_url: request.request_url,
             attempt: request.attempt,
             session_affinity_key: request.session_affinity.map(CodexSessionAffinity::key),
@@ -1106,8 +1108,18 @@ impl CodexCredentialSelector {
         for (account, cooldown) in native.zip(model_cooldowns) {
             if let Some(cooldown) = cooldown.ok().flatten().filter(|cooldown| {
                 cooldown.credential_revision() == account.revision()
-                    && cooldown.until() > SystemTime::now()
+                    && (cooldown.quota_probe().is_some() || cooldown.until() > SystemTime::now())
             }) {
+                if let Some(probe) = cooldown.quota_probe() {
+                    active.insert(
+                        account.id().clone(),
+                        AccountCooldown {
+                            kind: AccountCooldownKind::ModelQuotaProbe,
+                            until: probe.at,
+                        },
+                    );
+                    continue;
+                }
                 if cooldown.rate_limited_until() == Some(cooldown.until()) {
                     model_rate_limited_accounts.insert(account.id().clone());
                 }
@@ -1233,7 +1245,8 @@ impl CodexCredentialSelector {
             diagnostic,
             daybreak: request.daybreak,
             native_protocol: request.native_protocol,
-            requires_websocket: request.requires_websocket,
+            websocket_requirement: request.websocket_requirement,
+            guardian: request.guardian,
         };
         let mut waiting = CapacityWait::new(
             if prioritized {
@@ -1271,7 +1284,7 @@ impl CodexCredentialSelector {
                         daybreak: request.daybreak,
                         native_protocol: request.native_protocol,
                         policy: request.attempt.account_selection_policy(),
-                        requires_websocket: request.requires_websocket,
+                        websocket_requirement: request.websocket_requirement,
                         concurrency_pool,
                     }),
             _ => None,
@@ -1486,7 +1499,7 @@ impl CodexCredentialSelector {
                     {
                         continue;
                     }
-                    if request.requires_websocket && runtime.transport == ResponsesTransport::Http {
+                    if check_ws && runtime.transport == ResponsesTransport::Http {
                         // 仅记录基础状态正常的 HTTP 账号，失效或已耗尽账号不能掩盖真实额度失败
                         websocket_rejected |= (diagnostic
                             || account.status_projection(SystemTime::now(), None).status
@@ -3017,6 +3030,35 @@ impl CodexCredentialLease {
             })
     }
 
+    pub(crate) fn lowest_reasoning_effort(&self, model: &UpstreamModelId) -> Option<&'static str> {
+        let entry = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.model(model));
+        // SIWC 的标准模型列表可能只有 ID。主动探测显式请求关闭推理，不能依赖模型默认档
+        let Some(entry) = entry.filter(|entry| {
+            entry.capabilities().reasoning()
+                != crate::transport::CodexCatalogCapabilityEvidence::Unknown
+        }) else {
+            return Some("none");
+        };
+        // 目录顺序不代表推理成本，明确不支持推理的模型不发送该参数
+        let levels = entry.capabilities().reasoning_efforts();
+        [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ]
+        .into_iter()
+        .find(|effort| levels.iter().any(|level| level == effort))
+    }
+
     pub(crate) fn should_replace_none_with_low(&self, model: &UpstreamModelId) -> bool {
         self.catalog
             .as_ref()
@@ -3179,10 +3221,18 @@ fn no_candidate_error(
     }
     // 空池和策略排除不能判成额度耗尽
     let mut statuses = remaining.clone().map(|candidate| {
-        candidate
+        let cooldown = candidate.signals.cooldown;
+        let status = candidate
             .account
-            .status_projection(context.now, candidate.signals.cooldown)
-            .status
+            .status_projection(context.now, cooldown)
+            .status;
+        if status == AccountStatus::RateLimited
+            && cooldown.is_some_and(|state| state.kind == AccountCooldownKind::ModelQuotaProbe)
+        {
+            AccountStatus::QuotaExhausted
+        } else {
+            status
+        }
     });
     let quota_exhausted = !context.eligibility.bypasses_local_eligibility()
         && statuses.next() == Some(AccountStatus::QuotaExhausted)

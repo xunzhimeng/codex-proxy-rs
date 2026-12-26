@@ -1,5 +1,7 @@
 //! OpenAI 导入凭据的令牌补全、身份验证与账号组装
 
+use std::time::SystemTime;
+
 use chrono::{DateTime, Utc};
 use gateway_core::account::{NewProviderAccount, ProviderAccountId};
 use secrecy::{ExposeSecret, SecretString};
@@ -40,6 +42,16 @@ impl CodexCredentialAdminService {
                     candidate.name.unwrap_or_else(|| "密钥账号".to_owned()),
                     data,
                 )?,
+                ParsedCodexAuthentication::Siwc(auth) => crate::credential::siwc::Grant {
+                    expires_at: auth.access_token_expires_at.into(),
+                    next_refresh_at: auth
+                        .next_refresh_at
+                        .max(auth.credentials.earliest_refresh_at)
+                        .map(SystemTime::from),
+                    data: auth.credentials,
+                    email: candidate.email,
+                }
+                .create(candidate.name.unwrap_or_default())?,
                 ParsedCodexAuthentication::OAuth(authentication) => {
                     self.prepare_oauth_import(
                         authentication,

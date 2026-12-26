@@ -33,7 +33,21 @@ pub(super) struct ParsedCodexImportAccount {
 #[derive(Debug)]
 pub(super) enum ParsedCodexAuthentication {
     OAuth(ParsedOAuthAuthentication),
+    Siwc(CodexCprSiwcAuthorization),
     ApiKey(ApiKeyCredentialData),
+}
+
+// SIWC 的令牌与签发它的动态注册必须一同迁移，不能按普通 OAuth 令牌重新交换
+pub(super) struct CodexCprSiwcAuthorization {
+    pub(super) credentials: crate::credential::SiwcCredential,
+    pub(super) access_token_expires_at: DateTime<Utc>,
+    pub(super) next_refresh_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for CodexCprSiwcAuthorization {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Siwc([REDACTED])")
+    }
 }
 
 pub(super) struct ParsedOAuthAuthentication {
@@ -94,6 +108,28 @@ impl CodexCredentialAdmin {
             let expires = account.access_token_expires_at().map(DateTime::<Utc>::from);
             let next = account.next_refresh_at().map(DateTime::<Utc>::from);
             let (credentials, connection) = match data {
+                CodexCredentialData::Siwc(data)
+                    if account.authentication_kind() == crate::credential::SIWC
+                        && account.has_refresh_token()
+                        && account.upstream_user_id() == Some(data.subject.as_str()) =>
+                {
+                    (
+                        json!({
+                            "schemaVersion": data.schema_version,
+                            "installationId": data.installation_id,
+                            "clientId": data.client_id,
+                            "subject": data.subject,
+                            "accessToken": data.access_token,
+                            "refreshToken": data.refresh_token,
+                            "idToken": data.id_token,
+                            "accessTokenExpiresAt": expires.ok_or(CodexCredentialAdminError::InvalidCredential)?,
+                            "earliestRefreshAt": data.earliest_refresh_at,
+                            "nextRefreshAt": next,
+                            "scopes": data.scopes,
+                        }),
+                        Some(json!({"transport": data.transport})),
+                    )
+                }
                 CodexCredentialData::ApiKey(data)
                     if account.authentication_kind() == CODEX_AUTHENTICATION_KIND_API_KEY =>
                 {
@@ -233,6 +269,22 @@ struct OAuthFileCredentials {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SiwcFileCredentials {
+    schema_version: u32,
+    installation_id: String,
+    client_id: String,
+    subject: String,
+    access_token: String,
+    refresh_token: String,
+    id_token: Option<String>,
+    scopes: Vec<String>,
+    access_token_expires_at: DateTime<Utc>,
+    earliest_refresh_at: Option<DateTime<Utc>>,
+    next_refresh_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct KeyFileCredentials {
     schema_version: u32,
     installation_id: String,
@@ -258,6 +310,32 @@ fn parse_file_authentication(
 ) -> Result<ParsedCodexAuthentication, CodexCredentialAdminError> {
     const INVALID: CodexCredentialAdminError = CodexCredentialAdminError::InvalidCredential;
     match value.get("authenticationKind").and_then(Value::as_str) {
+        Some(crate::credential::SIWC) => {
+            let entry = FileAccount::<SiwcFileCredentials, OAuthConnection>::deserialize(value)
+                .map_err(|_| INVALID)?;
+            let data = entry.credentials;
+            if entry.user_id.as_deref() != Some(data.subject.as_str()) {
+                return Err(INVALID);
+            }
+            Ok(ParsedCodexAuthentication::Siwc(CodexCprSiwcAuthorization {
+                credentials: crate::credential::SiwcCredential {
+                    transport: entry
+                        .connection
+                        .map_or_else(ResponsesTransport::oauth_default, |c| c.transport),
+                    schema_version: data.schema_version,
+                    installation_id: data.installation_id,
+                    client_id: data.client_id,
+                    subject: data.subject,
+                    access_token: data.access_token,
+                    refresh_token: data.refresh_token,
+                    id_token: data.id_token,
+                    scopes: data.scopes,
+                    earliest_refresh_at: data.earliest_refresh_at,
+                },
+                access_token_expires_at: data.access_token_expires_at,
+                next_refresh_at: data.next_refresh_at,
+            }))
+        }
         Some(CODEX_AUTHENTICATION_KIND_API_KEY) => {
             let entry = FileAccount::<KeyFileCredentials, KeyConnection>::deserialize(value)
                 .map_err(|_| INVALID)?;
