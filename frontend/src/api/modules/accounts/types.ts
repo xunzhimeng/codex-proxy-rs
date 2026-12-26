@@ -47,7 +47,7 @@ export interface AccountProtectionRule {
 }
 
 export interface AccountQuota {
-  modelRateLimits: { model: string, until: string, untilDisplay: string }[]
+  modelRateLimits: { model: string, until: string, untilDisplay: string, recoveryProbeRequired: boolean }[]
   refreshedAt: string | null
   refreshedAtRelative: RelativeTimeView | null
   refreshedAtDisplay: string

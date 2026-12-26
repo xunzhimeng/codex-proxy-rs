@@ -6,7 +6,7 @@ import { Copy, LayoutGrid, Settings2 } from '@lucide/vue'
 import { computed, useId, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useCopyText } from '@/composables/useCopyText'
-import { providerAccounts } from '@/providers/accounts'
+import { isAuthorizationMode, providerAccounts } from '@/providers/accounts'
 import { providerIcon } from '@/providers/catalog'
 import { useAccountSettingsFormRules } from '../../composables/useAccountSettingsFormRules'
 import AccountIdentityCard from '../AccountIdentityCard.vue'
@@ -31,6 +31,7 @@ const {
   showCreateModal: open,
   reauthorizingAccount: account,
   creatingAccount: saving,
+  agentName,
   authorization,
   authorizationCallback: callback,
   createForm: form,
@@ -78,6 +79,15 @@ const mode = computed({
   set: (value: string) => {
     if (!account.value && view.value.modeOptions.some(option => option.value === value))
       form.value.mode = value as AccountImportMode
+  },
+})
+const importText = computed({
+  get: () => isAuthorizationMode(form.value.mode) || form.value.mode === 'api_key'
+    ? ''
+    : form.value.importTexts[form.value.mode],
+  set: (value: string) => {
+    if (!isAuthorizationMode(form.value.mode) && form.value.mode !== 'api_key')
+      form.value.importTexts[form.value.mode] = value
   },
 })
 
@@ -137,8 +147,9 @@ async function continueToImport() {
           class="w-full"
         />
         <AccountOAuthFields
-          v-if="mode === 'oauth'"
+          v-if="view.authorizing"
           v-model="callback"
+          v-model:agent-name="agentName"
           :authorization="authorization"
           :panel-title="view.oauth.title"
           :panel-description="view.oauth.description"
@@ -150,7 +161,7 @@ async function continueToImport() {
         <AccountImportFields
           v-else-if="mode !== 'api_key'"
           :key="mode"
-          v-model="form.importTexts[mode]"
+          v-model="importText"
           :label="view.importInput.label"
           :placeholder="view.importInput.placeholder"
           :uploadable="view.importInput.uploadable"

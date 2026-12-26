@@ -6,12 +6,17 @@ import ApiKeyImportForm from '@/components/api-key-account/ApiKeyImportForm.vue'
 import { t } from '@/i18n'
 import { upstreamTestFailure } from './antigravity/accounts'
 import { formatAuthenticationLabel, isBuiltinProvider } from './catalog'
+import { transportOnlyKinds } from './openai/accounts/connection'
 import { splitDocument, tokenDocuments } from './openai/accounts/import'
 import OpenAiAccountConnectionEditor from './openai/accounts/OpenAiAccountConnectionEditor.vue'
 import OpenAiApiKeyImportForm from './openai/accounts/OpenAiApiKeyImportForm.vue'
 
-export type AccountImportMode = 'oauth' | 'api_key' | 'access_token' | 'refresh_token' | 'json'
+export type AccountImportMode = 'oauth' | 'siwc' | 'api_key' | 'access_token' | 'refresh_token' | 'json'
 type Document = Record<string, unknown>
+
+export function isAuthorizationMode(mode: AccountImportMode) {
+  return mode === 'oauth' || mode === 'siwc'
+}
 
 export interface AccountConnectionForm {
   readonly formModel: object
@@ -23,7 +28,7 @@ interface ProviderAccounts {
   modes: readonly AccountImportMode[]
   imageModelPresets?: readonly string[]
   upstreamTestFailure?: (status?: number | null, providerErrorCode?: string | null) => string | undefined
-  callback: () => { callbackLabel: string, callbackPlaceholder: string, description: string }
+  callback: (mode: AccountImportMode) => { callbackLabel: string, callbackPlaceholder: string, description: string }
   apiKeyImportForm?: Component
   apiKeyFormProps?: { baseUrlPlaceholder: string }
   connectionEditor?: {
@@ -39,19 +44,22 @@ const providers: Record<BuiltinProvider, ProviderAccounts> = {
   openai: {
     modes: [
       'oauth',
+      'siwc',
       'api_key',
       'access_token',
       'refresh_token',
       'json',
     ],
-    callback: () => ({
-      callbackLabel: t('accounts.onboarding.callbackAddress'),
-      callbackPlaceholder: 'http://localhost:1455/auth/callback?code=...&state=...',
-      description: t('accounts.onboarding.callbackHelp'),
-    }),
+    callback: mode => mode === 'siwc'
+      ? fullCallback()
+      : {
+          callbackLabel: t('accounts.onboarding.callbackAddress'),
+          callbackPlaceholder: 'http://localhost:1455/auth/callback?code=...&state=...',
+          description: t('accounts.onboarding.callbackHelp'),
+        },
     apiKeyImportForm: OpenAiApiKeyImportForm,
     connectionEditor: {
-      authenticationKinds: ['oauth', 'api_key'],
+      authenticationKinds: [...transportOnlyKinds, 'api_key'],
       component: OpenAiAccountConnectionEditor,
       sharesSchedulingRow: true,
     },
@@ -106,13 +114,14 @@ function fullCallback() {
   }
 }
 
-export function oauthCallback(provider?: string) {
-  return (providerAccounts(provider)?.callback ?? fullCallback)()
+export function oauthCallback(provider: string | undefined, mode: AccountImportMode) {
+  return (providerAccounts(provider)?.callback ?? fullCallback)(mode)
 }
 
 export function importModeOptions(provider?: string) {
   const labels: Record<AccountImportMode, string> = {
     oauth: formatAuthenticationLabel('oauth'),
+    siwc: formatAuthenticationLabel('siwc'),
     api_key: formatAuthenticationLabel('api_key'),
     access_token: 'AT',
     refresh_token: 'RT',
