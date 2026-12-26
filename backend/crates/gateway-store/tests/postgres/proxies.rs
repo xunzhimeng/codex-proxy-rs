@@ -1344,6 +1344,7 @@ async fn automatic_proxy_location_projects_to_accounts_and_guards_refresh_result
                 page: 1,
                 page_size: PageSize::new(20).unwrap(),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: None,

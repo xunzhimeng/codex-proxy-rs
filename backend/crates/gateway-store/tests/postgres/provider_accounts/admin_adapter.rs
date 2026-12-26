@@ -123,6 +123,7 @@ async fn quota_deadline_agrees_across_account_filters_summary_and_detail() {
                     page: 1,
                     page_size: PageSize::new(20).unwrap(),
                     provider_kind: None,
+                    authentication_kind: None,
                     group_filter: None,
                     search: None,
                     status: Some(status),
@@ -259,6 +260,7 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
                         page: 1,
                         page_size: PageSize::new(20).unwrap(),
                         provider_kind: None,
+                        authentication_kind: None,
                         group_filter: None,
                         search: None,
                         status: Some(status),
@@ -545,6 +547,7 @@ async fn account_capacity_should_resolve_limits_for_list_and_detail() {
                         page: 1,
                         page_size: PageSize::new(20).unwrap(),
                         provider_kind: None,
+                        authentication_kind: None,
                         group_filter: None,
                         search: None,
                         status: None,
@@ -621,6 +624,7 @@ async fn account_search_matches_only_name_and_email_literal_substrings() {
                     page: 1,
                     page_size: PageSize::new(10).unwrap(),
                     provider_kind: None,
+                    authentication_kind: None,
                     group_filter: None,
                     search: Some(search.to_owned()),
                     status: None,
@@ -724,8 +728,8 @@ async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
     let groups = AccountSortField::Groups;
     for (sort, expected) in [
         (None, ["z", "y", "x", "a", "b"]),
-        (Some((plan, SortDirection::Asc)), ["y", "z", "x", "b", "a"]),
-        (Some((plan, SortDirection::Desc)), ["a", "b", "x", "z", "y"]),
+        (Some((plan, SortDirection::Asc)), ["z", "x", "b", "a", "y"]),
+        (Some((plan, SortDirection::Desc)), ["y", "a", "b", "x", "z"]),
         (
             Some((groups, SortDirection::Asc)),
             ["b", "y", "x", "z", "a"],
@@ -743,6 +747,7 @@ async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
                         page,
                         page_size: PageSize::new(2).unwrap(),
                         provider_kind: None,
+                        authentication_kind: None,
                         group_filter: None,
                         search: None,
                         status: None,
@@ -781,6 +786,7 @@ async fn provider_filter_applies_before_pagination_even_on_an_empty_page() {
         page: 2,
         page_size: PageSize::new(1).unwrap(),
         provider_kind: Some(ProviderKind::new("openai").unwrap()),
+        authentication_kind: None,
         group_filter: None,
         search: None,
         status: None,
@@ -815,6 +821,89 @@ async fn provider_filter_applies_before_pagination_even_on_an_empty_page() {
         .unwrap();
     assert!(empty.items.is_empty());
     assert_eq!(empty.total, 0);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn authentication_kind_filter_applies_before_pagination_and_combines_with_provider() {
+    let Some(database) = TestDatabase::create("account_auth_kind_filters").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    for (id, provider, auth) in [
+        ("acct_openai_oauth", "openai", "oauth"),
+        ("acct_openai_siwc_1", "openai", "siwc"),
+        ("acct_openai_siwc_2", "openai", "siwc"),
+        ("acct_openai_key", "openai", "api_key"),
+        ("acct_xai_oauth", "xai", "oauth"),
+    ] {
+        let mut record = account(id, &format!("user-{id}"));
+        record.provider_kind = provider.into();
+        record.authentication_kind = auth.into();
+        repository.insert_provider_account(record).await.unwrap();
+    }
+    let store = admin_account_store(&database.pool);
+    let base = AccountListQuery {
+        page: 1,
+        page_size: PageSize::new(10).unwrap(),
+        provider_kind: None,
+        authentication_kind: None,
+        group_filter: None,
+        search: None,
+        status: None,
+        sort: None,
+    };
+
+    let all = store
+        .list_accounts(base.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(all.total, 5);
+
+    let siwc_page = store
+        .list_accounts(
+            AccountListQuery {
+                page: 2,
+                page_size: PageSize::new(1).unwrap(),
+                authentication_kind: Some("siwc".to_owned()),
+                ..base.clone()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(siwc_page.total, 2);
+    assert_eq!(siwc_page.summary.total, 5);
+    assert_eq!(siwc_page.items.len(), 1);
+    assert_eq!(siwc_page.items[0].account.authentication_kind, "siwc");
+
+    let oauth_openai = store
+        .list_accounts(
+            AccountListQuery {
+                provider_kind: Some(ProviderKind::new("openai").unwrap()),
+                authentication_kind: Some("oauth".to_owned()),
+                ..base.clone()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oauth_openai.total, 1);
+    assert_eq!(oauth_openai.items[0].account.id, "acct_openai_oauth");
+
+    let api_key_only = store
+        .list_accounts(
+            AccountListQuery {
+                authentication_kind: Some("api_key".to_owned()),
+                ..base
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_key_only.total, 1);
+    assert_eq!(api_key_only.items[0].account.id, "acct_openai_key");
+
     database.close().await;
 }
 

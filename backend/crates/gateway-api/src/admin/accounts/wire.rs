@@ -27,6 +27,7 @@ pub struct ListQuery {
     pub page: Option<u32>,
     pub page_size: Option<u32>,
     pub provider: Option<String>,
+    pub authentication_kind: Option<String>,
     pub group_id: Option<String>,
     pub search: Option<String>,
     pub status: Option<String>,
@@ -162,6 +163,15 @@ impl ListQuery {
             return Err(WireValidationError::new("pageSize"));
         }
         let provider_kind = parse_provider(self.provider.as_deref().unwrap_or_default())?;
+        let authentication_kind = match self.authentication_kind.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(value) => match value.to_ascii_lowercase().as_str() {
+                "oauth" => Some("oauth".to_owned()),
+                "siwc" => Some("siwc".to_owned()),
+                "api_key" => Some("api_key".to_owned()),
+                _ => return Err(WireValidationError::new("authenticationKind")),
+            },
+        };
         let group_filter = match self.group_id.as_deref().map(str::trim) {
             None | Some("") => None,
             Some("ungrouped") => Some(AccountGroupFilter::Ungrouped),
@@ -202,6 +212,7 @@ impl ListQuery {
             )
             .map_err(|_| WireValidationError::new("pageSize"))?,
             provider_kind,
+            authentication_kind,
             group_filter,
             search,
             status,

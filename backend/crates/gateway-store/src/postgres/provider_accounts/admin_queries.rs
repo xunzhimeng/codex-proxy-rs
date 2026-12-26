@@ -38,7 +38,7 @@ pub(super) fn account_proxy_summary(
 // 目录筛选同时用于普通分页和需要额外事实的排序，分页前按相同条件确定集合
 const DIRECTORY_CTES: &str = "
 with account_statuses as (
-  select a.id, a.provider_kind, a.name, a.email, a.upstream_account_id, a.created_at, a.access_token_expires_at,
+  select a.id, a.provider_kind, a.authentication_kind, a.name, a.email, a.upstream_account_id, a.created_at, a.access_token_expires_at,
          case
            when not a.enabled then 'disabled'
            when a.credential_state <> 'ready'
@@ -58,6 +58,7 @@ filtered as (
   select a.*
     from account_statuses a
    where ($3::text is null or a.provider_kind = $3)
+     and ($10::text is null or a.authentication_kind = $10)
      and ($4::text is null or
           lower(a.name) like $4 escape '\\' or
           lower(coalesce(a.email, '')) like $4 escape '\\')
@@ -80,7 +81,7 @@ filtered as (
 const PLAN_CANDIDATES: &str = "
 , fields as (
     select p.key as provider_kind, f.*
-    from jsonb_each($10::jsonb) p
+    from jsonb_each($11::jsonb) p
     cross join lateral jsonb_to_record(p.value) f(authentication text, plan text[], display text[])
 )
 select a.id, a.provider_kind, a.authentication_kind, a.plan_type,
@@ -107,6 +108,12 @@ pub(crate) async fn load_admin_account_page(
         .provider_kind
         .as_ref()
         .map(|provider| provider.as_str().to_owned());
+    let authentication_kind = query
+        .authentication_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .map(str::to_ascii_lowercase);
     let search_pattern = query
         .search
         .as_deref()
@@ -130,11 +137,11 @@ pub(crate) async fn load_admin_account_page(
     };
     let page_sql = format!(
         ", usage_values as (
-           select * from unnest($12::text[],$13::bigint[],$14::timestamptz[]) as usage(id,total_tokens,last_used_at)
+           select * from unnest($13::text[],$14::bigint[],$15::timestamptz[]) as usage(id,total_tokens,last_used_at)
          ),
          plan_values as (
            select id, created_at, label from filtered
-             join unnest($12::text[], $15::text[]) as plans(id, label) using (id)
+             join unnest($13::text[], $16::text[]) as plans(id, label) using (id)
          ),
          group_values as (
            select a.id, a.created_at,
@@ -188,7 +195,7 @@ pub(crate) async fn load_admin_account_page(
                  select a.id
                    from {candidates} a
                   order by {order_by}
-                  limit $10 offset $11
+                  limit $11 offset $12
                ) ordered
            ) page on true
            left join provider_accounts a on a.id = page.id
@@ -217,6 +224,7 @@ pub(crate) async fn load_admin_account_page(
                         .bind(&group_id)
                         .bind(&model_account_ids)
                         .bind(&model_revisions)
+                        .bind(&authentication_kind)
                 };
                 let mut labels = Vec::new();
                 let (sort_ids, usage_tokens, usage_latest) = if needs_usage {

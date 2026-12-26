@@ -3395,6 +3395,7 @@ async fn dashboard_shares_bounded_account_reads_for_status_and_capacity() {
                 page: 1,
                 page_size: PageSize::new(10).unwrap(),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: Some(AccountStatus::RateLimited),

@@ -604,7 +604,7 @@ impl AccountPlanSort for ProviderAdminRegistry {
         match plan.authentication.as_str() {
             "api_key" => return "API".to_owned(),
             "siwc" if explicit_plan_type(plan.plan_type.as_deref()).is_none() => {
-                return "Agent".to_owned();
+                return "SIWC".to_owned();
             }
             _ => {}
         }

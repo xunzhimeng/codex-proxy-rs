@@ -1282,15 +1282,29 @@ impl AccountStore for UnusedStore {
 
     async fn list_accounts(
         &self,
-        _: AccountListQuery,
+        query: AccountListQuery,
         _: gateway_admin::ports::store::AccountListContext<'_>,
     ) -> AdminStoreResult<AccountPage> {
         if let Some(account) = self.account.lock().expect("account").as_ref() {
             let status = account.projection.status;
+            let matched = query
+                .provider_kind
+                .as_ref()
+                .is_none_or(|kind| &account.account.provider_kind == kind)
+                && query
+                    .authentication_kind
+                    .as_deref()
+                    .is_none_or(|kind| account.account.authentication_kind == kind);
+            let items = if matched {
+                vec![account.clone()]
+            } else {
+                Vec::new()
+            };
+            let total = items.len() as u64;
             return Ok(AccountPage {
                 config_revision: Revision::new(1).unwrap(),
-                items: vec![account.clone()],
-                total: 1,
+                items,
+                total,
                 summary: gateway_admin::model::accounts::AccountSummary {
                     total: 1,
                     normal: u64::from(status == gateway_core::account::AccountStatus::Normal),

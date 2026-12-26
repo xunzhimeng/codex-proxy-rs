@@ -186,6 +186,46 @@ mod query {
         query["unknownField"] = json!(true);
         assert!(serde_json::from_value::<ListQuery>(query).is_err());
     }
+
+    #[test]
+    fn account_query_should_validate_and_normalize_authentication_kind() {
+        for value in [
+            json!({}),
+            json!({ "authenticationKind": "" }),
+            json!({ "authenticationKind": "   " }),
+        ] {
+            let query: ListQuery = serde_json::from_value(value).unwrap();
+            assert_eq!(query.validate().unwrap().authentication_kind, None);
+        }
+        for (raw, expected) in [
+            ("oauth", "oauth"),
+            (" OAuth ", "oauth"),
+            ("siwc", "siwc"),
+            ("SIWC", "siwc"),
+            ("api_key", "api_key"),
+            (" API_KEY ", "api_key"),
+        ] {
+            let query: ListQuery =
+                serde_json::from_value(json!({ "authenticationKind": raw })).unwrap();
+            assert_eq!(
+                query.validate().unwrap().authentication_kind.as_deref(),
+                Some(expected),
+                "raw={raw}"
+            );
+        }
+        for invalid in ["all", "unknown", "codex", "agent", "apikey"] {
+            let query: ListQuery =
+                serde_json::from_value(json!({ "authenticationKind": invalid })).unwrap();
+            assert_eq!(
+                query
+                    .validate()
+                    .expect_err("reject unknown authenticationKind")
+                    .field(),
+                "authenticationKind",
+                "invalid={invalid}"
+            );
+        }
+    }
 }
 
 mod profile_statistics {

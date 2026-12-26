@@ -368,6 +368,7 @@ async fn revoked_access_token_moves_exhausted_account_into_error_list_until_rota
                 page: 1,
                 page_size: PageSize::new(10).unwrap(),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 sort: None,

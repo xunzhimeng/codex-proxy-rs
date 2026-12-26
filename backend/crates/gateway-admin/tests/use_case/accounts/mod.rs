@@ -907,18 +907,32 @@ impl AccountStore for FakeAccountStore {
 
     async fn list_accounts(
         &self,
-        _: AccountListQuery,
+        query: AccountListQuery,
         _: gateway_admin::ports::store::AccountListContext<'_>,
     ) -> AdminStoreResult<AccountPage> {
         self.record("store.list_accounts");
-        let accounts = self.accounts.lock().expect("accounts").clone();
+        let all_accounts = self.accounts.lock().expect("accounts").clone();
+        let summary_total = all_accounts.len() as u64;
+        let accounts: Vec<_> = all_accounts
+            .into_iter()
+            .filter(|account| {
+                query
+                    .provider_kind
+                    .as_ref()
+                    .is_none_or(|kind| &account.provider_kind == kind)
+                    && query
+                        .authentication_kind
+                        .as_deref()
+                        .is_none_or(|kind| account.authentication_kind == kind)
+            })
+            .collect();
         let total = accounts.len() as u64;
         Ok(AccountPage {
             config_revision: revision(1),
             items: accounts.into_iter().map(Self::page_item).collect(),
             total,
             summary: AccountSummary {
-                total,
+                total: summary_total,
                 normal: 1,
                 quota_paused: 0,
                 quota_exhausted: 0,
@@ -2520,6 +2534,7 @@ async fn accounts_list_should_return_complete_directory_semantics() {
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -2603,6 +2618,7 @@ async fn accounts_should_fill_missing_plan_from_quota_without_overriding_known_s
                 page: 1,
                 page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: None,
@@ -2694,6 +2710,7 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
             page: 1,
             page_size: gateway_admin::model::PageSize::new(4).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -2764,6 +2781,7 @@ async fn accounts_list_should_prefer_credential_error_over_quota_exhaustion() {
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -2793,6 +2811,7 @@ async fn accounts_list_should_map_unknown_credential_to_error_not_normal() {
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -2840,6 +2859,7 @@ async fn accounts_list_keeps_normal_status_when_only_the_display_quota_is_exhaus
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -3380,6 +3400,7 @@ async fn peer_account_usage_should_follow_budget_windows_without_borrowing_pool_
                 page: 1,
                 page_size: gateway_admin::model::PageSize::new(20).unwrap(),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: None,
@@ -3483,6 +3504,7 @@ async fn api_key_and_siwc_list_and_detail_accumulate_usage_since_creation() {
                 page: 1,
                 page_size: gateway_admin::model::PageSize::new(20).unwrap(),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: None,
@@ -3559,6 +3581,7 @@ async fn accounts_list_and_detail_keep_recent_week_usage_separate_from_group_quo
                 page: 1,
                 page_size: gateway_admin::model::PageSize::new(20).unwrap(),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: None,
@@ -3653,6 +3676,7 @@ async fn accounts_list_should_attach_local_usage_to_quota_windows() {
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -3741,6 +3765,7 @@ async fn accounts_list_and_quota_refresh_should_select_the_same_weekly_or_monthl
                 page: 1,
                 page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
                 provider_kind: None,
+                authentication_kind: None,
                 group_filter: None,
                 search: None,
                 status: None,
@@ -3857,6 +3882,7 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -4532,6 +4558,7 @@ async fn unregistered_provider_accounts_have_no_live_management_capabilities() {
             page: 1,
             page_size: gateway_admin::model::PageSize::new(20).unwrap(),
             provider_kind: None,
+            authentication_kind: None,
             group_filter: None,
             search: None,
             status: None,
@@ -4708,6 +4735,7 @@ async fn account_capacity_should_batch_page_ids_and_distinguish_idle_from_unavai
                     page: 1,
                     page_size: gateway_admin::model::PageSize::new(20).unwrap(),
                     provider_kind: None,
+                    authentication_kind: None,
                     group_filter: None,
                     search: None,
                     status: None,
@@ -4731,6 +4759,96 @@ async fn account_capacity_should_batch_page_ids_and_distinguish_idle_from_unavai
                 assert_eq!(page.items[0].capacity.total_slots, Some(5));
             }
         }
+    }
+}
+
+#[test]
+fn siwc_plan_sort_label_uses_siwc_fallback_when_no_plan_type() {
+    use gateway_admin::ports::provider::{AccountPlan, AccountPlanSort, ProviderAdminRegistry};
+
+    let registry = ProviderAdminRegistry::new([]).expect("empty registry");
+    assert_eq!(
+        registry.label(AccountPlan {
+            provider: "openai".to_owned(),
+            authentication: "siwc".to_owned(),
+            plan_type: None,
+            observed_type: Some("free".to_owned()),
+            observed_display: None,
+        }),
+        "SIWC"
+    );
+    assert_eq!(
+        registry.label(AccountPlan {
+            provider: "openai".to_owned(),
+            authentication: "api_key".to_owned(),
+            plan_type: None,
+            observed_type: None,
+            observed_display: None,
+        }),
+        "API"
+    );
+    assert_eq!(
+        registry.label(AccountPlan {
+            provider: "openai".to_owned(),
+            authentication: "siwc".to_owned(),
+            plan_type: Some("pro".to_owned()),
+            observed_type: None,
+            observed_display: None,
+        }),
+        "Pro"
+    );
+}
+
+#[tokio::test]
+async fn account_list_filters_by_authentication_kind() {
+    let mut oauth = account_record("openai");
+    oauth.id = "acct_filter_oauth".to_owned();
+    oauth.authentication_kind = "oauth".to_owned();
+
+    let mut siwc = account_record("openai");
+    siwc.id = "acct_filter_siwc".to_owned();
+    siwc.authentication_kind = "siwc".to_owned();
+
+    let mut api_key = account_record("openai");
+    api_key.id = "acct_filter_key".to_owned();
+    api_key.authentication_kind = "api_key".to_owned();
+
+    let store = FakeAccountStore::with_account(oauth.clone(), events());
+    *store.accounts.lock().expect("accounts") = vec![oauth, siwc, api_key];
+    let provider = FakeProviderAdmin::new("openai", events());
+    let services = accounts_service(provider, store).await;
+
+    for (authentication_kind, expected_ids) in [
+        (
+            None,
+            vec!["acct_filter_oauth", "acct_filter_siwc", "acct_filter_key"],
+        ),
+        (Some("oauth"), vec!["acct_filter_oauth"]),
+        (Some("siwc"), vec!["acct_filter_siwc"]),
+        (Some("api_key"), vec!["acct_filter_key"]),
+    ] {
+        let page = services
+            .accounts()
+            .list(AccountListQuery {
+                page: 1,
+                page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+                provider_kind: None,
+                authentication_kind: authentication_kind.map(str::to_owned),
+                group_filter: None,
+                search: None,
+                status: None,
+                sort: None,
+            })
+            .await
+            .expect("list accounts with authentication_kind filter");
+        assert_eq!(page.total, expected_ids.len() as u64);
+        assert_eq!(page.summary.total, 3);
+        let ids: Vec<_> = page
+            .items
+            .iter()
+            .map(|item| item.account.id.as_str())
+            .collect();
+        assert_eq!(ids, expected_ids, "filter={authentication_kind:?}");
     }
 }
 

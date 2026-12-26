@@ -1070,3 +1070,78 @@ async fn concurrency_details_require_admin_validate_paging_and_report_lease_time
         }
     }
 }
+
+#[tokio::test]
+async fn list_accounts_filters_and_validates_authentication_kind() {
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    *fixture.account.lock().unwrap() = Some(quota_account(true, "siwc"));
+    let router = admin::router::<AdminTestState>().with_state(fixture.state());
+
+    for (uri, expected_status, expected_len) in [
+        ("/api/admin/accounts", StatusCode::OK, Some(1)),
+        (
+            "/api/admin/accounts?authenticationKind=",
+            StatusCode::OK,
+            Some(1),
+        ),
+        (
+            "/api/admin/accounts?authenticationKind=siwc",
+            StatusCode::OK,
+            Some(1),
+        ),
+        (
+            "/api/admin/accounts?authenticationKind=SIWC",
+            StatusCode::OK,
+            Some(1),
+        ),
+        (
+            "/api/admin/accounts?authenticationKind=oauth",
+            StatusCode::OK,
+            Some(0),
+        ),
+        (
+            "/api/admin/accounts?authenticationKind=api_key",
+            StatusCode::OK,
+            Some(0),
+        ),
+        (
+            "/api/admin/accounts?authenticationKind=invalid",
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("x-request-id", "req_auth_kind_filter")
+                    .header(header::COOKIE, "cpr_session=valid-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{uri}");
+        let body = to_bytes(response.into_body(), 16384).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if let Some(len) = expected_len {
+            assert_eq!(
+                value["data"]["items"].as_array().unwrap().len(),
+                len,
+                "{uri}"
+            );
+            assert_eq!(value["data"]["page"]["total"], len, "{uri}");
+            assert_eq!(value["data"]["summary"]["total"], 1, "{uri}");
+        } else {
+            assert!(value["data"].is_null(), "{uri}");
+            assert!(
+                value["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("authenticationKind")),
+                "{uri}: {value}"
+            );
+        }
+    }
+}
