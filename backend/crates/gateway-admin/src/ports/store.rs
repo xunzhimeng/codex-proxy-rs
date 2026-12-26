@@ -331,6 +331,25 @@ pub trait AccountStore:
     ) -> AdminStoreResult<Option<Revision>> {
         Ok(None)
     }
+
+    /// 返回尚未到达 `auto_resume_at` 但带有本地额度快照的周额度自动休眠账号 ID，供检查是否已被上游提前重置
+    async fn list_weekly_quota_early_resume_candidates(
+        &self,
+        _now: DateTime<Utc>,
+        _reason: &str,
+    ) -> AdminStoreResult<Vec<gateway_core::account::ProviderAccountId>> {
+        Ok(Vec::new())
+    }
+
+    /// 原子提前恢复已确认周额度恢复的指定自动休眠账号；凭据失效或非目标休眠原因的账号保持不变
+    async fn auto_resume_weekly_quota_accounts_by_ids(
+        &self,
+        _account_ids: &[gateway_core::account::ProviderAccountId],
+        _reason: &str,
+        _context: &MutationContext,
+    ) -> AdminStoreResult<Option<Revision>> {
+        Ok(None)
+    }
 }
 
 /// 可丢失账号运行态的管理读端口；跨存储编排由 Admin application service 拥有

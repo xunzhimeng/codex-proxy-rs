@@ -961,6 +961,25 @@ impl AccountStore for PgAdminAccountStore {
         self.auto_resume_weekly_quota_accounts_pg(now, reason, context)
             .await
     }
+
+    async fn list_weekly_quota_early_resume_candidates(
+        &self,
+        now: DateTime<Utc>,
+        reason: &str,
+    ) -> AdminStoreResult<Vec<CoreProviderAccountId>> {
+        self.list_weekly_quota_early_resume_candidates_pg(now, reason)
+            .await
+    }
+
+    async fn auto_resume_weekly_quota_accounts_by_ids(
+        &self,
+        account_ids: &[CoreProviderAccountId],
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<AdminRevision>> {
+        self.auto_resume_weekly_quota_accounts_by_ids_pg(account_ids, reason, context)
+            .await
+    }
 }
 
 pub(super) fn prepare_import(

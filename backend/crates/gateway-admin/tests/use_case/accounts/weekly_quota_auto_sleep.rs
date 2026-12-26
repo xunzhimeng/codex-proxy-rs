@@ -383,3 +383,133 @@ fn weekly_quota_auto_sleep_settings_validation_rejects_invalid_values() {
         "weekly_quota_auto_sleep.group_ids"
     );
 }
+
+#[tokio::test]
+async fn early_weekly_quota_reset_resumes_auto_slept_accounts_before_auto_resume_at() {
+    let now = Utc::now();
+    let target_group = "grp_11111111111111111111111111111111";
+
+    let mut early_reset = account_in_group("acct_early_reset", target_group);
+    early_reset.enabled = false;
+    early_reset.auto_disabled_reason = Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA.to_owned());
+    early_reset.auto_resume_at = Some(now + TimeDelta::days(2));
+
+    let mut manual_disabled = account_in_group("acct_manual_disabled", target_group);
+    manual_disabled.enabled = false;
+    manual_disabled.auto_disabled_reason = None;
+    manual_disabled.auto_resume_at = None;
+
+    let mut invalid_cred = account_in_group("acct_invalid_early", target_group);
+    invalid_cred.enabled = false;
+    invalid_cred.credential_state = CredentialState::Invalid;
+    invalid_cred.auto_disabled_reason = Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA.to_owned());
+    invalid_cred.auto_resume_at = Some(now + TimeDelta::days(2));
+
+    let events = EventLog::default();
+    let provider = FakeProviderAdmin::new("openai", Arc::clone(&events));
+    // 上游已提前重置：7d 用量归零且未触顶
+    provider.set_quota(ProviderQuota {
+        windows: vec![weekly_window(
+            Some(0.0),
+            false,
+            now + TimeDelta::days(7),
+            QuotaLocalUsageAttribution::AccountWide,
+        )],
+        ..empty_quota()
+    });
+    let store = FakeAccountStore::new("openai", events);
+    store.set_accounts(vec![early_reset, manual_disabled, invalid_cred]);
+
+    let services = build_services(
+        Arc::clone(&provider),
+        Arc::clone(&store),
+        WeeklyQuotaAutoSleepSettings {
+            enabled: true,
+            lead_minutes: 30,
+            group_ids: vec![target_group.to_owned()],
+        },
+    )
+    .await;
+
+    services
+        .accounts()
+        .reconcile_weekly_quota_auto_sleep(now)
+        .await
+        .expect("reconcile early weekly reset");
+
+    // 仅查本地缓存且只查符合条件的自动休眠账号，不触发上游刷新
+    let requests = provider.quota_requests();
+    assert_eq!(requests.len(), 2); // 1 次提前恢复检查 + 1 次恢复后常规休眠候选检查
+    assert!(requests.iter().all(|r| !r.refresh));
+
+    let accounts = store.accounts.lock().unwrap();
+    let resumed = accounts
+        .iter()
+        .find(|a| a.id == "acct_early_reset")
+        .unwrap();
+    assert!(resumed.enabled);
+    assert!(resumed.auto_disabled_reason.is_none());
+    assert!(resumed.auto_resume_at.is_none());
+
+    let manual = accounts
+        .iter()
+        .find(|a| a.id == "acct_manual_disabled")
+        .unwrap();
+    assert!(!manual.enabled);
+
+    let invalid = accounts
+        .iter()
+        .find(|a| a.id == "acct_invalid_early")
+        .unwrap();
+    assert!(!invalid.enabled);
+}
+
+#[tokio::test]
+async fn early_resume_keeps_auto_slept_account_disabled_while_weekly_quota_still_exhausted() {
+    let now = Utc::now();
+    let target_group = "grp_11111111111111111111111111111111";
+
+    let mut still_full = account_in_group("acct_still_full", target_group);
+    still_full.enabled = false;
+    still_full.auto_disabled_reason = Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA.to_owned());
+    still_full.auto_resume_at = Some(now + TimeDelta::days(2));
+
+    let events = EventLog::default();
+    let provider = FakeProviderAdmin::new("openai", Arc::clone(&events));
+    provider.set_quota(ProviderQuota {
+        windows: vec![weekly_window(
+            Some(100.0),
+            true,
+            now + TimeDelta::days(2),
+            QuotaLocalUsageAttribution::AccountWide,
+        )],
+        ..empty_quota()
+    });
+    let store = FakeAccountStore::new("openai", events);
+    store.set_accounts(vec![still_full]);
+
+    let services = build_services(
+        Arc::clone(&provider),
+        Arc::clone(&store),
+        WeeklyQuotaAutoSleepSettings {
+            enabled: true,
+            lead_minutes: 30,
+            group_ids: vec![target_group.to_owned()],
+        },
+    )
+    .await;
+
+    services
+        .accounts()
+        .reconcile_weekly_quota_auto_sleep(now)
+        .await
+        .expect("reconcile still exhausted");
+
+    let accounts = store.accounts.lock().unwrap();
+    let kept = accounts.iter().find(|a| a.id == "acct_still_full").unwrap();
+    assert!(!kept.enabled);
+    assert_eq!(
+        kept.auto_disabled_reason.as_deref(),
+        Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA)
+    );
+}

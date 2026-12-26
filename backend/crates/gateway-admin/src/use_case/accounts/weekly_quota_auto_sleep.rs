@@ -29,6 +29,46 @@ impl DefaultAccountsService {
             publish_committed(self.snapshot.as_ref(), revision).await?;
         }
 
+        // 上游可能提前全局重置周额度（如节日福利/系统重置）；检查尚未到 auto_resume_at 但本地快照已恢复的休眠账号
+        let early_candidates = self
+            .accounts
+            .list_weekly_quota_early_resume_candidates(now, AUTO_DISABLED_REASON_WEEKLY_QUOTA)
+            .await
+            .map_err(|error| map_store_error(error, "weekly quota early-resume candidates"))?;
+        if !early_candidates.is_empty() {
+            let mut early_resume_ids = Vec::new();
+            for account_id in early_candidates {
+                let quota = match self.read_cached_quota_for_auto_resume(&account_id).await {
+                    Ok(Some(quota)) => quota,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            account_id = account_id.as_str(),
+                            error_kind = error.kind().as_str(),
+                            "周额度提前恢复读取本地额度快照失败"
+                        );
+                        continue;
+                    }
+                };
+                if weekly_quota_recovered(&quota) {
+                    early_resume_ids.push(account_id);
+                }
+            }
+            if !early_resume_ids.is_empty()
+                && let Some(revision) = self
+                    .accounts
+                    .auto_resume_weekly_quota_accounts_by_ids(
+                        &early_resume_ids,
+                        AUTO_DISABLED_REASON_WEEKLY_QUOTA,
+                        &context,
+                    )
+                    .await
+                    .map_err(|error| map_store_error(error, "weekly quota early-resume"))?
+            {
+                publish_committed(self.snapshot.as_ref(), revision).await?;
+            }
+        }
+
         let policy = self
             .settings
             .load_runtime_settings()
@@ -128,6 +168,61 @@ impl DefaultAccountsService {
             Err(error) => Err(map_provider_error(error, "weekly quota auto-sleep")),
         }
     }
+
+    async fn read_cached_quota_for_auto_resume(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<Option<ProviderQuota>, AdminError> {
+        let (stored, provider) = match self.provider_for_account(account_id).await {
+            Ok(pair) => pair,
+            Err(error) if error.kind() == crate::model::AdminErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if stored.account.enabled
+            || stored.account.credential_state == crate::model::accounts::CredentialState::Invalid
+            || stored.account.auto_disabled_reason.as_deref()
+                != Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA)
+        {
+            return Ok(None);
+        }
+        match provider
+            .quota(ProviderQuotaRequest {
+                account_id: account_id.clone(),
+                refresh: false,
+                rolling_usage: None,
+            })
+            .await
+        {
+            Ok(quota) => Ok(Some(quota)),
+            Err(error)
+                if error.kind() == crate::ports::provider::ProviderAdminErrorKind::Unsupported =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(map_provider_error(error, "weekly quota early-resume")),
+        }
+    }
+}
+
+/// 仅当存在整号 7 天周额度窗口且所有周额度窗口均已解除触顶并低于 100% 时，判定上游已提前重置
+fn weekly_quota_recovered(quota: &ProviderQuota) -> bool {
+    let mut saw_weekly = false;
+    for (window, period) in quota.usage_windows() {
+        if period != AccountUsagePeriod::Weekly {
+            continue;
+        }
+        saw_weekly = true;
+        let exhausted = window.limit_reached
+            || !window
+                .used_percent
+                .is_some_and(|used| used.is_finite() && used < 100.0);
+        if exhausted {
+            return false;
+        }
+    }
+    saw_weekly
 }
 
 /// 仅对整号 7 天周额度窗口生效：未过重置点、已 100% 耗尽或触顶，且当前早于 `reset_at - lead_minutes`

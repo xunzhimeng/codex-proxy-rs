@@ -244,4 +244,125 @@ impl PgAdminAccountStore {
             .map(admin_revision)
             .transpose()
     }
+
+    pub(super) async fn list_weekly_quota_early_resume_candidates_pg(
+        &self,
+        now: DateTime<Utc>,
+        reason: &str,
+    ) -> AdminStoreResult<Vec<CoreProviderAccountId>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "select id
+               from provider_accounts
+              where not enabled
+                and auto_disabled_reason = $2
+                and auto_resume_at is not null
+                and auto_resume_at > $1
+                and credential_state <> 'invalid'
+                and provider_quota_json is not null
+              order by id",
+        )
+        .bind(now)
+        .bind(reason)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|source| {
+            admin_store_error(
+                ENTITY,
+                postgres_unavailable("list weekly quota early-resume candidates", source),
+            )
+        })?;
+        rows.into_iter()
+            .map(|id| {
+                CoreProviderAccountId::new(id).map_err(|_| {
+                    AdminStoreError::new(
+                        AdminStoreErrorKind::Invalid,
+                        ENTITY,
+                        "persisted provider account ID is invalid",
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn auto_resume_weekly_quota_accounts_by_ids_pg(
+        &self,
+        account_ids: &[CoreProviderAccountId],
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<AdminRevision>> {
+        if account_ids.is_empty() {
+            return Ok(None);
+        }
+        let ids = account_ids
+            .iter()
+            .map(CoreProviderAccountId::as_str)
+            .collect::<Vec<_>>();
+        let mut transaction = self.pool.begin().await.map_err(|source| {
+            admin_store_error(
+                ENTITY,
+                postgres_unavailable("begin weekly quota early-resume", source),
+            )
+        })?;
+        let result: StoreResult<Option<Revision>> = async {
+            sqlx::query_scalar::<_, i64>(
+                "select config_revision from runtime_settings where id = 1 for update",
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|source| {
+                postgres_unavailable("lock runtime settings for early-resume", source)
+            })?;
+            let resumed_ids: Vec<String> = sqlx::query_scalar(
+                "update provider_accounts
+                    set enabled = true,
+                        auto_disabled_reason = null,
+                        auto_resume_at = null,
+                        updated_at = greatest(now(), updated_at)
+                  where id = any($1::text[])
+                    and not enabled
+                    and auto_disabled_reason = $2
+                    and credential_state <> 'invalid'
+                 returning id",
+            )
+            .bind(&ids)
+            .bind(reason)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(|source| {
+                postgres_unavailable("auto-resume weekly quota accounts by ids", source)
+            })?;
+            if resumed_ids.is_empty() {
+                return Ok(None);
+            }
+            let revision = bump_config_revision_in_transaction(&mut transaction).await?;
+            for id in &resumed_ids {
+                append_admin_audit_event_in_transaction(
+                    &mut transaction,
+                    mutation_audit(
+                        context,
+                        MutationAuditOperation::ProviderAccountWeeklyQuotaAutoResume,
+                        id,
+                        vec![
+                            "enabled".to_owned(),
+                            "auto_disabled_reason".to_owned(),
+                            "auto_resume_at".to_owned(),
+                        ],
+                    ),
+                    revision,
+                )
+                .await?;
+            }
+            Ok(Some(revision))
+        }
+        .await;
+        finish_admin_transaction(
+            transaction,
+            result,
+            "auto-resume weekly quota accounts by ids",
+        )
+        .await
+        .map_err(|error| admin_store_error(ENTITY, error))?
+        .map(admin_revision)
+        .transpose()
+    }
 }

@@ -1392,6 +1392,53 @@ impl AccountStore for FakeAccountStore {
         }
         Ok((resumed > 0).then(|| revision(3)))
     }
+
+    async fn list_weekly_quota_early_resume_candidates(
+        &self,
+        now: chrono::DateTime<Utc>,
+        reason: &str,
+    ) -> AdminStoreResult<Vec<ProviderAccountId>> {
+        self.record("store.list_weekly_quota_early_resume_candidates");
+        Ok(self
+            .accounts
+            .lock()
+            .expect("accounts")
+            .iter()
+            .filter(|account| {
+                !account.enabled
+                    && account.credential_state != CredentialState::Invalid
+                    && account.auto_disabled_reason.as_deref() == Some(reason)
+                    && account.auto_resume_at.is_some_and(|at| at > now)
+            })
+            .map(|account| ProviderAccountId::new(account.id.clone()).expect("account ID"))
+            .collect())
+    }
+
+    async fn auto_resume_weekly_quota_accounts_by_ids(
+        &self,
+        account_ids: &[ProviderAccountId],
+        reason: &str,
+        context: &MutationContext,
+    ) -> AdminStoreResult<Option<Revision>> {
+        self.record("store.auto_resume_weekly_quota_accounts_by_ids");
+        self.record_context(context);
+        self.require_commit()?;
+        let mut resumed = 0usize;
+        let mut accounts = self.accounts.lock().expect("accounts");
+        for id in account_ids {
+            if let Some(account) = accounts.iter_mut().find(|a| a.id == id.as_str())
+                && !account.enabled
+                && account.credential_state != CredentialState::Invalid
+                && account.auto_disabled_reason.as_deref() == Some(reason)
+            {
+                account.enabled = true;
+                account.auto_disabled_reason = None;
+                account.auto_resume_at = None;
+                resumed += 1;
+            }
+        }
+        Ok((resumed > 0).then(|| revision(4)))
+    }
 }
 
 #[derive(Default)]
