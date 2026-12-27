@@ -22,6 +22,7 @@ pub(super) struct CandidateRequirements<'a> {
     pub(super) native_protocol: NativeProtocol,
     pub(super) websocket_requirement: WebSocketRequirement,
     pub(super) guardian: bool,
+    pub(super) disallow_siwc: bool,
 }
 
 pub(super) enum CandidateRoute {
@@ -69,7 +70,9 @@ impl CandidateRequirements<'_> {
         now: SystemTime,
         pinned_account: Option<&ProviderAccountId>,
     ) -> CandidateRoute {
-        if account.authentication_kind() == super::SIWC && (adapter.is_some() || self.guardian) {
+        if account.authentication_kind() == super::SIWC
+            && (adapter.is_some() || self.guardian || self.disallow_siwc)
+        {
             return CandidateRoute::Rejected;
         }
         if adapter

@@ -3,6 +3,39 @@
 use gateway_core::error::ProviderError;
 use serde_json::{Map, Value};
 
+fn part_is_input_audio(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("input_audio")
+}
+
+fn array_contains_input_audio(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(part_is_input_audio))
+}
+
+/// 检查 Responses 或 Chat Completions 正文是否包含上游 SIWC 不支持的音频输入片段
+pub(crate) fn has_audio_input(body: &Map<String, Value>) -> bool {
+    let responses_audio = body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                part_is_input_audio(item)
+                    || array_contains_input_audio(item.get("content"))
+                    || array_contains_input_audio(item.get("output"))
+            })
+        });
+    let chat_audio = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| array_contains_input_audio(message.get("content")))
+        });
+    responses_audio || chat_audio
+}
+
 /// 账号隔离会清除无归属的 conversation，须在此之前拒绝无法解析的引用
 pub(crate) fn validate(body: &Map<String, Value>) -> Result<(), ProviderError> {
     if ["conversation", "prompt"]
@@ -16,6 +49,11 @@ pub(crate) fn validate(body: &Map<String, Value>) -> Result<(), ProviderError> {
     if body.get("background") == Some(&Value::Bool(true)) {
         return Err(ProviderError::invalid_request(
             "Sign in with ChatGPT does not support background responses.",
+        ));
+    }
+    if has_audio_input(body) {
+        return Err(ProviderError::invalid_request(
+            "Sign in with ChatGPT does not support audio input.",
         ));
     }
     Ok(())

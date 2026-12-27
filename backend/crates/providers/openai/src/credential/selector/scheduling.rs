@@ -148,6 +148,7 @@ pub(crate) struct GenerationConstraints<'a> {
     pub session_affinity: Option<&'a CodexSessionAffinity>,
     pub websocket_requirement: WebSocketRequirement,
     pub guardian: bool,
+    pub disallow_siwc: bool,
     pub daybreak: Option<Daybreak>,
     pub pinned_account_override: Option<&'a ProviderAccountId>,
     pub require_oauth_only: bool,
@@ -168,6 +169,8 @@ struct CredentialSelectionInput<'a> {
     session_affinity_observation: Option<&'a CodexSessionAffinity>,
     /// Codex Guardian 自动审批请求；仅在配置独立额度时使用审批容量池
     guardian: bool,
+    /// 请求包含 SIWC 不支持的能力（例如 `input_audio`），选号时跳过 SIWC 账号
+    disallow_siwc: bool,
     /// 文件归属钉住的账号覆盖；与请求自带 required/continuation 冲突时必须拒绝
     pinned_account_override: Option<&'a ProviderAccountId>,
     /// 仅允许选择 Codex OAuth 账号（例如服务端暂存视频桥接）
@@ -571,6 +574,7 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity_key,
             session_affinity_observation: None,
             guardian: false,
+            disallow_siwc: false,
             pinned_account_override: None,
             require_oauth_only: false,
             continuation_requested: true,
@@ -764,6 +768,7 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity_key,
             session_affinity_observation: constraints.session_affinity,
             guardian: constraints.guardian,
+            disallow_siwc: constraints.disallow_siwc,
             pinned_account_override: constraints.pinned_account_override,
             require_oauth_only: constraints.require_oauth_only,
             continuation_requested: constraints.continuation_requested,
@@ -876,6 +881,7 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity.map(CodexSessionAffinity::key),
             session_affinity_observation: request.session_affinity,
             guardian: false,
+            disallow_siwc: false,
             pinned_account_override: None,
             require_oauth_only: false,
             continuation_requested: true,
@@ -1247,6 +1253,7 @@ impl CodexCredentialSelector {
             native_protocol: request.native_protocol,
             websocket_requirement: request.websocket_requirement,
             guardian: request.guardian,
+            disallow_siwc: request.disallow_siwc,
         };
         let mut waiting = CapacityWait::new(
             if prioritized {
@@ -1269,6 +1276,7 @@ impl CodexCredentialSelector {
                 if !diagnostic
                     && pinned_account.is_none()
                     && !request.require_oauth_only
+                    && !request.disallow_siwc
                     && root_binding_key.is_some()
                     && affinity_mode != AccountAffinity::Relaxed
                     && request.attempt.request_policy_context().is_none()

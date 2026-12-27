@@ -302,6 +302,60 @@ async fn siwc_rejects_references_before_account_scoping_can_remove_them() {
 }
 
 #[tokio::test]
+async fn siwc_audio_input_skips_siwc_and_selects_oauth_account() {
+    let store = Arc::new(MemoryAccountStore::default());
+    store.seed_siwc("acct_provider_contract").await;
+    create_account(&store, "acct_scope_new").await;
+
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "stream": true,
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "listen"},
+                {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+            ]
+        }]
+    });
+    let stream = provider(&store)
+        .execute(
+            planned_request("openai", Operation::Generate(request(body, Map::new()))),
+            context("req_siwc_audio_mixed", CancellationToken::new()),
+        )
+        .await
+        .expect("mixed pool should route audio input to OAuth account");
+    assert_eq!(
+        stream.metadata().provider_account_id().as_str(),
+        "acct_scope_new"
+    );
+
+    // 仅剩 SIWC 账号时不得向 SIWC 上游发送音频请求
+    let siwc_only = Arc::new(MemoryAccountStore::default());
+    siwc_only.seed_siwc("acct_provider_contract").await;
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "stream": true,
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+            ]
+        }]
+    });
+    let error = provider(&siwc_only)
+        .execute(
+            planned_request("openai", Operation::Generate(request(body, Map::new()))),
+            context("req_siwc_audio_only", CancellationToken::new()),
+        )
+        .await
+        .err()
+        .expect("SIWC-only pool must reject audio input before upstream");
+    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    assert_eq!(error.kind(), ProviderErrorKind::NoEligibleAccount);
+}
+
+#[tokio::test]
 async fn siwc_ignores_unsent_middleware_headers_when_preparing_a_websocket() {
     let store = Arc::new(MemoryAccountStore::default());
     store.seed_siwc("acct_provider_contract").await;

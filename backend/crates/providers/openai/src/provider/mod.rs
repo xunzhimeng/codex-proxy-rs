@@ -1002,6 +1002,8 @@ impl Provider for CodexProvider {
             .as_ref()
             .or(cache_preference.as_ref())
             .or(protocol_affinity.as_ref());
+        let disallow_siwc = !adapted
+            && crate::transport::siwc::has_audio_input(generate.protocol_payload().body());
         let selection_started_at = Instant::now();
         let selection = async {
             self.selector
@@ -1018,6 +1020,7 @@ impl Provider for CodexProvider {
                         session_affinity: account_affinity,
                         websocket_requirement,
                         guardian,
+                        disallow_siwc,
                         daybreak: generate.daybreak(),
                         pinned_account_override: pinned_file_account.as_ref(),
                         require_oauth_only: require_oauth_for_video,
