@@ -42,9 +42,8 @@ use crate::transport::{
     response_meta,
     websocket::{
         CodexWebSocketConnection, CodexWebSocketExchangeError, CodexWebSocketPool,
-        CodexWebSocketPoolKey, DEFAULT_FAST_PATH_BUDGET_MS, DEFAULT_STREAM_IDLE_TIMEOUT,
-        PreviousResponseUnavailableReason, WebSocketFastPath,
-        execute_prepared_response_create_request_stream, post_send_ambiguous,
+        CodexWebSocketPoolKey, DEFAULT_FAST_PATH_BUDGET_MS, PreviousResponseUnavailableReason,
+        WebSocketFastPath, execute_prepared_response_create_request_stream, post_send_ambiguous,
         prepare_response_create_request_with_pool, websocket_audit_dir,
         write_websocket_audit_artifact_from_env,
     },
@@ -513,6 +512,12 @@ impl CodexBackendClient {
                 self.egress_key
             )
         });
+        let can_reduce_history = self.protocol == OpenAiUpstreamProtocol::Codex
+            && plugin_payload.is_none()
+            && requirement == TransportRequirement::NewChain
+            && (request.stream() || request.history_protocol == HistoryProtocol::Chat)
+            && !request.websocket_frame
+            && request.downstream_websocket_connection_id.is_none();
         let mut prepared = prepare_response_create_request_with_pool(
             &opening,
             pool,
@@ -522,18 +527,9 @@ impl CodexBackendClient {
                 .unwrap_or(&self.websocket_origin_key),
             fast_path_budget,
             requirement.requires_websocket(),
-            self.websocket_pool.as_deref().map_or(
-                Some(DEFAULT_STREAM_IDLE_TIMEOUT),
-                CodexWebSocketPool::stream_idle_timeout,
-            ),
+            can_reduce_history.then_some(&*websocket_request),
         )
         .await;
-        let can_reduce_history = self.protocol == OpenAiUpstreamProtocol::Codex
-            && plugin_payload.is_none()
-            && requirement == TransportRequirement::NewChain
-            && (request.stream() || request.history_protocol == HistoryProtocol::Chat)
-            && !request.websocket_frame
-            && request.downstream_websocket_connection_id.is_none();
         if let Ok(WebSocketFastPath::Ready(socket)) = &mut prepared {
             socket.prepare_continuation(
                 can_reduce_history.then_some(websocket_request),

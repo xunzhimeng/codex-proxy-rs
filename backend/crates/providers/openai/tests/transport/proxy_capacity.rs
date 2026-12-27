@@ -557,6 +557,117 @@ async fn proxy_capacity_waits_for_busy_connections_then_reclaims_returned_idle()
     pool.shutdown().await;
 }
 
+fn parallel_request(conversation: &str, index: usize) -> CodexResponsesRequest {
+    let mut request = codex_request(
+        "gpt-test",
+        "test",
+        vec![json!({"role":"user","content":format!("branch {index}")})],
+    );
+    request.local_conversation_id = Some(conversation.into());
+    request.client_api_key_id = Some("client".into());
+    request
+}
+
+fn start_branch(
+    client: &CodexBackendClient,
+    conversation: &'static str,
+    index: usize,
+) -> tokio::task::JoinHandle<CodexBackendTransport> {
+    let client = client.clone();
+    tokio::spawn(async move {
+        client
+            .create_response(
+                &parallel_request(conversation, index),
+                request_context("parallel", Some("test-upstream")),
+            )
+            .await
+            .unwrap()
+            .transport
+    })
+}
+
+#[tokio::test]
+async fn parallel_http_histories_wait_for_reuse_at_proxy_or_conversation_limit() {
+    for (limit, lanes, cancel_first) in [(1, 1, false), (8, 3, false), (2, 2, true)] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let proxy = LimitedProxy::with_gates(32, None, Some(gate.clone())).await;
+        let pool = limited_pool();
+        let client = proxy.client(pool.clone(), "acct_a", limit);
+        let mut tasks = Vec::new();
+        for index in 0..lanes {
+            tasks.push(start_branch(&client, "shared", index));
+            wait_until(|| proxy.requests.lock().unwrap().len() == index + 1).await;
+        }
+        let client = if cancel_first {
+            // 主连接取消后将代理上限降至一条，余下分支仍应能归还并复用
+            let first = tasks.remove(0);
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            wait_until(|| proxy.active.load(Ordering::SeqCst) == 1).await;
+            proxy.client(pool.clone(), "acct_a", 1)
+        } else {
+            client
+        };
+        let mut waiting = start_branch(&client, "shared", lanes);
+        assert!(
+            timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(proxy.requests.lock().unwrap().len(), lanes);
+        gate.add_permits(1);
+        wait_until(|| proxy.requests.lock().unwrap().len() == lanes + 1).await;
+        assert_eq!(proxy.opened.load(Ordering::SeqCst), lanes);
+        assert_eq!(proxy.peak.load(Ordering::SeqCst), lanes);
+        gate.add_permits(lanes);
+        tasks.push(waiting);
+        for task in tasks {
+            let transport = timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(transport, CodexBackendTransport::WebSocket);
+        }
+        pool.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn parallel_http_wait_stays_bounded_after_last_sibling_is_cancelled() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let proxy = LimitedProxy::with_gates(8, None, Some(gate.clone())).await;
+    let pool = Arc::new(CodexWebSocketPool::with_config(CodexWebSocketPoolConfig {
+        fast_path_budget: Duration::from_millis(150),
+        ..websocket_pool_config_for_tests(None)
+    }));
+    let client = proxy.client(pool.clone(), "acct_a", 2);
+    let first = start_branch(&client, "shared", 0);
+    let unrelated = start_branch(&client, "other", 0);
+    wait_until(|| proxy.requests.lock().unwrap().len() == 2).await;
+    let limited = proxy.client(pool.clone(), "acct_a", 1);
+    let request = parallel_request("shared", 1);
+    let waiting =
+        limited.create_response(&request, request_context("waiting", Some("test-upstream")));
+    tokio::pin!(waiting);
+    assert!(
+        timeout(Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err()
+    );
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // 另一会话仍占据调低后的全部容量，原分支不能改按首条连接无限等待
+    let response = timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.transport, CodexBackendTransport::HttpSse);
+    assert_eq!(proxy.opened.load(Ordering::SeqCst), 2);
+    gate.add_permits(1);
+    assert_eq!(unrelated.await.unwrap(), CodexBackendTransport::WebSocket);
+    pool.shutdown().await;
+}
+
 #[tokio::test]
 async fn proxy_capacity_counts_connecting_and_shutdown_cancels_waiters() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -706,6 +817,10 @@ impl LimitedProxy {
                             let _active = ActiveTunnel(active);
                             peak.fetch_max(count, Ordering::SeqCst);
                             let request = read_http_request(&mut stream).await;
+                            if request.starts_with("POST http://upstream.invalid/codex/responses ") {
+                                write_completed_sse_response(&mut stream).await;
+                                return;
+                            }
                             assert!(request.starts_with("CONNECT upstream.invalid:80 "));
                             if reject_connects.try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1)).is_ok() {
                                 stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();

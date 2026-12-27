@@ -57,7 +57,7 @@ impl CodexWebSocketPool {
     pub(crate) async fn acquire_proxy_capacity(
         &self,
         proxy: Option<&OutboundProxy>,
-        retry_key: Option<&CodexWebSocketPoolKey>,
+        retry: Option<(&CodexWebSocketPoolKey, bool)>,
     ) -> Result<Option<ProxyConnectionPermit>, CodexWebSocketExchangeError> {
         let Some(proxy) = proxy else {
             return Ok(None);
@@ -65,6 +65,7 @@ impl CodexWebSocketPool {
         let proxy_key = proxy_capacity_key(Some(proxy));
         let capacity = self.proxy_capacity(&proxy_key);
         let limit = proxy.max_websocket_connections() as usize;
+        let parallel = matches!(retry, Some((_, true)));
         loop {
             let changed = self.capacity_changed.notified();
             tokio::pin!(changed);
@@ -73,7 +74,7 @@ impl CodexWebSocketPool {
                 return Err(CodexWebSocketExchangeError::SharedConnectFailed);
             }
             // 等待期间同一会话可能已完成建连或归还，先回到现有复用路径
-            if retry_key.is_some_and(|key| self.lock_state().slots.contains_key(key)) {
+            if retry.is_some_and(|(key, _)| self.lock_state().slots.contains_key(key)) {
                 return Ok(None);
             }
             // 不限额时也跟踪 socket，后续调低或启用预算不会丢失已有连接的占用
@@ -89,6 +90,10 @@ impl CodexWebSocketPool {
                 .is_ok()
             {
                 return Ok(Some(ProxyConnectionPermit(Arc::clone(&capacity))));
+            }
+            // 新分支由外层限时等待已有连接归还，不驱逐刚归还的连接
+            if parallel {
+                return Ok(None);
             }
             let evicted = {
                 let mut state = self.lock_state();
