@@ -1,3 +1,17 @@
+# v3.67.25
+
+完善非官方 Codex 客户端在 Codex OAuth 上的请求兼容性与会话/缓存卫生，并系统性根治 OpenAI SIWC（Sign in with ChatGPT）账号在多模态、非白名单输入项/托管工具、跨账号密文历史及能力拒绝场景下的 400 错误与无故障转移问题。
+
+- **非 Codex 客户端 OAuth 兼容与会话卫生**（`provider-openai`）：
+  - Codex OAuth 出站强制 `store: false`（覆盖客户端显式 `store: true`/`null`，保持 Responses API Key 持久化语义不变），同步将 Codex OAuth 纳入 `WebSocketRequirement::WithoutStorage`。
+  - 支持省略 `type` 的简写输入项归一化（`{"role":"system"}` 转 `"developer"`，清理未引用 `item_*` ID）；扁平化 Chat 风格嵌套 `tools` / `tool_choice`，迁移顶层扁平 `reasoning_effort`；出站清理 Codex OAuth 不支持的 `truncation`、`stop_sequences`、`stop`、`prompt_cache_options`、`max_tool_calls`、`top_logprobs`、`logprobs`、`conversation`、`background` 及 `service_tier: auto/scale`（完整保留 `default`/`priority`/`flex`/`ultrafast` 与 `FastMode::Disabled` 路由提示）。
+  - OAuth `/v1/responses` 请求开启 `reasoning` 时自动补齐 `include: ["reasoning.encrypted_content"]`，并清理多轮回放中未引用的无密文 `reasoning` 项；仅为旧版 `gpt-5*-codex*` / `codex-mini*`（非 Responses Lite）补齐最小非空 `instructions` 兜底，保持 GPT-6.x 与 Responses Lite 原样透传。
+  - 从 `x-session-id` / `x-conversation-id` 与无状态前导 `system`/`developer` 指令派生稳定的本地会话锚点以提升 WebSocket 连接池复用与提示词缓存稳定性，同时在 Codex OAuth 出站请求头中剥离 `x-session-id` 与 `x-conversation-id` 避免泄露至上游（保留 API Key / Messages / Live 透传）。
+- **SIWC 能力门控、出站清洗与故障转移**（`provider-openai`）：
+  - 在选号前执行 OpenAI SIWC 精确白名单门控（覆盖 `input_audio` 与非文本/图片/文件模态、非白名单输入项如 `agent_message`/`local_shell_call`/`ghost_snapshot`/`image_generation_call` 等，以及 `image_generation`/`local_shell`/`shell`/`apply_patch`/`mcp`/`code_interpreter`/`file_search`/`computer*` 等 SIWC 不支持的托管工具），混合账号池自动路由至 OAuth 账号，纯 SIWC 池发送前拒绝。
+  - 针对携带密文 `reasoning` 或 `compaction`（`cmp_*`）的历史引入 `SiwcEligibility::PreferNonSiwcUnlessOwner`，仅允许已确权归属的原 SIWC 账号继续承接，阻断 OAuth 密文误入 SIWC 并保留纯 SIWC 池兜底能力；同时在 SIWC HTTP SSE 与 WebSocket 路径补齐下游正文清洗、`prompt_cache_breakpoint` 与跨账号切换密文清理。
+  - 新增 `CodexFailureCategory::SubscriptionSharingUnsupported`（匹配 `subscription_sharing_unsupported_capability` 错误码与官方文案）并标记为 `replay_is_safe` 且不触发账号/模型冷却，使 `gateway-core` 通过 `ExcludeAccount` 无缝切至 OAuth；同步允许 SIWC 全量重放的 `invalid_encrypted_content` 切号容错、补齐 `subscription_sharing_usage_limit_exceeded` 文案兜底，并在 `Smart` 调度下将无额度观测的 SIWC 估值设为 `0` 避免压过健康 OAuth 账号。
+
 # v3.67.24
 
 完整恢复 OpenAI SIWC（Sign in with ChatGPT）端到端支持，并完善账号列表的认证类型筛选与 SIWC 徽章展示；同时完整保留全部本地定制特性（`0061`–`0063` 迁移、账号级绑定客户端画像、周额度自动休眠与提前恢复、H2/TLS 隔离、被动 `turn_state` 轮换观测与已验签 `turn_state` 锁号、`video_read` 等）。
