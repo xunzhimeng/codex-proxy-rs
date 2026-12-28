@@ -509,7 +509,9 @@ impl<'a> AnalyticsSnapshot<'a> {
             .push_bind(range.end)
             .push("::timestamptz) as bucket_end,bucket_start from unnest(")
             .push_bind(boundaries)
-            .push("::timestamptz[]) input(bucket_start)), matching as (select mr.started_at,mr.completed_at from model_request_observations mr where mr.outcome <> 'running' and mr.completed_at > ")
+            .push("::timestamptz[]) input(bucket_start)), matching as (select mr.started_at,mr.completed_at from model_request_observations mr where mr.outcome <> 'running' and coalesce(mr.error_kind, '') <> all(")
+            .push_bind(&gateway_core::engine::admission::KeyLimit::ERROR_KINDS[..])
+            .push("::text[]) and mr.completed_at > ")
             .push_bind(range.start)
             .push(" and mr.started_at < ")
             .push_bind(range.end);
