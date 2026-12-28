@@ -4,7 +4,7 @@ use crate::transport::client::{EndpointBody, EndpointResponse, JsonEndpoint};
 
 use super::*;
 use crate::credential::CodexSelectionModel;
-use crate::transport::CodexTransportDecision;
+use crate::transport::{CodexTransportDecision, ModelRefreshHint};
 use gateway_core::operation::RawJsonPayload;
 
 impl CodexProvider {
@@ -1824,13 +1824,17 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
         if let Some(observation) = observation_state.observation(None) {
             yield ProviderEvent::observation(observation);
         }
-        if let Some(etag) = response.response_metadata.models_etag.as_deref()
-            && let Err(error) = catalog.observe_response_etag(&active_account,etag)
-        {
-            tracing::warn!(
-                error = %error,
-                "OpenAI model ETag observation was rejected"
-            );
+        let observe_etag = |account: &ProviderAccount, hint: ModelRefreshHint<'_>| {
+            let result = match hint {
+                ModelRefreshHint::Catalog(tag) => catalog.observe_response_etag(account, &tag),
+                ModelRefreshHint::Model(tag) => catalog.observe_model_etag(account, &upstream_model, &tag),
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "OpenAI model ETag observation was rejected");
+            }
+        };
+        if let Some(hint) = response.response_metadata.model_refresh_hint(response.transport) {
+            observe_etag(&active_account, hint);
         }
         if allows_account_state_mutation
             && !response.set_cookie_headers.is_empty()
@@ -2020,6 +2024,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 observation_state.observe_stream_chunk(&chunk, context.timing_started_at());
             let decoded = if websocket_transport {
                 let text = std::str::from_utf8(&chunk).map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::Sent))?;
+                if let Some(hint) = crate::transport::response_meta::websocket_model_refresh_hint(text) {
+                    observe_etag(&active_account, hint);
+                }
                 decoder.push_websocket(text)
             } else {
                 decoder.push(&chunk)

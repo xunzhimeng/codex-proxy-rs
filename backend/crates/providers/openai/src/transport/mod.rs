@@ -16,6 +16,7 @@ pub mod protocol;
 pub mod request;
 pub mod reset_credits;
 pub(crate) mod response_meta;
+pub(crate) use response_meta::ModelRefreshHint;
 #[doc(hidden)]
 pub use routing_affinity::ChatGptRoutingAffinity;
 pub(crate) mod routing_affinity;
