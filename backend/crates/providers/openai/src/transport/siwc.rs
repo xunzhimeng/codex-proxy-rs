@@ -13,6 +13,105 @@ fn array_contains_input_audio(value: Option<&Value>) -> bool {
         .is_some_and(|items| items.iter().any(part_is_input_audio))
 }
 
+fn is_supported_content_part(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return true;
+    };
+    matches!(
+        object.get("type").and_then(Value::as_str),
+        Some(
+            "input_text"
+                | "output_text"
+                | "text"
+                | "refusal"
+                | "summary_text"
+                | "reasoning_text"
+                | "input_image"
+                | "image_url"
+                | "input_file"
+                | "file"
+        )
+    )
+}
+
+fn array_has_unsupported_content_part(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(|part| !is_supported_content_part(part)))
+}
+
+fn is_supported_input_item(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return true;
+    };
+    match object.get("type").and_then(Value::as_str) {
+        // 省略 type 的简写消息与隐式 item_reference
+        None => {
+            if object.get("role").and_then(Value::as_str).is_some() {
+                !array_has_unsupported_content_part(object.get("content"))
+            } else {
+                object.get("id").and_then(Value::as_str).is_some()
+            }
+        }
+        Some("message") => !array_has_unsupported_content_part(object.get("content")),
+        Some("function_call_output" | "custom_tool_call_output") => {
+            !array_has_unsupported_content_part(object.get("output"))
+        }
+        Some("additional_tools" | "tool_search_output") => {
+            !tools_array_has_unsupported_tool(object.get("tools"))
+        }
+        // 对齐 OpenAI SIWC 订阅共享明确允许的输入项白名单（configuration_update 由 siwc::prepare 出站移除）
+        Some(
+            "item_reference"
+            | "configuration_update"
+            | "compaction_trigger"
+            | "compaction"
+            | "compaction_summary"
+            | "context_compaction"
+            | "reasoning"
+            | "timing"
+            | "turn_timing"
+            | "timing_info"
+            | "web_search_call"
+            | "tool_search_call"
+            | "function_call"
+            | "custom_tool_call"
+            | "programmatic_tool_call"
+            | "programmatic_tool_call_output",
+        ) => true,
+        Some(_) => false,
+    }
+}
+
+fn is_unsupported_hosted_tool(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some(
+            "image_generation"
+            | "local_shell"
+            | "shell"
+            | "apply_patch"
+            | "mcp"
+            | "code_interpreter"
+            | "file_search"
+            | "computer_use_preview"
+            | "computer",
+        ) => true,
+        Some("namespace" | "allowed_tools" | "additional_tools" | "tool_search_output") => {
+            tools_array_has_unsupported_tool(object.get("tools"))
+        }
+        _ => false,
+    }
+}
+
+fn tools_array_has_unsupported_tool(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.iter().any(is_unsupported_hosted_tool))
+}
+
 /// 检查 Responses 或 Chat Completions 正文是否包含上游 SIWC 不支持的音频输入片段
 pub(crate) fn has_audio_input(body: &Map<String, Value>) -> bool {
     let responses_audio = body
@@ -34,6 +133,39 @@ pub(crate) fn has_audio_input(body: &Map<String, Value>) -> bool {
                 .any(|message| array_contains_input_audio(message.get("content")))
         });
     responses_audio || chat_audio
+}
+
+/// 检查请求正文是否包含 OpenAI SIWC 不支持的输入项类型、内容模态或托管工具
+pub(crate) fn has_unsupported_input(body: &Map<String, Value>) -> bool {
+    if has_audio_input(body) || tools_array_has_unsupported_tool(body.get("tools")) {
+        return true;
+    }
+    let responses_unsupported = body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| !is_supported_input_item(item)));
+    let chat_unsupported = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| array_has_unsupported_content_part(message.get("content")))
+        });
+    responses_unsupported || chat_unsupported
+}
+
+/// 检查请求历史是否携带跨账号无法在 SIWC 上解密的 `encrypted_content`（如推理密文或 `cmp_*` compaction）
+pub(crate) fn has_encrypted_history(body: &Map<String, Value>) -> bool {
+    body.get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| !content.trim().is_empty())
+            })
+        })
 }
 
 /// 账号隔离会清除无归属的 conversation，须在此之前拒绝无法解析的引用

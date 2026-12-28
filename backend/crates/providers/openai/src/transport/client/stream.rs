@@ -147,8 +147,10 @@ impl CodexBackendClient {
                 self.borrows_privacy_targets()
                     .then_some(&mut projection.restore_privacy),
             )?;
-            if self.protocol == OpenAiUpstreamProtocol::Codex
-                && let Some(body) = projection.body.as_object_mut()
+            if matches!(
+                self.protocol,
+                OpenAiUpstreamProtocol::Codex | OpenAiUpstreamProtocol::Siwc
+            ) && let Some(body) = projection.body.as_object_mut()
             {
                 crate::compat::normalize_codex_outbound_input(
                     body,
@@ -405,7 +407,10 @@ impl CodexBackendClient {
         };
         // 出站插件接管完整帧，原生帧则在连接内历史匹配后再改写
         let mut prepare_input = |frame: &mut CodexResponsesRequest| {
-            if self.protocol == OpenAiUpstreamProtocol::Codex {
+            if matches!(
+                self.protocol,
+                OpenAiUpstreamProtocol::Codex | OpenAiUpstreamProtocol::Siwc
+            ) {
                 crate::compat::normalize_codex_outbound_input(
                     frame.body_mut(),
                     request.account_switched,

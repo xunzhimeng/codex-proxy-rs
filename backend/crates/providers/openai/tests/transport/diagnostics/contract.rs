@@ -486,3 +486,54 @@ fn account_failure_classification_uses_status_and_structured_evidence() {
         );
     }
 }
+
+#[test]
+fn subscription_sharing_unsupported_capability_is_replay_safe_failover() {
+    let cases = [
+        r#"{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","param":"input","message":"User subscription sharing currently supports only text, image, and file messages, item references, additional tools, compaction triggers and summaries, reasoning and timing items, Web Search calls, tool search calls and outputs, developer function and custom tool call items, and programmatic tool calling items. Remove unsupported input items or use an API key instead."}}"#,
+        r#"{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","param":"input","message":"User subscription sharing supports text, image, and file input. Remove unsupported content or use an API key instead."}}"#,
+        r#"{"error":{"type":"invalid_request_error","message":"User subscription sharing currently supports only text, image, and file messages."}}"#,
+        r#"{"error":{"type":"invalid_request_error","message":"User subscription sharing supports text, image, and file input."}}"#,
+    ];
+    for body in cases {
+        for (phase, safe) in [
+            (CodexUpstreamSendPhase::BeforePayload, true),
+            (CodexUpstreamSendPhase::AfterPayload, true),
+            (CodexUpstreamSendPhase::Ambiguous, false),
+        ] {
+            let failure = CodexUpstreamFailure::from_response(
+                reqwest::StatusCode::BAD_REQUEST,
+                body,
+                None,
+                &CodexUpstreamDiagnostics::default(),
+                None,
+                &[],
+                &[],
+                phase,
+            );
+            assert_eq!(
+                failure.category(),
+                CodexFailureCategory::SubscriptionSharingUnsupported,
+                "body={body}"
+            );
+            assert_eq!(failure.replay_is_safe(), safe, "body={body}");
+        }
+    }
+}
+
+#[test]
+fn subscription_sharing_usage_limit_matches_invalid_request_message_fallback() {
+    let body = r#"{"error":{"type":"invalid_request_error","code":null,"message":"The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead."}}"#;
+    let failure = CodexUpstreamFailure::from_response(
+        reqwest::StatusCode::BAD_REQUEST,
+        body,
+        None,
+        &CodexUpstreamDiagnostics::default(),
+        None,
+        &[],
+        &[],
+        CodexUpstreamSendPhase::AfterPayload,
+    );
+    assert_eq!(failure.category(), CodexFailureCategory::RateLimited);
+    assert!(failure.replay_is_safe());
+}

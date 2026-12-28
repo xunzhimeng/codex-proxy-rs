@@ -333,7 +333,12 @@ impl CodexBackendClient {
                 Some(&routing_hint),
             );
         }
-        append_passthrough_headers(&mut headers, &request.passthrough_headers, profile);
+        append_passthrough_headers(
+            &mut headers,
+            &request.passthrough_headers,
+            profile,
+            self.protocol == OpenAiUpstreamProtocol::Codex,
+        );
         Ok(headers)
     }
 
@@ -370,11 +375,14 @@ pub(super) fn append_passthrough_headers(
     headers: &mut HeaderMap,
     passthrough: &HeaderMap,
     profile: &CodexWireProfile,
+    strip_codex_affinity_headers: bool,
 ) {
     let fedramp_routing = headers.contains_key("x-openai-fedramp");
     for name in passthrough.keys() {
         // 透传画像与业务扩展头保留原始多值字节，账号及传输字段仍由网关生成
         if is_managed_model_header(name, fedramp_routing, profile)
+            || (strip_codex_affinity_headers
+                && crate::compat::is_codex_oauth_outbound_stripped_header(name.as_str()))
             || matches!(
                 name.as_str(),
                 "openai-beta"

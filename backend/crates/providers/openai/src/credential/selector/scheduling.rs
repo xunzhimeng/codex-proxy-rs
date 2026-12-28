@@ -43,7 +43,7 @@ use crate::credential::api_key::ApiKeyProtocol;
 use crate::credential::catalog::CatalogContent;
 use crate::credential::codec::{CodexRuntimeAuthentication, CodexRuntimeCredential};
 use crate::credential::eligibility::{
-    CandidateRequirements, CandidateRoute, CodexSelectionModel, NativeProtocol,
+    CandidateRequirements, CandidateRoute, CodexSelectionModel, NativeProtocol, SiwcEligibility,
     uses_model_allowlist,
 };
 use crate::credential::repository::CredentialRepositoryError;
@@ -148,7 +148,7 @@ pub(crate) struct GenerationConstraints<'a> {
     pub session_affinity: Option<&'a CodexSessionAffinity>,
     pub websocket_requirement: WebSocketRequirement,
     pub guardian: bool,
-    pub disallow_siwc: bool,
+    pub siwc_eligibility: SiwcEligibility<'a>,
     pub daybreak: Option<Daybreak>,
     pub pinned_account_override: Option<&'a ProviderAccountId>,
     pub require_oauth_only: bool,
@@ -169,8 +169,8 @@ struct CredentialSelectionInput<'a> {
     session_affinity_observation: Option<&'a CodexSessionAffinity>,
     /// Codex Guardian 自动审批请求；仅在配置独立额度时使用审批容量池
     guardian: bool,
-    /// 请求包含 SIWC 不支持的能力（例如 `input_audio`），选号时跳过 SIWC 账号
-    disallow_siwc: bool,
+    /// 请求对 SIWC 账号的资格约束（不支持的输入项/模态完全排除，密文历史仅允许原 SIWC 归属）
+    siwc_eligibility: SiwcEligibility<'a>,
     /// 文件归属钉住的账号覆盖；与请求自带 required/continuation 冲突时必须拒绝
     pinned_account_override: Option<&'a ProviderAccountId>,
     /// 仅允许选择 Codex OAuth 账号（例如服务端暂存视频桥接）
@@ -574,7 +574,7 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity_key,
             session_affinity_observation: None,
             guardian: false,
-            disallow_siwc: false,
+            siwc_eligibility: SiwcEligibility::Allowed,
             pinned_account_override: None,
             require_oauth_only: false,
             continuation_requested: true,
@@ -605,6 +605,12 @@ impl CodexCredentialSelector {
     ) {
         if account.authentication_kind() == CODEX_AUTHENTICATION_KIND_OAUTH {
             return (self.quota.scheduling_signals(account), None);
+        }
+        // SIWC 无法观测剩余额度且受订阅共享限额约束；Smart 调度下不给默认 50% 估值以免压过健康 OAuth
+        if account.authentication_kind() == crate::credential::SIWC {
+            let quota = (strategy == RotationStrategy::Smart)
+                .then(|| AccountQuotaSignals::new(None, Some(0)));
+            return (quota, None);
         }
         let Some(signal) = self
             .upstream_info
@@ -768,7 +774,7 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity_key,
             session_affinity_observation: constraints.session_affinity,
             guardian: constraints.guardian,
-            disallow_siwc: constraints.disallow_siwc,
+            siwc_eligibility: constraints.siwc_eligibility,
             pinned_account_override: constraints.pinned_account_override,
             require_oauth_only: constraints.require_oauth_only,
             continuation_requested: constraints.continuation_requested,
@@ -881,7 +887,7 @@ impl CodexCredentialSelector {
             session_affinity_key: request.session_affinity.map(CodexSessionAffinity::key),
             session_affinity_observation: request.session_affinity,
             guardian: false,
-            disallow_siwc: false,
+            siwc_eligibility: SiwcEligibility::Allowed,
             pinned_account_override: None,
             require_oauth_only: false,
             continuation_requested: true,
@@ -1253,7 +1259,7 @@ impl CodexCredentialSelector {
             native_protocol: request.native_protocol,
             websocket_requirement: request.websocket_requirement,
             guardian: request.guardian,
-            disallow_siwc: request.disallow_siwc,
+            siwc_eligibility: request.siwc_eligibility,
         };
         let mut waiting = CapacityWait::new(
             if prioritized {
@@ -1276,7 +1282,7 @@ impl CodexCredentialSelector {
                 if !diagnostic
                     && pinned_account.is_none()
                     && !request.require_oauth_only
-                    && !request.disallow_siwc
+                    && matches!(request.siwc_eligibility, SiwcEligibility::Allowed)
                     && root_binding_key.is_some()
                     && affinity_mode != AccountAffinity::Relaxed
                     && request.attempt.request_policy_context().is_none()
@@ -1720,6 +1726,32 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .and_then(|scope| scope.state.as_ref());
             let mut excluded = constraints.excluded_accounts(&candidates, session_exclusions);
+            if !diagnostic
+                && pinned_account.is_none()
+                && let SiwcEligibility::PreferNonSiwcUnlessOwner(explicit_owner) =
+                    request.siwc_eligibility
+            {
+                let verified_owner = explicit_owner.or(bound_account);
+                let now = SystemTime::now();
+                let has_available_non_siwc = candidates.iter().any(|candidate| {
+                    candidate.account.authentication_kind() != crate::credential::SIWC
+                        && !excluded.contains(candidate.account.id())
+                        && candidate
+                            .account
+                            .status_projection(now, candidate.signals.cooldown)
+                            .status
+                            == AccountStatus::Normal
+                });
+                for candidate in &candidates {
+                    if candidate.account.authentication_kind() != crate::credential::SIWC {
+                        continue;
+                    }
+                    let owned_by_this_siwc = verified_owner == Some(candidate.account.id());
+                    if !owned_by_this_siwc && (verified_owner.is_some() || has_available_non_siwc) {
+                        excluded.insert(candidate.account.id().clone());
+                    }
+                }
+            }
             let auth_failed = if !diagnostic
                 && !cache_preference
                 && pinned_account.is_none()

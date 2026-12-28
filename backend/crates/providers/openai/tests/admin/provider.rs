@@ -3733,3 +3733,160 @@ async fn plugin_401_writeback_skips_expiry_and_refresh_while_in_backoff() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(oauth_server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn initialized_provider_derives_conversation_anchor_from_affinity_headers_and_leading_guidance()
+ {
+    let account_id = "acct_initialized_anchor";
+    let store = Arc::new(MemoryAccountStore::default());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("at-initialized-anchor"),
+            verified_account: profile("chatgpt-initialized-anchor"),
+            next_refresh_at: Some(Utc::now() + chrono::Duration::minutes(30)),
+            enabled: true,
+        })
+        .await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(COMPLETED_SESSION_SSE),
+        )
+        .expect(6)
+        .mount(&server)
+        .await;
+    let mut config = valid_config();
+    config.config.api.base_url = server.uri();
+    let bundle = provider_openai::initialize(
+        config.config.clone(),
+        provider_ports_with(store, Arc::new(TestOAuthPending::default())),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .expect("initialized OpenAI provider");
+    let provider = bundle.core.clone();
+
+    let run_turn = |req_id: &str, body: Value, headers: Vec<(&str, &str)>| {
+        let provider = Arc::clone(&provider);
+        let req_id = req_id.to_owned();
+        let encoded_headers: Vec<Value> = headers
+            .into_iter()
+            .map(|(k, v)| json!([k, base64::engine::general_purpose::STANDARD.encode(v)]))
+            .collect();
+        async move {
+            let mut ctx = Map::from_iter([("use_websocket".to_owned(), json!(false))]);
+            if !encoded_headers.is_empty() {
+                ctx.insert(
+                    "opaque_request_headers".to_owned(),
+                    Value::Array(encoded_headers),
+                );
+            }
+            let payload = ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(ctx);
+            let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+            let mut stream = provider
+                .execute(
+                    initialized_provider_request(operation, account_id),
+                    initialized_attempt_context(&req_id, account_id),
+                )
+                .await
+                .expect("execute provider stream");
+            let mut conversation_id = None;
+            while let Some(event) = stream.next().await {
+                let event = event.expect("provider event");
+                if let Some(update) = event.session_update() {
+                    conversation_id = update
+                        .payload()
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+            }
+            conversation_id.expect("derived local_conversation_id")
+        }
+    };
+
+    // 1. x-session-id 派生稳定会话锚点且不出站透传
+    let sess_a = run_turn(
+        "req_anchor_sess_1",
+        json!({"model": "gpt-5.4", "input": [{"role": "user", "content": "turn 1"}]}),
+        vec![
+            ("x-session-id", "non-codex-sess-1"),
+            ("x-conversation-id", "non-codex-conv-1"),
+        ],
+    )
+    .await;
+    let sess_b = run_turn(
+        "req_anchor_sess_2",
+        json!({"model": "gpt-5.4", "input": [{"role": "user", "content": "turn 2"}]}),
+        vec![
+            ("x-session-id", "non-codex-sess-1"),
+            ("x-conversation-id", "non-codex-conv-1"),
+        ],
+    )
+    .await;
+    assert_eq!(sess_a, sess_b);
+
+    // 2. 仅传 x-conversation-id 同样派生稳定锚点，与 x-session-id 区分
+    let conv_a = run_turn(
+        "req_anchor_conv_1",
+        json!({"model": "gpt-5.4", "input": [{"role": "user", "content": "turn 1"}]}),
+        vec![("x-conversation-id", "non-codex-conv-only")],
+    )
+    .await;
+    assert_ne!(conv_a, sess_a);
+
+    // 3. 无 instructions/session/prompt_cache_key 的无状态请求按前导 developer/system 指令稳定哈希
+    let guidance_a1 = run_turn(
+        "req_anchor_guide_a1",
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "developer", "content": "System A"},
+                {"role": "user", "content": "Hello"}
+            ]
+        }),
+        vec![],
+    )
+    .await;
+    let guidance_a2 = run_turn(
+        "req_anchor_guide_a2",
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "developer", "content": "System A"},
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi"},
+                {"role": "user", "content": "Follow up"}
+            ]
+        }),
+        vec![],
+    )
+    .await;
+    let guidance_b = run_turn(
+        "req_anchor_guide_b",
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "developer", "content": "System B"},
+                {"role": "user", "content": "Hello"}
+            ]
+        }),
+        vec![],
+    )
+    .await;
+    assert_eq!(guidance_a1, guidance_a2);
+    assert_ne!(guidance_a1, guidance_b);
+
+    let received = server.received_requests().await.unwrap();
+    for req in received {
+        assert!(!req.headers.contains_key("x-session-id"));
+        assert!(!req.headers.contains_key("x-conversation-id"));
+    }
+}

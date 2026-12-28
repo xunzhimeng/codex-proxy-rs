@@ -125,6 +125,14 @@ fn account_score_failure_filter_should_reject_client_and_unknown_failures() {
             Some("previous_response_not_found"),
         ),
         sent_error(ProviderErrorKind::Unsupported, Some("unsupported")),
+        sent_error(
+            ProviderErrorKind::Unsupported,
+            Some("subscription_sharing_unsupported_capability"),
+        ),
+        sent_error(
+            ProviderErrorKind::QuotaExhausted,
+            Some("subscription_sharing_usage_limit_exceeded"),
+        ),
         sent_error(ProviderErrorKind::Unauthorized, Some("token_expired")),
         sent_error(ProviderErrorKind::QuotaExhausted, Some("quota_exhausted")),
         sent_error(ProviderErrorKind::RateLimited, Some("rate_limit_reached")),

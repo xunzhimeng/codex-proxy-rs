@@ -14,3 +14,9 @@ pub(crate) fn is_non_codex_request_header(name: &str) -> bool {
         // Codex 会话别名已提取到 canonical 上下文，不能原样透传出站或跨账号泄漏
         || matches!(name, "session_id" | "conversation_id" | "conversation-id")
 }
+
+/// 仅用于本机选号亲和与连接池锚点的非官方会话头：必须在 `credential/affinity.rs`
+/// 读取后再于 Codex OAuth 出站请求头阶段剥离，避免泄漏到 `chatgpt.com`
+pub(crate) fn is_codex_oauth_outbound_stripped_header(name: &str) -> bool {
+    matches!(name, "x-session-id" | "x-conversation-id")
+}

@@ -820,12 +820,16 @@ async fn cache_breakpoints_are_omitted_only_at_codex_oauth_input_boundaries() {
                 &oauth_input
             };
             assert_eq!(sent["input"].to_string(), expected.to_string());
-            for path in [
-                "/tools",
-                "/client_metadata/extension",
-                "/prompt_cache_options",
-            ] {
+            for path in ["/tools", "/client_metadata/extension"] {
                 assert_eq!(sent.pointer(path), original.pointer(path));
+            }
+            if api_key {
+                assert_eq!(
+                    sent.pointer("/prompt_cache_options"),
+                    original.pointer("/prompt_cache_options")
+                );
+            } else {
+                assert!(sent.pointer("/prompt_cache_options").is_none());
             }
         }
     }
@@ -11680,11 +11684,22 @@ async fn reasoning_effort_observation_follows_configuration_updates_across_conti
 
     for use_websocket in [false, true] {
         let store = Arc::new(MemoryAccountStore::default());
-        create_account(&store, "acct_provider_contract").await;
         let http = MockServer::start().await;
+        if use_websocket {
+            create_account(&store, "acct_provider_contract").await;
+        } else {
+            // Codex OAuth 出站强制 store=false；HTTP 持久化续接由 Responses API Key 账号验证
+            store
+                .seed_api_key(
+                    "acct_provider_contract",
+                    http.uri(),
+                    provider_openai::credential::ResponsesTransport::Http,
+                )
+                .await;
+        }
         let count = std::sync::atomic::AtomicUsize::new(0);
         Mock::given(method("POST"))
-            .and(path("/codex/responses"))
+            .and(path("/responses"))
             .respond_with(move |_: &wiremock::Request| {
                 let index = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ResponseTemplate::new(200)
@@ -11788,13 +11803,20 @@ async fn reasoning_effort_observation_follows_configuration_updates_across_conti
             );
             assert_eq!(observation.reasoning_effort.as_deref(), Some(expected));
             let binding = previous.as_ref().map(|previous| {
-                ContinuationBinding::Pinned(NativeContinuationPin::new(
-                    PreviousResponseId::new(previous),
-                    PreviousResponseId::new(previous),
-                    client_key.clone(),
-                    ProviderKind::new("openai").unwrap(),
-                    ProviderAccountId::new("acct_provider_contract").unwrap(),
-                ))
+                ContinuationBinding::Pinned(
+                    NativeContinuationPin::new(
+                        PreviousResponseId::new(previous),
+                        PreviousResponseId::new(previous),
+                        client_key.clone(),
+                        ProviderKind::new("openai").unwrap(),
+                        ProviderAccountId::new("acct_provider_contract").unwrap(),
+                    )
+                    .with_scope(if use_websocket {
+                        gateway_core::engine::continuation::NativeContinuationScope::ConnectionLocal
+                    } else {
+                        gateway_core::engine::continuation::NativeContinuationScope::Persisted
+                    }),
+                )
             });
             let context = AttemptContext::new(
                 RequestAttemptContext::new(

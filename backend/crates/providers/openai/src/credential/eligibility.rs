@@ -13,6 +13,18 @@ use super::catalog::CodexCredentialCatalogSnapshot;
 use super::types::CODEX_AUTHENTICATION_KIND_OAUTH;
 use crate::transport::protocol::responses::WebSocketRequirement;
 
+/// 请求对 SIWC 账号的路由资格约束
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiwcEligibility<'a> {
+    /// 允许正常选择 SIWC 账号
+    Allowed,
+    /// 请求携带密文历史（reasoning / compaction `cmp_*`）；仅允许已确权归属该 SIWC 账号的续接，
+    /// 未知归属时优先选择非 SIWC 账号（仅剩 SIWC 账号时仍保留兜底）
+    PreferNonSiwcUnlessOwner(Option<&'a ProviderAccountId>),
+    /// 请求包含 SIWC 不支持的输入项类型或内容模态，完全禁止选择 SIWC 账号
+    Disallowed,
+}
+
 /// 冻结请求条件与每轮重读的账号、目录分开，等待和重选不扩大授权范围
 pub(super) struct CandidateRequirements<'a> {
     pub(super) scope: Option<&'a FrozenAccountScope>,
@@ -22,7 +34,7 @@ pub(super) struct CandidateRequirements<'a> {
     pub(super) native_protocol: NativeProtocol,
     pub(super) websocket_requirement: WebSocketRequirement,
     pub(super) guardian: bool,
-    pub(super) disallow_siwc: bool,
+    pub(super) siwc_eligibility: SiwcEligibility<'a>,
 }
 
 pub(super) enum CandidateRoute {
@@ -71,7 +83,9 @@ impl CandidateRequirements<'_> {
         pinned_account: Option<&ProviderAccountId>,
     ) -> CandidateRoute {
         if account.authentication_kind() == super::SIWC
-            && (adapter.is_some() || self.guardian || self.disallow_siwc)
+            && (adapter.is_some()
+                || self.guardian
+                || matches!(self.siwc_eligibility, SiwcEligibility::Disallowed))
         {
             return CandidateRoute::Rejected;
         }
@@ -116,7 +130,10 @@ impl CandidateRequirements<'_> {
             && match self.websocket_requirement {
                 WebSocketRequirement::Optional => false,
                 WebSocketRequirement::WithoutStorage => {
-                    account.authentication_kind() == super::SIWC
+                    matches!(
+                        account.authentication_kind(),
+                        super::SIWC | super::CODEX_AUTHENTICATION_KIND_OAUTH
+                    )
                 }
                 WebSocketRequirement::Required => true,
             };

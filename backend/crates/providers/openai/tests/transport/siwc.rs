@@ -108,3 +108,140 @@ fn siwc_only_resumes_output_limit_with_an_id() {
         assert_eq!(wire::output_limit_id(&event), expected);
     }
 }
+
+#[test]
+fn siwc_input_allowlist_accepts_official_items_and_rejects_unsupported_items_and_modalities() {
+    let supported = json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"role": "system", "content": "be helpful"},
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_file", "file_id": "file_123"}
+            ]},
+            {"type": "item_reference", "id": "msg_1"},
+            {"id": "msg_2"},
+            {"type": "additional_tools", "role": "developer", "tools": []},
+            {"type": "configuration_update", "reasoning": {"effort": "high"}},
+            {"type": "compaction_trigger"},
+            {"type": "compaction", "id": "cmp_1", "encrypted_content": "cipher"},
+            {"type": "compaction_summary", "encrypted_content": "cipher"},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "cipher"},
+            {"type": "timing", "duration_ms": 12},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+            {"type": "tool_search_call", "call_id": "ts_1", "arguments": "{}"},
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": []},
+            {"type": "function_call", "call_id": "fc_1", "name": "echo", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "fc_1", "output": [
+                {"type": "input_text", "text": "ok"}
+            ]},
+            {"type": "custom_tool_call", "call_id": "ct_1", "name": "patch", "input": ""},
+            {"type": "custom_tool_call_output", "call_id": "ct_1", "output": "done"},
+            {"type": "programmatic_tool_call", "call_id": "pt_1"},
+            {"type": "programmatic_tool_call_output", "call_id": "pt_1", "output": "ok"}
+        ]
+    });
+    assert!(!wire::has_unsupported_input(supported.as_object().unwrap()));
+
+    for unsupported_item in [
+        json!({"type": "agent_message", "id": "am_1", "content": [{"type": "output_text", "text": "hi"}]}),
+        json!({"type": "local_shell_call", "call_id": "ls_1", "action": {"type": "exec", "command": ["ls"]}}),
+        json!({"type": "shell_call", "call_id": "sh_1"}),
+        json!({"type": "apply_patch_call", "call_id": "ap_1"}),
+        json!({"type": "computer_call", "call_id": "cc_1"}),
+        json!({"type": "mcp_call", "id": "mcp_1", "name": "lookup"}),
+        json!({"type": "image_generation_call", "id": "ig_1"}),
+        json!({"type": "code_interpreter_call", "id": "ci_1"}),
+        json!({"type": "file_search_call", "id": "fs_1"}),
+        json!({"type": "ghost_snapshot", "id": "gs_1"}),
+        json!({"type": "message", "role": "user", "content": [{"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="}]}),
+        json!({"role": "user", "content": [{"type": "input_video", "video_url": "https://example.com/a.mp4"}]}),
+        json!({"type": "function_call_output", "call_id": "fc_1", "output": [{"type": "computer_screenshot"}]}),
+    ] {
+        let body = json!({"model": "gpt-6.3-astra", "input": [unsupported_item]});
+        assert!(
+            wire::has_unsupported_input(body.as_object().unwrap()),
+            "expected unsupported SIWC input: {body}"
+        );
+    }
+
+    let chat_video = json!({
+        "model": "gpt-6.3-astra",
+        "messages": [{"role": "user", "content": [{"type": "input_video", "video_url": "https://example.com/a.mp4"}]}]
+    });
+    assert!(wire::has_unsupported_input(chat_video.as_object().unwrap()));
+
+    let supported_tools = json!({
+        "model": "gpt-6.3-astra",
+        "tools": [
+            {"type": "function", "name": "echo", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "patch"},
+            {"type": "web_search"},
+            {"type": "web_search_preview"},
+            {"type": "tool_search"}
+        ],
+        "input": [{"role": "user", "content": "hi"}]
+    });
+    assert!(!wire::has_unsupported_input(
+        supported_tools.as_object().unwrap()
+    ));
+
+    for unsupported_tool in [
+        "image_generation",
+        "local_shell",
+        "shell",
+        "apply_patch",
+        "mcp",
+        "code_interpreter",
+        "file_search",
+        "computer_use_preview",
+        "computer",
+    ] {
+        let top_level = json!({
+            "model": "gpt-6.3-astra",
+            "tools": [{"type": unsupported_tool}],
+            "input": [{"role": "user", "content": "hi"}]
+        });
+        assert!(
+            wire::has_unsupported_input(top_level.as_object().unwrap()),
+            "expected top-level tool {unsupported_tool} rejected for SIWC"
+        );
+        let nested_additional = json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [{"type": unsupported_tool}]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(
+            wire::has_unsupported_input(nested_additional.as_object().unwrap()),
+            "expected additional_tools tool {unsupported_tool} rejected for SIWC"
+        );
+    }
+}
+
+#[test]
+fn siwc_detects_encrypted_history_for_reasoning_and_compaction_items() {
+    let plain = json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "reasoning", "summary": [], "encrypted_content": "   "}
+        ]
+    });
+    assert!(!wire::has_encrypted_history(plain.as_object().unwrap()));
+
+    for item in [
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "WkhGcipher"}),
+        json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "WkhGcompaction"}),
+        json!({"type": "compaction_summary", "encrypted_content": "WkhGsummary"}),
+        json!({"type": "context_compaction", "encrypted_content": "WkhGctx"}),
+    ] {
+        let body = json!({"model": "gpt-6.3-astra", "input": [item]});
+        assert!(
+            wire::has_encrypted_history(body.as_object().unwrap()),
+            "expected encrypted history detection for {body}"
+        );
+    }
+}

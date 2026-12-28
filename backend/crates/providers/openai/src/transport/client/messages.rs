@@ -36,6 +36,7 @@ impl CodexBackendClient {
             &mut headers,
             passthrough_headers,
             &profile,
+            false,
         );
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(

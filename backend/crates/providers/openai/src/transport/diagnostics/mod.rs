@@ -26,6 +26,8 @@ pub enum CodexUpstreamSendPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexFailureCategory {
     ModelUnsupported,
+    /// SIWC 订阅共享上游拒绝当前请求能力，可安全排除该账号并切到其他可用账号
+    SubscriptionSharingUnsupported,
     CredentialExpired,
     IdentityVerificationRequired,
     Banned,
@@ -215,6 +217,7 @@ impl CodexUpstreamFailure {
                 || matches!(
                     self.category,
                     CodexFailureCategory::ModelUnsupported
+                        | CodexFailureCategory::SubscriptionSharingUnsupported
                         | CodexFailureCategory::CredentialExpired
                         | CodexFailureCategory::IdentityVerificationRequired
                         | CodexFailureCategory::Banned
@@ -231,6 +234,13 @@ impl CodexUpstreamFailure {
         self.code
             .as_deref()
             .is_some_and(is_subscription_sharing_limit)
+            || self
+                .client_error_type
+                .as_deref()
+                .is_some_and(is_subscription_sharing_limit)
+            || self.client_message.as_deref().is_some_and(|message| {
+                is_subscription_sharing_limit_message(&message.to_ascii_lowercase())
+            })
     }
 
     pub(crate) fn upstream_code(&self) -> Option<&str> {
@@ -241,6 +251,18 @@ impl CodexUpstreamFailure {
 fn is_subscription_sharing_limit(code: &str) -> bool {
     code.trim()
         .eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
+}
+
+fn is_subscription_sharing_limit_message(message: &str) -> bool {
+    message.contains("subscription sharing usage limit")
+}
+
+fn is_subscription_sharing_unsupported(code: &str, error_type: &str, message: &str) -> bool {
+    code == "subscription_sharing_unsupported_capability"
+        || error_type == "subscription_sharing_unsupported_capability"
+        || message.contains("user subscription sharing currently supports only")
+        || message.contains("user subscription sharing supports text, image, and file input")
+        || message.contains("subscription sharing does not support")
 }
 
 struct ParsedUpstreamError {
@@ -468,8 +490,14 @@ fn classify_upstream_failure(
         return CodexFailureCategory::FlexUnavailable;
     }
     // 应用限额也会返回此码，具体作用域由知道账号身份的 Provider 判定
-    if is_subscription_sharing_limit(&code) {
+    if is_subscription_sharing_limit(&code)
+        || is_subscription_sharing_limit(&error_type)
+        || is_subscription_sharing_limit_message(&message)
+    {
         return CodexFailureCategory::RateLimited;
+    }
+    if is_subscription_sharing_unsupported(&code, &error_type, &message) {
+        return CodexFailureCategory::SubscriptionSharingUnsupported;
     }
     if code == "turn_rate_limit_exceeded" {
         return CodexFailureCategory::TurnRateLimited;

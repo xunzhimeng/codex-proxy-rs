@@ -366,6 +366,24 @@ pub(crate) fn derive_conversation_anchor(
                     .prompt_cache_key()
                     .map(|value| ("prompt-cache", value.to_owned()))
             })
+            .or_else(|| {
+                ["x-session-id", "x-conversation-id"]
+                    .into_iter()
+                    .find_map(|header| {
+                        request
+                            .passthrough_headers
+                            .get_all(header)
+                            .iter()
+                            .find_map(|value| {
+                                value
+                                    .to_str()
+                                    .ok()
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .map(|value| (header, value.to_owned()))
+                            })
+                    })
+            })
             .or_else(|| derive_stable_conversation_key(request).map(|value| ("request", value)))
     })
 }
@@ -401,6 +419,10 @@ fn derive_stable_conversation_key(request: &CodexResponsesRequest) -> Option<Str
         .chars()
         .take(2_000)
         .collect::<String>();
+    let leading_guidance = leading_guidance_text(request.input())
+        .chars()
+        .take(2_000)
+        .collect::<String>();
     let first_user_text = first_user_text(request.input());
     let normalized = normalize_conversation_anchor_text(&first_user_text);
     let first_user_text = if normalized.is_empty() {
@@ -408,7 +430,7 @@ fn derive_stable_conversation_key(request: &CodexResponsesRequest) -> Option<Str
     } else {
         normalized
     };
-    if instructions.is_empty() && first_user_text.is_empty() {
+    if instructions.is_empty() && leading_guidance.is_empty() && first_user_text.is_empty() {
         return None;
     }
 
@@ -416,6 +438,10 @@ fn derive_stable_conversation_key(request: &CodexResponsesRequest) -> Option<Str
     hasher.update(request.model().as_bytes());
     hasher.update(b"\0");
     hasher.update(instructions.as_bytes());
+    if !leading_guidance.is_empty() {
+        hasher.update(b"\0guidance\0");
+        hasher.update(leading_guidance.as_bytes());
+    }
     hasher.update(b"\0");
     hasher.update(first_user_text.as_bytes());
     let digest = hex::encode(hasher.finalize());
@@ -427,6 +453,22 @@ fn derive_stable_conversation_key(request: &CodexResponsesRequest) -> Option<Str
         &digest[16..20],
         &digest[20..32]
     ))
+}
+
+fn leading_guidance_text(input: &[Value]) -> String {
+    let mut text = String::new();
+    for item in input {
+        if !matches!(
+            item.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) {
+            break;
+        }
+        for part in message_text_parts(item) {
+            text.push_str(part);
+        }
+    }
+    text
 }
 
 fn first_user_text(input: &[Value]) -> String {

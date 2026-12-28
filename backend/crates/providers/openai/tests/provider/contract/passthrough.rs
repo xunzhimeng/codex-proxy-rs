@@ -170,15 +170,37 @@ async fn request_country_follows_the_selected_account_across_transports() {
 }
 
 #[tokio::test]
-async fn codex_oauth_keeps_explicit_context_options() {
+async fn codex_oauth_strips_unsupported_context_options_while_api_key_preserves_them() {
     let body = json!({
-        "model": "gpt-5.4", "input": "hello",
-        "truncation": "auto", "stop_sequences": ["end"],
-        "prompt_cache_options": {"future_option": true}
+        "model": "gpt-5.4",
+        "input": "hello",
+        "truncation": "auto",
+        "stop_sequences": ["end"],
+        "stop": ["halt"],
+        "prompt_cache_options": {"future_option": true},
+        "max_tool_calls": 4,
+        "top_logprobs": 2,
+        "logprobs": true,
+        "background": true,
+        "conversation": "conv_client_123"
     });
-    let sent = capture_downstream_request(body.clone(), false, false, false).await;
+    let oauth_sent = capture_downstream_request(body.clone(), false, false, false).await;
+    for key in [
+        "truncation",
+        "stop_sequences",
+        "stop",
+        "prompt_cache_options",
+        "max_tool_calls",
+        "top_logprobs",
+        "logprobs",
+        "background",
+        "conversation",
+    ] {
+        assert!(oauth_sent.get(key).is_none(), "oauth leaked {key}");
+    }
+    let api_key_sent = capture_downstream_request(body.clone(), true, false, false).await;
     for key in ["truncation", "stop_sequences", "prompt_cache_options"] {
-        assert_eq!(sent[key], body[key]);
+        assert_eq!(api_key_sent[key], body[key], "api key dropped {key}");
     }
 }
 
@@ -277,10 +299,8 @@ async fn responses_preserve_affinity_headers_without_synthesizing_codex_identity
             context,
         )
         .await;
-        assert_eq!(sent.headers["x-conversation-id"], "conversation");
-        if empty_session {
-            assert_eq!(sent.headers["x-session-id"], "session");
-        }
+        assert!(!sent.headers.contains_key("x-conversation-id"));
+        assert!(!sent.headers.contains_key("x-session-id"));
         assert!(
             sent.headers
                 .get("session-id")
@@ -370,9 +390,9 @@ async fn independent_endpoints_send_opaque_headers_without_client_identity() {
                 .headers
                 .contains_key("x-openai-account-routing-override")
         );
+        assert!(!sent.headers.contains_key("x-session-id"));
+        assert!(!sent.headers.contains_key("x-conversation-id"));
         for (name, expected) in [
-            ("x-session-id", "external-session"),
-            ("x-conversation-id", "external-conversation"),
             ("x-openai-fedramp", "true"),
             ("traceparent", "client-trace"),
             ("tracestate", "vendor=client"),
@@ -611,6 +631,7 @@ async fn responses_service_tiers_reach_each_upstream_on_both_transports() {
         None,
         Some(Value::Null),
         Some(json!("auto")),
+        Some(json!("scale")),
         Some(json!("default")),
         Some(json!("priority")),
         Some(json!("flex")),
@@ -622,10 +643,19 @@ async fn responses_service_tiers_reach_each_upstream_on_both_transports() {
                     body["service_tier"] = tier.clone();
                 }
                 let sent = capture_downstream_request(body, api_key, websocket, false).await;
+                let expected = if !api_key
+                    && matches!(
+                        tier.as_ref().and_then(Value::as_str),
+                        Some("auto" | "scale")
+                    ) {
+                    None
+                } else {
+                    tier.as_ref()
+                };
                 assert_eq!(
                     sent.get("service_tier"),
-                    tier.as_ref(),
-                    "api_key={api_key}, websocket={websocket}"
+                    expected,
+                    "api_key={api_key}, websocket={websocket}, tier={tier:?}"
                 );
             }
         }
@@ -694,4 +724,281 @@ async fn automatic_recovery_uses_the_lowest_advertised_effort_only() {
             Value::Null
         );
     }
+}
+
+#[tokio::test]
+async fn codex_oauth_forces_store_false_while_api_key_preserves_explicit_store() {
+    for explicit in [json!(true), Value::Null] {
+        for websocket in [false, true] {
+            let oauth_sent = capture_downstream_request(
+                json!({"model": "gpt-5.4", "input": "hello", "store": explicit}),
+                false,
+                websocket,
+                false,
+            )
+            .await;
+            assert_eq!(
+                oauth_sent.get("store"),
+                Some(&json!(false)),
+                "oauth websocket={websocket} explicit={explicit}"
+            );
+        }
+    }
+    let api_key_sent = capture_downstream_request(
+        json!({"model": "gpt-5.4", "input": "hello", "store": true}),
+        true,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(api_key_sent.get("store"), Some(&json!(true)));
+}
+
+#[tokio::test]
+async fn codex_oauth_normalizes_non_codex_tools_reasoning_shorthand_and_legacy_instructions() {
+    let capture_for_model = |body: Value, model: &'static str, lite: bool| async move {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_provider_contract").await;
+        let http = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&http)
+            .await;
+        let provider = provider_with_base_url(&store, http.uri());
+        let generate = GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(Map::from_iter([
+                    ("use_websocket".to_owned(), json!(false)),
+                    (
+                        "responses_lite".to_owned(),
+                        json!(if lite { "true" } else { "false" }),
+                    ),
+                ])),
+        );
+        let mut stream = provider
+            .execute(
+                planned_request_for_model("openai", Operation::Generate(generate), model),
+                context("req_legacy_compat", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        let requests = http.received_requests().await.unwrap();
+        captured_request_body(&requests[0])
+    };
+
+    let body = json!({
+        "model": "gpt-5-codex",
+        "store": true,
+        "reasoning_effort": "high",
+        "service_tier": "auto",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Search docs",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            },
+            {
+                "type": "custom",
+                "custom": {
+                    "name": "apply_diff",
+                    "description": null,
+                    "format": {"type": "text"}
+                }
+            }
+        ],
+        "tool_choice": {
+            "type": "function",
+            "function": {"name": "lookup"}
+        },
+        "input": [
+            {"id": "item_shorthand", "role": "system", "content": "Act concisely."},
+            {"type": "reasoning", "id": "rs_turn1", "summary": [{"type": "summary_text", "text": "thought"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "summary only"}]},
+            {"type": "reasoning", "id": "rs_enc", "status": "completed", "summary": [], "encrypted_content": "cipher-1"},
+            {"role": "user", "content": "Hello"}
+        ]
+    });
+    let sent = capture_for_model(body, "gpt-5-codex", false).await;
+    assert_eq!(sent.get("store"), Some(&json!(false)));
+    assert_eq!(
+        sent.get("instructions"),
+        Some(&json!("You are a helpful coding assistant."))
+    );
+    assert!(sent.get("reasoning_effort").is_none());
+    assert_eq!(sent.get("reasoning"), Some(&json!({"effort": "high"})));
+    assert_eq!(
+        sent.get("include"),
+        Some(&json!(["reasoning.encrypted_content"]))
+    );
+    assert!(sent.get("service_tier").is_none());
+    assert_eq!(
+        sent["tools"],
+        json!([
+            {
+                "type": "function",
+                "name": "lookup",
+                "description": "Search docs",
+                "parameters": {"type": "object", "properties": {}}
+            },
+            {
+                "type": "custom",
+                "name": "apply_diff",
+                "format": {"type": "text"}
+            }
+        ])
+    );
+    assert_eq!(
+        sent["tool_choice"],
+        json!({"type": "function", "name": "lookup"})
+    );
+    assert_eq!(
+        sent["input"],
+        json!([
+            {"role": "developer", "content": "Act concisely."},
+            {"type": "reasoning", "id": "rs_enc", "summary": [], "encrypted_content": "cipher-1"},
+            {"role": "user", "content": "Hello"}
+        ])
+    );
+
+    // 旧版 codex 模型传入空白 instructions 同样回退为最小非空指令，非空显式指令原样保留
+    let legacy_blank = capture_for_model(
+        json!({"model": "gpt-5-codex", "instructions": "   ", "input": "hello"}),
+        "gpt-5-codex",
+        false,
+    )
+    .await;
+    assert_eq!(
+        legacy_blank.get("instructions"),
+        Some(&json!("You are a helpful coding assistant."))
+    );
+
+    let legacy_explicit = capture_for_model(
+        json!({"model": "gpt-5-codex", "instructions": "Stay terse.", "input": "hello"}),
+        "gpt-5-codex",
+        false,
+    )
+    .await;
+    assert_eq!(
+        legacy_explicit.get("instructions"),
+        Some(&json!("Stay terse."))
+    );
+
+    // 现代 GPT-6.x 与 Responses Lite 保持不主动注入 instructions
+    let modern = capture_for_model(
+        json!({"model": "gpt-6.3-astra", "input": "hello"}),
+        "gpt-6.3-astra",
+        false,
+    )
+    .await;
+    assert!(modern.get("instructions").is_none());
+
+    let legacy_lite = capture_for_model(
+        json!({"model": "gpt-5-codex", "input": "hello"}),
+        "gpt-5-codex",
+        true,
+    )
+    .await;
+    assert!(legacy_lite.get("instructions").is_none());
+}
+
+#[tokio::test]
+async fn codex_oauth_affinity_headers_pool_websocket_without_leaking_outbound() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut received_headers = None;
+        let mut websocket =
+            crate::transport::accept_codex_test_websocket_with(socket, |request, _| {
+                received_headers = Some(request.headers().clone());
+            })
+            .await;
+        for index in 0..2 {
+            let message = websocket.next().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(frame["type"], "response.create");
+            websocket
+                .send(Message::Text(
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": format!("resp_pool_{index}"),
+                            "model": "gpt-5.4",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        }
+        received_headers.unwrap()
+    });
+    let provider = provider_with_base_url(&store, base_url);
+    for turn in 0..2 {
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            json!({
+                "model": "gpt-5.4",
+                "input": [{"role": "user", "content": format!("turn {turn}")}]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([
+            ("use_websocket".to_owned(), json!(true)),
+            (
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-session-id", STANDARD.encode("non-codex-sess-1")],
+                    ["x-conversation-id", STANDARD.encode("non-codex-conv-1")]
+                ]),
+            ),
+        ]));
+        let generate = GenerateRequest::from_protocol_payload(payload).with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".to_owned(), json!("acct_provider_contract")),
+                    ("conversation_id".to_owned(), json!("ws-pool-session-1")),
+                    ("continuation_scope".to_owned(), json!("connection_local")),
+                ]),
+            )
+            .unwrap(),
+        );
+        let mut stream = Arc::clone(&provider)
+            .execute(
+                planned_request("openai", Operation::Generate(generate)),
+                context(&format!("req_ws_pool_{turn}"), CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let headers = timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!headers.contains_key("x-session-id"));
+    assert!(!headers.contains_key("x-conversation-id"));
 }

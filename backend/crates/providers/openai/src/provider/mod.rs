@@ -899,6 +899,7 @@ impl Provider for CodexProvider {
             continuation_requested,
             turn_state_field_present,
             turn_state_verified_owner,
+            previous_session_owner,
             client_tier,
         ) = preselection.map_or_else(
             || {
@@ -915,6 +916,7 @@ impl Provider for CodexProvider {
                     ws,
                     continuation,
                     false,
+                    None,
                     None,
                     crate::credential::parse_client_tier(&headers),
                 )
@@ -957,6 +959,12 @@ impl Provider for CodexProvider {
                 let continuation = prepared.continuation_requested
                     || prepared.upstream.previous_response_id().is_some()
                     || context.continuation_attempt() != ContinuationAttempt::None;
+                let previous_session_owner = prepared
+                    .previous_session
+                    .as_ref()
+                    .and_then(|state| {
+                        gateway_core::account::ProviderAccountId::new(state.account_id.clone()).ok()
+                    });
                 let client_tier =
                     crate::credential::parse_client_tier(&prepared.upstream.passthrough_headers);
                 (
@@ -966,6 +974,7 @@ impl Provider for CodexProvider {
                     continuation,
                     turn_state_field_present,
                     turn_state_verified_owner,
+                    previous_session_owner,
                     client_tier,
                 )
             },
@@ -1002,8 +1011,30 @@ impl Provider for CodexProvider {
             .as_ref()
             .or(cache_preference.as_ref())
             .or(protocol_affinity.as_ref());
-        let disallow_siwc = !adapted
-            && crate::transport::siwc::has_audio_input(generate.protocol_payload().body());
+        let verified_history_owner = context
+            .continuation()
+            .and_then(ContinuationBinding::pinned)
+            .filter(|owner| owner.provider().as_str() == PROVIDER_NAME)
+            .map(|owner| owner.account())
+            .or_else(|| {
+                context
+                    .account_state_owner()
+                    .filter(|owner| owner.provider().as_str() == PROVIDER_NAME)
+                    .map(|owner| owner.account())
+            })
+            .or(previous_session_owner.as_ref())
+            .or(turn_state_verified_owner.as_ref());
+        let siwc_eligibility = if adapted {
+            crate::credential::SiwcEligibility::Allowed
+        } else if crate::transport::siwc::has_unsupported_input(generate.protocol_payload().body())
+        {
+            crate::credential::SiwcEligibility::Disallowed
+        } else if crate::transport::siwc::has_encrypted_history(generate.protocol_payload().body())
+        {
+            crate::credential::SiwcEligibility::PreferNonSiwcUnlessOwner(verified_history_owner)
+        } else {
+            crate::credential::SiwcEligibility::Allowed
+        };
         let selection_started_at = Instant::now();
         let selection = async {
             self.selector
@@ -1020,7 +1051,7 @@ impl Provider for CodexProvider {
                         session_affinity: account_affinity,
                         websocket_requirement,
                         guardian,
-                        disallow_siwc,
+                        siwc_eligibility,
                         daybreak: generate.daybreak(),
                         pinned_account_override: pinned_file_account.as_ref(),
                         require_oauth_only: require_oauth_for_video,

@@ -919,7 +919,7 @@ async fn inbound_conversation_id_headers_are_filtered_and_do_not_leak_across_acc
     for req in [&req_a, &req_b] {
         assert!(!req.headers.contains_key("conversation_id"));
         assert!(!req.headers.contains_key("conversation-id"));
-        assert_eq!(req.headers["x-conversation-id"], "keep-extension-conv");
+        assert!(!req.headers.contains_key("x-conversation-id"));
         let serialized_headers = format!("{:?}", req.headers);
         assert!(!serialized_headers.contains(RAW_CONV_UNDERSCORE));
         assert!(!serialized_headers.contains(RAW_CONV_HYPHEN));

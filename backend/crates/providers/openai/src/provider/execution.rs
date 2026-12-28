@@ -322,9 +322,12 @@ impl CodexProvider {
                 upstream_request.body_mut().shift_remove("service_tier");
             }
             let responses_lite = upstream_request.responses_lite.as_deref() == Some("true");
+            let auto_include_encrypted_reasoning =
+                history_protocol == HistoryProtocol::Responses && upstream_request.generate();
             crate::compat::normalize_selected_codex_downstream_body(
                 upstream_request.body_mut(),
                 responses_lite,
+                auto_include_encrypted_reasoning,
                 &middleware_headers,
                 context.request_id().as_str(),
             );
@@ -333,6 +336,8 @@ impl CodexProvider {
                 location,
                 &context.openai_request_settings().request_country,
             );
+        } else if siwc {
+            crate::compat::normalize_siwc_downstream_body(upstream_request.body_mut());
         }
         align_structured_location_fields(upstream_request.body_mut(), location);
         let video_read_plan =

@@ -227,7 +227,7 @@ fn encoder_should_convert_system_messages_to_developer_without_changing_content(
                     "content": [{"type": "input_text", "text": "Say hello."}]
                 },
                 {"type": "message", "role": "developer", "content": "Existing guidance."},
-                {"role": "system", "content": "Shorthand message."},
+                {"role": "developer", "content": "Shorthand message."},
                 {"type": "computer_screenshot", "role": "system"},
                 "opaque-item"
             ],
@@ -357,4 +357,31 @@ fn encode_downstream_request(body: Value) -> CodexResponsesRequest {
         None,
     )
     .expect("encode downstream request")
+}
+
+#[test]
+fn encoder_migrates_flat_reasoning_effort_without_overwriting_nested_effort() {
+    let migrated = encode_downstream_request(json!({
+        "model": "gpt-test",
+        "reasoning_effort": "high",
+        "input": [{"role": "system", "content": "Be brief."}]
+    }));
+    assert!(migrated.body().get("reasoning_effort").is_none());
+    assert_eq!(migrated.body()["reasoning"], json!({"effort": "high"}));
+    assert_eq!(
+        migrated.body()["input"],
+        json!([{"role": "developer", "content": "Be brief."}])
+    );
+
+    let preserved = encode_downstream_request(json!({
+        "model": "gpt-test",
+        "reasoning_effort": "low",
+        "reasoning": {"effort": "xhigh", "summary": "auto"},
+        "input": "hi"
+    }));
+    assert!(preserved.body().get("reasoning_effort").is_none());
+    assert_eq!(
+        preserved.body()["reasoning"],
+        json!({"effort": "xhigh", "summary": "auto"})
+    );
 }

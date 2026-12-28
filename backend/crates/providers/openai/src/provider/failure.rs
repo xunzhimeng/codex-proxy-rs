@@ -190,9 +190,10 @@ pub(super) fn with_atomic_failure_events(
     events: Vec<ProviderEvent>,
     context: &AttemptContext,
 ) -> ProviderError {
-    if error.kind() == ProviderErrorKind::InvalidRequest
-        && error.upstream_status() == Some(400)
-        && error.retry_is_prohibited()
+    let client_reject_400 = error.upstream_status() == Some(400)
+        && ((error.kind() == ProviderErrorKind::InvalidRequest && error.retry_is_prohibited())
+            || error.kind() == ProviderErrorKind::Unsupported);
+    if client_reject_400
         && context.client_transport() == gateway_core::engine::execution::ClientTransport::HttpSse
         && context.endpoint() == gateway_protocol::openai::RESPONSES_PATH
         && let [event] = events.as_slice()
@@ -1839,9 +1840,16 @@ pub(super) fn map_upstream_failure(
     account: Option<&ProviderAccount>,
 ) -> MappedProviderFailure {
     let category = failure.category();
+    let is_siwc =
+        account.is_some_and(|account| account.authentication_kind() == crate::credential::SIWC);
     // 同一 SIWC 账号的不同模型可以独立触顶，不能据此停用整个账号
-    let model_quota = failure.subscription_sharing_limited()
-        && account.is_some_and(|account| account.authentication_kind() == crate::credential::SIWC);
+    let model_quota = failure.subscription_sharing_limited() && is_siwc;
+    // SIWC 账号无法解密来自其他账号的密文推理/compaction；首帧前允许排除该 SIWC 账号切到 OAuth 重放
+    let siwc_invalid_encrypted_content = is_siwc
+        && failure.upstream_code().is_some_and(|code| {
+            code.trim()
+                .eq_ignore_ascii_case("invalid_encrypted_content")
+        });
     let cyber_policy_failure = failure
         .status
         .is_some_and(|status| status.is_client_error())
@@ -1860,7 +1868,8 @@ pub(super) fn map_upstream_failure(
     if category == CodexFailureCategory::ModelUnsupported {
         error = error.with_account_model_unsupported();
     }
-    let replay_safe = failure.replay_is_safe() || cyber_policy_failure;
+    let replay_safe =
+        failure.replay_is_safe() || cyber_policy_failure || siwc_invalid_encrypted_content;
     // WS opening 的 426 是明确的传输切换信号；普通拒绝不能仅凭 NotSent 触发换号
     let upgrade_required = failure.send_phase == CodexUpstreamSendPhase::BeforePayload
         && failure.status == Some(reqwest::StatusCode::UPGRADE_REQUIRED);
@@ -2022,6 +2031,10 @@ fn upstream_failure_summary(
         CodexFailureCategory::ModelUnsupported => {
             (ProviderErrorKind::Unsupported, "上游账号不支持此模型")
         }
+        CodexFailureCategory::SubscriptionSharingUnsupported => (
+            ProviderErrorKind::Unsupported,
+            "SIWC 上游不支持当前请求能力",
+        ),
         CodexFailureCategory::CredentialExpired => {
             (ProviderErrorKind::Unauthorized, "上游账号凭据无效")
         }
@@ -2119,6 +2132,7 @@ fn account_failure(failure: &CodexUpstreamFailure) -> Option<CodexAccountFailure
             Some(CodexAccountFailure::CloudflarePathBlocked)
         }
         CodexFailureCategory::ModelUnsupported
+        | CodexFailureCategory::SubscriptionSharingUnsupported
         | CodexFailureCategory::TurnRateLimited
         | CodexFailureCategory::ToolRateLimited
         | CodexFailureCategory::InvalidRequest

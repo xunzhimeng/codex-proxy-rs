@@ -50,14 +50,17 @@ const BUSINESS_EXTENSION_HEADERS: &[(&str, &str)] = &[
     ("Accept-Language", "zh-CN"),
     ("x-codex-exclude", "tools"),
     ("x-codex-exclude-stream-fields", "delta.sequence_number"),
-    ("x-session-id", "external-session"),
-    ("x-conversation-id", "external-conversation"),
     ("x-openai-fedramp", "true"),
     ("x-grok-turn-idx", "7"),
     ("X-Grok-Model-Override", "synthetic-model"),
     ("x-grok-session-id", "synthetic-grok-session"),
     ("X-XAI-Token-Auth", "synthetic-token-auth"),
     ("x-xai-future-field", "future"),
+];
+
+const CODEX_OAUTH_STRIPPED_AFFINITY_HEADERS: &[(&str, &str)] = &[
+    ("x-session-id", "external-session"),
+    ("x-conversation-id", "external-conversation"),
 ];
 
 fn request_with_opaque_headers(
@@ -146,6 +149,7 @@ fn request_with_opaque_headers(
                 .iter()
                 .chain(DOWNSTREAM_CLIENT_HEADERS)
                 .chain(BUSINESS_EXTENSION_HEADERS)
+                .chain(CODEX_OAUTH_STRIPPED_AFFINITY_HEADERS)
                 .map(|(name, value)| json!([name, STANDARD.encode(value.as_bytes())])),
         );
     let payload = ProtocolPayload::json_object(
@@ -261,6 +265,12 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
             raw_header_values(&raw, name),
             vec![value.as_bytes().to_vec()],
             "lost {name}"
+        );
+    }
+    for &(name, _) in CODEX_OAUTH_STRIPPED_AFFINITY_HEADERS {
+        assert!(
+            raw_header_values(&raw, name).is_empty(),
+            "leaked Codex OAuth affinity header {name}"
         );
     }
     for &(name, _) in DOWNSTREAM_CLIENT_HEADERS {
@@ -445,6 +455,12 @@ async fn check_websocket_business_headers(session_id: Option<&str>) {
 
     for &(name, value) in BUSINESS_EXTENSION_HEADERS {
         assert_eq!(values(name), vec![value.as_bytes().to_vec()], "lost {name}");
+    }
+    for &(name, _) in CODEX_OAUTH_STRIPPED_AFFINITY_HEADERS {
+        assert!(
+            values(name).is_empty(),
+            "leaked Codex OAuth affinity header {name}"
+        );
     }
     for (name, _) in DOWNSTREAM_TRANSPORT_HEADERS
         .iter()

@@ -15,11 +15,11 @@ pub(crate) use chat::{
     add_translated_fast_beta, normalize_translated_codex_service_tier,
     normalize_translated_tool_names, shorten_translated_call_ids,
 };
-pub(crate) use headers::is_non_codex_request_header;
+pub(crate) use headers::{is_codex_oauth_outbound_stripped_header, is_non_codex_request_header};
 pub(crate) use interrupt::responses_api_interrupt_policy;
 pub(crate) use request::{
     OutboundInputEdits, normalize_codex_outbound_input, normalize_codex_request_body,
-    normalize_responses_options,
+    normalize_responses_options, normalize_siwc_downstream_body,
 };
 pub(crate) use search_tools::declares_hosted_search;
 
@@ -27,9 +27,14 @@ pub(crate) use search_tools::declares_hosted_search;
 pub(crate) fn normalize_selected_codex_downstream_body(
     body: &mut Map<String, Value>,
     responses_lite: bool,
+    auto_include_encrypted_reasoning: bool,
     middleware_headers: &[MiddlewareHeader],
     request_id: &str,
 ) {
     request::normalize_non_codex_request_body(body);
+    if auto_include_encrypted_reasoning {
+        request::ensure_reasoning_encrypted_include(body);
+    }
+    request::default_legacy_codex_instructions(body, responses_lite);
     search_history::normalize_search_history(body, responses_lite, middleware_headers, request_id);
 }

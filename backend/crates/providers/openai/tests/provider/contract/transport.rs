@@ -230,21 +230,42 @@ fn request(body: Value, protocol_context: Map<String, Value>) -> GenerateRequest
 async fn siwc_selection_uses_effective_storage_before_leasing_an_http_account() {
     use provider_openai::credential::ResponsesTransport::{Http, PreferWebsocket};
 
-    // SIWC 只支持连接内续接；同池 OAuth 仍可按显式 store=true 选择 HTTP
-    for (persist, oauth, expected) in [
-        (false, None, None),
-        (true, None, None),
-        (false, Some(Http), None),
-        (true, Some(Http), Some("http_sse")),
-        (true, Some(PreferWebsocket), Some("websocket")),
+    enum SecondaryAccount {
+        None,
+        OAuth(provider_openai::credential::ResponsesTransport),
+        ApiKeyHttp,
+    }
+
+    // SIWC 与 Codex OAuth 出站均强制 store=false，仅支持连接内续接；
+    // 只有 Responses API Key 账号支持显式 store=true 走 HTTP 持久化续接
+    for (persist, secondary, expected) in [
+        (false, SecondaryAccount::None, None),
+        (true, SecondaryAccount::None, None),
+        (false, SecondaryAccount::OAuth(Http), None),
+        (true, SecondaryAccount::OAuth(Http), None),
+        (
+            true,
+            SecondaryAccount::OAuth(PreferWebsocket),
+            Some("websocket"),
+        ),
+        (false, SecondaryAccount::ApiKeyHttp, None),
+        (true, SecondaryAccount::ApiKeyHttp, Some("http_sse")),
     ] {
         let store = Arc::new(MemoryAccountStore::default());
         store
             .seed_siwc_with_transport("acct_provider_contract", Http)
             .await;
-        if let Some(transport) = oauth {
-            create_account(&store, "acct_scope_new").await;
-            store.set_oauth_transport("acct_scope_new", transport);
+        match secondary {
+            SecondaryAccount::None => {}
+            SecondaryAccount::OAuth(transport) => {
+                create_account(&store, "acct_scope_new").await;
+                store.set_oauth_transport("acct_scope_new", transport);
+            }
+            SecondaryAccount::ApiKeyHttp => {
+                store
+                    .seed_api_key("acct_scope_new", "http://127.0.0.1:1".to_owned(), Http)
+                    .await;
+            }
         }
         let mut body = compaction_body();
         body["store"] = json!(persist);
@@ -659,4 +680,468 @@ async fn siwc_model_quota_blocks_only_the_rejected_model_even_after_probe_time()
         .await
         .unwrap();
     drop(other);
+}
+
+#[tokio::test]
+async fn siwc_unsupported_input_items_and_modalities_skip_siwc_and_route_to_oauth() {
+    for (label, input) in [
+        (
+            "agent_message",
+            json!([{"type": "agent_message", "id": "am_1", "content": [{"type": "output_text", "text": "subagent"}]}]),
+        ),
+        (
+            "local_shell_call",
+            json!([{"type": "local_shell_call", "call_id": "ls_1", "action": {"type": "exec", "command": ["pwd"]}}]),
+        ),
+        (
+            "ghost_snapshot",
+            json!([{"type": "ghost_snapshot", "id": "gs_1"}]),
+        ),
+        (
+            "image_generation_call",
+            json!([{"type": "image_generation_call", "id": "ig_1"}]),
+        ),
+        (
+            "input_video",
+            json!([{"role": "user", "content": [{"type": "input_video", "video_url": "https://example.com/v.mp4"}]}]),
+        ),
+    ] {
+        let mixed = Arc::new(MemoryAccountStore::default());
+        mixed.seed_siwc("acct_provider_contract").await;
+        create_account(&mixed, "acct_scope_new").await;
+
+        let body = json!({"model": "gpt-6.3-astra", "stream": true, "input": input});
+        let stream = provider(&mixed)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(body.clone(), Map::new())),
+                ),
+                context(&format!("req_siwc_mixed_{label}"), CancellationToken::new()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: expected OAuth selection, got {error:?}"));
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{label}"
+        );
+
+        let siwc_only = Arc::new(MemoryAccountStore::default());
+        siwc_only.seed_siwc("acct_provider_contract").await;
+        let error = provider(&siwc_only)
+            .execute(
+                planned_request("openai", Operation::Generate(request(body, Map::new()))),
+                context(&format!("req_siwc_only_{label}"), CancellationToken::new()),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{label}: SIWC-only pool must reject unsupported input"));
+        assert_eq!(error.send_state(), UpstreamSendState::NotSent, "{label}");
+        assert_eq!(
+            error.kind(),
+            ProviderErrorKind::NoEligibleAccount,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn siwc_encrypted_history_prefers_oauth_unless_verified_siwc_owner() {
+    for (label, encrypted_item) in [
+        (
+            "compaction",
+            json!({"type": "compaction", "id": "cmp_abc", "encrypted_content": "WkhGcompaction"}),
+        ),
+        (
+            "reasoning",
+            json!({"type": "reasoning", "id": "rs_abc", "summary": [], "encrypted_content": "WkhGreasoning"}),
+        ),
+    ] {
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [
+                encrypted_item,
+                {"role": "user", "content": "continue"}
+            ]
+        });
+
+        // 1. 混合池且无归属信息时优先避开 SIWC，路由到 OAuth 账号
+        let mixed = Arc::new(MemoryAccountStore::default());
+        mixed.seed_siwc("acct_provider_contract").await;
+        create_account(&mixed, "acct_scope_new").await;
+        let stream = provider(&mixed)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(body.clone(), Map::new())),
+                ),
+                context(&format!("req_enc_mixed_{label}"), CancellationToken::new()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: mixed pool should pick OAuth: {error:?}"));
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{label}"
+        );
+
+        // 2. 已确权归属为原 SIWC 账号时允许继续使用该 SIWC 账号（即便池内无其他账号或按原账号亲和续接）
+        let owned_req = request(body.clone(), Map::new()).with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".to_owned(), json!("acct_provider_contract")),
+                    ("conversation_id".to_owned(), json!("conv_siwc_owned")),
+                    ("continuation_scope".to_owned(), json!("replay_required")),
+                ]),
+            )
+            .unwrap(),
+        );
+        let owned_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_enc_owned_{label}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                None,
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let owned_stream = provider(&mixed)
+            .execute(
+                planned_request("openai", Operation::Generate(owned_req)),
+                owned_ctx,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{label}: verified SIWC owner should stay eligible: {error:?}")
+            });
+        assert_eq!(
+            owned_stream.metadata().provider_account_id().as_str(),
+            "acct_provider_contract",
+            "{label}"
+        );
+
+        // 3. 已确权归属为外部 OAuth 账号时不得把该密文路由到 SIWC 账号
+        let siwc_only = Arc::new(MemoryAccountStore::default());
+        siwc_only.seed_siwc("acct_provider_contract").await;
+        let foreign_req = request(body.clone(), Map::new()).with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".to_owned(), json!("acct_scope_new")),
+                    ("conversation_id".to_owned(), json!("conv_oauth_owned")),
+                    ("continuation_scope".to_owned(), json!("replay_required")),
+                ]),
+            )
+            .unwrap(),
+        );
+        let foreign_err = provider(&siwc_only)
+            .execute(
+                planned_request("openai", Operation::Generate(foreign_req)),
+                context(
+                    &format!("req_enc_foreign_{label}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("{label}: foreign OAuth encrypted history must not hit SIWC")
+            });
+        assert_eq!(
+            foreign_err.kind(),
+            ProviderErrorKind::NoEligibleAccount,
+            "{label}"
+        );
+
+        // 4. 纯 SIWC 池（自用-SIWC）在无归属信息时仍允许 SIWC 兜底
+        let siwc_only_stream = provider(&siwc_only)
+            .execute(
+                planned_request("openai", Operation::Generate(request(body, Map::new()))),
+                context(
+                    &format!("req_enc_siwc_only_{label}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{label}: SIWC-only pool should still allow unknown owner: {error:?}")
+            });
+        assert_eq!(
+            siwc_only_stream.metadata().provider_account_id().as_str(),
+            "acct_provider_contract",
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn siwc_unsupported_hosted_tools_skip_siwc_and_route_to_oauth() {
+    for tool_type in [
+        "image_generation",
+        "local_shell",
+        "shell",
+        "apply_patch",
+        "mcp",
+        "code_interpreter",
+        "file_search",
+        "computer_use_preview",
+    ] {
+        let mixed = Arc::new(MemoryAccountStore::default());
+        mixed.seed_siwc("acct_provider_contract").await;
+        create_account(&mixed, "acct_scope_new").await;
+
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "tools": [{"type": tool_type}],
+            "input": [{"role": "user", "content": "run tool"}]
+        });
+        let stream = provider(&mixed)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(body.clone(), Map::new())),
+                ),
+                context(
+                    &format!("req_siwc_tool_mixed_{tool_type}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{tool_type}: expected OAuth selection: {error:?}"));
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{tool_type}"
+        );
+
+        let siwc_only = Arc::new(MemoryAccountStore::default());
+        siwc_only.seed_siwc("acct_provider_contract").await;
+        let error = provider(&siwc_only)
+            .execute(
+                planned_request("openai", Operation::Generate(request(body, Map::new()))),
+                context(
+                    &format!("req_siwc_tool_only_{tool_type}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{tool_type}: SIWC-only pool must reject hosted tool"));
+        assert_eq!(
+            error.send_state(),
+            UpstreamSendState::NotSent,
+            "{tool_type}"
+        );
+        assert_eq!(
+            error.kind(),
+            ProviderErrorKind::NoEligibleAccount,
+            "{tool_type}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn siwc_smart_scheduling_prefers_healthy_oauth_over_opaque_quota_siwc() {
+    use gateway_core::account::{AccountSelectionPolicy, RotationStrategy};
+    let mixed = Arc::new(MemoryAccountStore::default());
+    mixed.seed_siwc("acct_provider_contract").await;
+    create_account(&mixed, "acct_scope_new").await;
+
+    let smart_policy =
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(10).unwrap());
+    let smart_context = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_siwc_smart").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        ),
+        NonZeroU32::MIN,
+        SystemTime::now() + Duration::from_secs(30),
+        smart_policy,
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let stream = provider(&mixed)
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(request(compaction_body(), Map::new())),
+            ),
+            smart_context,
+        )
+        .await
+        .expect("Smart scheduling should route to healthy OAuth over opaque-quota SIWC");
+    assert_eq!(
+        stream.metadata().provider_account_id().as_str(),
+        "acct_scope_new"
+    );
+
+    // 纯 SIWC 池在 Smart 策略下仍可正常调度 SIWC
+    let siwc_only = Arc::new(MemoryAccountStore::default());
+    siwc_only.seed_siwc("acct_provider_contract").await;
+    let siwc_only_context = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_siwc_smart_only").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        ),
+        NonZeroU32::MIN,
+        SystemTime::now() + Duration::from_secs(30),
+        smart_policy,
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let only_stream = provider(&siwc_only)
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(request(compaction_body(), Map::new())),
+            ),
+            siwc_only_context,
+        )
+        .await
+        .expect("SIWC-only pool remains eligible under Smart scheduling");
+    assert_eq!(
+        only_stream.metadata().provider_account_id().as_str(),
+        "acct_provider_contract"
+    );
+}
+
+#[tokio::test]
+async fn subscription_sharing_unsupported_capability_maps_to_replay_safe_failover_without_cooldown()
+{
+    use gateway_core::provider_ports::ProviderCooldownPort as _;
+
+    let error_payload = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "code": "subscription_sharing_unsupported_capability",
+            "param": "input",
+            "message": "User subscription sharing currently supports only text, image, and file messages."
+        }
+    });
+
+    // 1. HTTP 400 -> Unsupported + replay_safe + !retry_prohibited + no cooldown
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(error_payload.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    let (provider, _) = provider_with_cooldowns(&store, server.uri(), Arc::clone(&cooldowns));
+    let mut stream = provider
+        .execute(
+            planned_request("openai", http_generate_operation()),
+            context("req_siwc_cap_http", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let mut http_err = None;
+    while let Some(item) = stream.next().await {
+        if let Err(err) = item {
+            http_err = Some(err);
+        }
+    }
+    let http_err = http_err.expect("expected upstream error");
+    assert_eq!(http_err.kind(), ProviderErrorKind::Unsupported);
+    assert!(http_err.replay_is_safe());
+    assert!(!http_err.retry_is_prohibited());
+    assert!(
+        cooldowns
+            .read(&ProviderAccountId::new("acct_provider_contract").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. WebSocket 400 error frame -> Unsupported + replay_safe + HTTP 400 JSON projection
+    let ws_store = Arc::new(MemoryAccountStore::default());
+    create_account(&ws_store, "acct_provider_contract").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_base_url = format!("http://{}", listener.local_addr().unwrap());
+    let ws_error = json!({
+        "type": "error",
+        "status": 400,
+        "error": error_payload["error"]
+    });
+    let ws_server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = accept_codex_test_websocket(socket).await;
+        let _ = websocket.next().await.unwrap().unwrap();
+        websocket
+            .send(Message::Text(ws_error.to_string().into()))
+            .await
+            .unwrap();
+    });
+    let ws_provider = provider_with_base_url(&ws_store, ws_base_url);
+    let ws_context = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_siwc_cap_ws").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_middleware(
+            None,
+            Arc::from([]),
+            gateway_protocol::openai::RESPONSES_PATH.to_owned(),
+            gateway_core::engine::execution::ClientTransport::HttpSse,
+        ),
+        NonZeroU32::MIN,
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, None)
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let mut ws_stream = ws_provider
+        .execute(
+            planned_request(
+                "openai",
+                Operation::Generate(request(
+                    compaction_body(),
+                    Map::from_iter([("use_websocket".to_owned(), json!(true))]),
+                )),
+            ),
+            ws_context,
+        )
+        .await
+        .unwrap();
+    let mut ws_err = None;
+    while let Some(item) = ws_stream.next().await {
+        if let Err(err) = item {
+            ws_err = Some(err);
+        }
+    }
+    timeout(Duration::from_secs(5), ws_server)
+        .await
+        .unwrap()
+        .unwrap();
+    let ws_err = ws_err.expect("expected WS upstream error");
+    assert_eq!(ws_err.kind(), ProviderErrorKind::Unsupported);
+    assert!(ws_err.replay_is_safe());
+    assert!(!ws_err.retry_is_prohibited());
+    assert_eq!(
+        ws_err
+            .client_visible_upstream_response()
+            .map(|resp| resp.status()),
+        Some(400)
+    );
 }

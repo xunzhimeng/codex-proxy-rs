@@ -8,12 +8,77 @@ use serde_json::{Map, Value, json};
 /// 只处理已验证被拒绝的字段，不根据客户端品牌推断整份历史是否合法
 pub(super) fn normalize_non_codex_request_body(body: &mut Map<String, Value>) {
     normalize_codex_oauth_options(body);
+    normalize_chat_style_tools_and_choice(body);
     super::search_tools::normalize_search_tool_aliases(body);
+    normalize_replayed_input_items(body, true);
+}
+
+/// 选定 SIWC 上游后的非官方正文与历史清理（保留 SIWC 自身的 `max_output_tokens` 与选项收敛）
+pub(crate) fn normalize_siwc_downstream_body(body: &mut Map<String, Value>) {
+    for field in [
+        "frequency_penalty",
+        "presence_penalty",
+        "chat_template_kwargs",
+        "stop_sequences",
+        "stop",
+        "prompt_cache_options",
+        "logprobs",
+    ] {
+        body.shift_remove(field);
+    }
+    if let Some(options) = body
+        .get_mut("stream_options")
+        .and_then(Value::as_object_mut)
+    {
+        options.shift_remove("include_usage");
+    }
+    normalize_chat_style_tools_and_choice(body);
+    super::search_tools::normalize_search_tool_aliases(body);
+    normalize_replayed_input_items(body, true);
+}
+
+fn normalize_replayed_input_items(body: &mut Map<String, Value>, drop_unencrypted_reasoning: bool) {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
-    let mut messages = Vec::new();
-    let mut referenced_ids = HashSet::new();
+    let referenced_ids: HashSet<String> = input
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|item| is_item_reference(item))
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    if drop_unencrypted_reasoning {
+        // `store=false` 下的多轮非 Codex 客户端回放未加密的 Turn-1 reasoning 条目
+        // （带持久化 `id` 或缺少明文 content 数组）会被上游以 400 拒绝；保留被
+        // `item_reference` 引用的条目以及不含 `id` 的纯明文历史
+        input.retain(|item| {
+            let Some(fields) = item.as_object() else {
+                return true;
+            };
+            if fields.get("type").and_then(Value::as_str) != Some("reasoning") {
+                return true;
+            }
+            if fields.contains_key("encrypted_content") {
+                return true;
+            }
+            if fields
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| referenced_ids.contains(id))
+            {
+                return true;
+            }
+            let has_id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+            let has_nonempty_content_array = fields
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|content| !content.is_empty());
+            !has_id && has_nonempty_content_array
+        });
+    }
     for item in input {
         let Some(item) = item.as_object_mut() else {
             continue;
@@ -22,24 +87,177 @@ pub(super) fn normalize_non_codex_request_body(body: &mut Map<String, Value>) {
         match kind {
             Some("reasoning") => normalize_replayed_reasoning(item),
             Some("message") => {
-                if generic_item_id(item).is_some() && has_inline_text_content(item) {
-                    messages.push(item);
+                // Codex 要求消息 ID 以 msg 开头；引用可以出现在消息前后，收齐后才能省略可选 ID
+                if generic_item_id(item).is_some_and(|id| !referenced_ids.contains(id))
+                    && has_inline_text_content(item)
+                {
+                    item.shift_remove("id");
                 }
             }
-            _ => {
-                if is_item_reference(item)
-                    && let Some(id) = generic_item_id(item)
-                {
-                    referenced_ids.insert(id);
+            None if !is_item_reference(item)
+                && generic_item_id(item).is_some_and(|id| !referenced_ids.contains(id))
+                && has_inline_text_content(item) =>
+            {
+                item.shift_remove("id");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 当 Codex OAuth 原生 Responses 请求包含 `reasoning` 对象时，补齐 `include` 中的
+/// `reasoning.encrypted_content`，以便客户端在 `store=false` 下的后续轮次回传密文推理
+pub(super) fn ensure_reasoning_encrypted_include(body: &mut Map<String, Value>) {
+    const ENCRYPTED: &str = "reasoning.encrypted_content";
+    if !body.get("reasoning").is_some_and(Value::is_object) {
+        return;
+    }
+    let include = body
+        .entry("include".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if include.is_null() {
+        *include = Value::Array(Vec::new());
+    }
+    if let Some(array) = include.as_array_mut()
+        && !array.iter().any(|item| item.as_str() == Some(ENCRYPTED))
+    {
+        array.push(Value::String(ENCRYPTED.to_owned()));
+    }
+}
+
+/// 仅对已知拒绝缺失或空白 `instructions` 的旧版 `gpt-5*-codex*` / `codex-mini*` 模型补齐最小非空指令，
+/// 现代 GPT-6.x 与 Responses Lite 请求保留原样
+pub(super) fn default_legacy_codex_instructions(
+    body: &mut Map<String, Value>,
+    responses_lite: bool,
+) {
+    const LEGACY_CODEX_FALLBACK_INSTRUCTIONS: &str = "You are a helpful coding assistant.";
+    if responses_lite {
+        return;
+    }
+    let needs_default = match body.get("instructions") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(_) => false,
+    };
+    if !needs_default {
+        return;
+    }
+    let Some(model) = body.get("model").and_then(Value::as_str) else {
+        return;
+    };
+    if is_legacy_codex_instructions_required_model(model) {
+        body.insert(
+            "instructions".to_owned(),
+            Value::String(LEGACY_CODEX_FALLBACK_INSTRUCTIONS.to_owned()),
+        );
+    }
+}
+
+fn is_legacy_codex_instructions_required_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("codex-mini") || (lower.starts_with("gpt-5") && lower.contains("codex"))
+}
+
+fn normalize_chat_style_tools_and_choice(body: &mut Map<String, Value>) {
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            flatten_chat_style_tool(tool);
+        }
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input {
+            if matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("additional_tools" | "tool_search_output")
+            ) && let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut)
+            {
+                for tool in tools {
+                    flatten_chat_style_tool(tool);
                 }
             }
         }
     }
-    // Codex 要求消息 ID 以 msg 开头；引用可以出现在消息前后，收齐后才能省略可选 ID
-    for message in messages {
-        if generic_item_id(message).is_some_and(|id| !referenced_ids.contains(id)) {
-            message.shift_remove("id");
+    if let Some(choice) = body.get_mut("tool_choice") {
+        flatten_chat_style_tool_choice(choice);
+    }
+}
+
+fn flatten_chat_style_tool(tool: &mut Value) {
+    let Some(obj) = tool.as_object_mut() else {
+        return;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("function") => {
+            if !obj.contains_key("name")
+                && obj.get("function").is_some_and(Value::is_object)
+                && let Some(Value::Object(nested)) = obj.shift_remove("function")
+            {
+                for (key, value) in nested {
+                    if matches!(key.as_str(), "description" | "parameters") && value.is_null() {
+                        continue;
+                    }
+                    obj.entry(key).or_insert(value);
+                }
+            }
         }
+        Some("custom") => {
+            if !obj.contains_key("name")
+                && obj.get("custom").is_some_and(Value::is_object)
+                && let Some(Value::Object(nested)) = obj.shift_remove("custom")
+            {
+                for (key, value) in nested {
+                    if key == "description" && value.is_null() {
+                        continue;
+                    }
+                    obj.entry(key).or_insert(value);
+                }
+            }
+        }
+        Some("namespace" | "allowed_tools" | "additional_tools" | "tool_search_output") => {
+            if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+                for tool in tools {
+                    flatten_chat_style_tool(tool);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flatten_chat_style_tool_choice(choice: &mut Value) {
+    let Some(obj) = choice.as_object_mut() else {
+        return;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("function") => {
+            if !obj.contains_key("name")
+                && obj.get("function").is_some_and(Value::is_object)
+                && let Some(Value::Object(nested)) = obj.shift_remove("function")
+            {
+                for (key, value) in nested {
+                    obj.entry(key).or_insert(value);
+                }
+            }
+        }
+        Some("custom") => {
+            if !obj.contains_key("name")
+                && obj.get("custom").is_some_and(Value::is_object)
+                && let Some(Value::Object(nested)) = obj.shift_remove("custom")
+            {
+                for (key, value) in nested {
+                    obj.entry(key).or_insert(value);
+                }
+            }
+        }
+        Some("allowed_tools") => {
+            if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+                for tool in tools {
+                    flatten_chat_style_tool_choice(tool);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -191,6 +409,8 @@ fn normalize_replayed_reasoning(item: &mut Map<String, Value>) {
 }
 
 fn normalize_codex_oauth_options(body: &mut Map<String, Value>) {
+    // ChatGPT Codex OAuth 后端强制无持久化，覆盖客户端显式传入的 store=true/null
+    body.insert("store".to_owned(), Value::Bool(false));
     // Codex OAuth 拒绝这些客户端选项，即使采样参数取默认值
     for field in [
         "top_p",
@@ -200,8 +420,30 @@ fn normalize_codex_oauth_options(body: &mut Map<String, Value>) {
         "user",
         "metadata",
         "safety_identifier",
+        "truncation",
+        "stop_sequences",
+        "stop",
+        "prompt_cache_options",
+        "max_tool_calls",
+        "top_logprobs",
+        "logprobs",
+        "conversation",
     ] {
         body.shift_remove(field);
+    }
+    if body
+        .get("background")
+        .is_some_and(|value| value.is_boolean() || value.is_null())
+    {
+        body.shift_remove("background");
+    }
+    // Codex OAuth 不接受公开 API 的 auto/scale 档位，保留 default/priority/flex/ultrafast
+    if body
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .is_some_and(|tier| matches!(tier.trim().to_ascii_lowercase().as_str(), "auto" | "scale"))
+    {
+        body.shift_remove("service_tier");
     }
     // Responses 自带用量；保留官方流式推理摘要等其他选项
     if let Some(options) = body
@@ -209,24 +451,6 @@ fn normalize_codex_oauth_options(body: &mut Map<String, Value>) {
         .and_then(Value::as_object_mut)
     {
         options.shift_remove("include_usage");
-    }
-    // 只省略没有实际效果的配置，不静默取消客户端要求的截断、停止条件或缓存策略
-    if body.get("truncation").and_then(Value::as_str) == Some("disabled") {
-        body.shift_remove("truncation");
-    }
-    if body
-        .get("stop_sequences")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
-    {
-        body.shift_remove("stop_sequences");
-    }
-    if body
-        .get("prompt_cache_options")
-        .and_then(Value::as_object)
-        .is_some_and(Map::is_empty)
-    {
-        body.shift_remove("prompt_cache_options");
     }
 }
 
@@ -238,6 +462,23 @@ pub(crate) fn normalize_codex_request_body(
     body: &mut Map<String, Value>,
     should_replace_none_with_low: impl FnOnce() -> bool,
 ) {
+    // 非官方客户端可能在 Responses 顶层直接发送 Chat 风格的扁平 reasoning_effort
+    if let Some(effort) = body.shift_remove("reasoning_effort")
+        && !effort.is_null()
+        && !effort.as_str().is_some_and(|value| value.trim().is_empty())
+    {
+        let reasoning = body
+            .entry("reasoning".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if reasoning.is_null() {
+            *reasoning = Value::Object(Map::new());
+        }
+        if let Some(reasoning) = reasoning.as_object_mut()
+            && reasoning.get("effort").is_none_or(Value::is_null)
+        {
+            reasoning.insert("effort".to_owned(), effort);
+        }
+    }
     // 整个请求共用所选账号的目录判断，首次遇到显式 none 才读取快照
     let replace_none = std::cell::LazyCell::new(should_replace_none_with_low);
     let normalize_effort = |fields: &mut Map<String, Value>| {
@@ -251,7 +492,7 @@ pub(crate) fn normalize_codex_request_body(
         }
     };
     normalize_effort(body);
-    // 官方 Core/Desktop 显式发送 store=false；仅为缺字段的下游请求补齐，保留显式值
+    // 官方 Core/Desktop 显式发送 store=false；仅为缺字段的下游请求补齐，保留显式值（OAuth 出站另行强制 false）
     body.entry("store").or_insert(Value::Bool(false));
 
     // 公开 Responses API 允许 `input` 为字符串（等价于一条 user 文本消息），
@@ -269,7 +510,7 @@ pub(crate) fn normalize_codex_request_body(
         );
     }
 
-    // Codex 上游拒绝显式 message 的 system role；沿用官方客户端的 developer
+    // Codex 上游拒绝显式或简写 message 的 system role；沿用官方客户端的 developer
     // role 承载指令，只转换已确认的消息形状，保留内容与其他字段
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         for item in input {
@@ -278,7 +519,9 @@ pub(crate) fn normalize_codex_request_body(
             };
             match item.get("type").and_then(Value::as_str) {
                 Some("configuration_update") => normalize_effort(item),
-                Some("message") if item.get("role").and_then(Value::as_str) == Some("system") => {
+                Some("message") | None
+                    if item.get("role").and_then(Value::as_str) == Some("system") =>
+                {
                     item.insert("role".to_owned(), Value::String("developer".to_owned()));
                 }
                 _ => {}
