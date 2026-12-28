@@ -1193,11 +1193,35 @@ fn upgrade_request(authorization: &str) -> Request<Body> {
 
 #[tokio::test]
 async fn official_core_version_gate_should_run_before_websocket_upgrade() {
-    let app = api_router(ModelsExecution::with_cli_min("0.170.0")).await;
+    let app = api_router(ModelsExecution::with_min_versions(
+        Some("26.1215.41732"),
+        Some("0.170.0"),
+    ))
+    .await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    let mut desktop = format!("ws://{address}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    desktop.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer sk_models_test"),
+    );
+    desktop.headers_mut().insert(
+        "user-agent",
+        HeaderValue::from_static(
+            "Codex Desktop/0.179.0-alpha.5.1 (Mac OS 27.3.0; arm64) unknown (Codex Desktop; 26.1215.41732)",
+        ),
+    );
+    desktop
+        .headers_mut()
+        .insert("version", HeaderValue::from_static("0.179.0-alpha.5.1"));
+    let (mut socket, _) = connect_async(desktop)
+        .await
+        .expect("desktop meeting its application minimum upgrades successfully");
+    socket.close(None).await.unwrap();
     for (product, version) in [
         ("codex-tui", "0.158.0"),
         ("Codex Desktop", "0.168.0"),

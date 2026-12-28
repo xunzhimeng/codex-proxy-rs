@@ -174,8 +174,12 @@ impl ModelsExecution {
     }
 
     pub(super) fn with_cli_min(minimum: &str) -> Arc<Self> {
+        Self::with_min_versions(None, Some(minimum))
+    }
+
+    pub(super) fn with_min_versions(desktop: Option<&str>, cli: Option<&str>) -> Arc<Self> {
         Arc::new(Self {
-            client: authenticated_client_with_min_versions("sk_models_test", None, Some(minimum)),
+            client: authenticated_client_with_min_versions("sk_models_test", desktop, cli),
             presentation: None,
             native: None,
             requested_versions: Mutex::default(),
