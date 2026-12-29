@@ -1128,7 +1128,8 @@ impl ProviderAccountStore for MemoryAccountStore {
                 next_refresh_at: stored.account.next_refresh_at(),
                 profile: None,
             },
-        );
+        )
+        .with_auto_disabled_reason(None);
         Ok(())
     }
 
@@ -1210,6 +1211,7 @@ fn rebuild_account(current: &ProviderAccount, rebuild: AccountRebuild) -> Provid
         rebuild.last_error_reason,
         rebuild.last_error_message,
     )
+    .with_auto_disabled_reason(current.auto_disabled_reason().map(str::to_owned))
     .with_scheduling(current.concurrency_limit(), current.weight())
     .with_quota_settings(current.quota_settings().clone(), current.quota_paused())
     .with_auto_use_quota_credits(current.auto_use_quota_credits())

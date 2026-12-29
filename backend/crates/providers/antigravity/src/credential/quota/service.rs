@@ -53,6 +53,12 @@ impl WindowRefresh {
     }
 }
 
+#[derive(Default)]
+struct RefreshSchedule {
+    windows: BTreeMap<ProviderAccountId, WindowRefresh>,
+    auto_sleep_attempts: BTreeMap<ProviderAccountId, SystemTime>,
+}
+
 pub(crate) struct QuotaService {
     kind: ProviderKind,
     accounts: Arc<dyn ProviderAccountStore>,
@@ -60,7 +66,7 @@ pub(crate) struct QuotaService {
     catalog: Arc<CatalogService>,
     origin: url::Url,
     cursor: AtomicUsize,
-    window_refreshes: tokio::sync::Mutex<BTreeMap<ProviderAccountId, WindowRefresh>>,
+    refresh_schedule: tokio::sync::Mutex<RefreshSchedule>,
 }
 
 impl QuotaService {
@@ -150,7 +156,7 @@ impl QuotaService {
             catalog,
             origin,
             cursor: AtomicUsize::new(0),
-            window_refreshes: Default::default(),
+            refresh_schedule: Default::default(),
         }
     }
 
@@ -467,11 +473,11 @@ impl QuotaService {
         }
         let mut accounts = self
             .accounts
-            .list_for_provider(&self.kind, false)
+            .list_for_provider(&self.kind, true)
             .await
             .map_err(|e| WorkerTaskError::safe("读取 Antigravity 账号失败").with_source(e))?;
         accounts.retain(|a| {
-            a.enabled()
+            (a.enabled() || a.is_weekly_quota_auto_disabled())
                 && a.authentication_kind() == "oauth"
                 && !matches!(
                     a.credential_state(),
@@ -479,6 +485,11 @@ impl QuotaService {
                         | gateway_core::account::CredentialState::Banned
                 )
         });
+        let auto_sleep_ids: std::collections::BTreeSet<_> = accounts
+            .iter()
+            .filter(|a| a.is_weekly_quota_auto_disabled())
+            .map(|a| a.id().clone())
+            .collect();
         let ids: Vec<_> = accounts.iter().map(|a| a.id().clone()).collect();
         let mut observations: BTreeMap<_, _> = self
             .accounts
@@ -488,13 +499,18 @@ impl QuotaService {
             .into_iter()
             .map(|o| (o.account_id.clone(), o))
             .collect();
-        let mut refreshes = self.window_refreshes.lock().await;
+        let mut schedule = self.refresh_schedule.lock().await;
+        schedule
+            .auto_sleep_attempts
+            .retain(|id, _| auto_sleep_ids.contains(id));
         let mut outcome = self
-            .sync_window_refreshes(&mut refreshes, &observations)
+            .sync_window_refreshes(&mut schedule.windows, &observations)
             .await;
+        const WEEKLY_AUTO_SLEEP_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
         let now = SystemTime::now();
         let interval = Duration::from_secs(300);
         let stale_before = now - interval;
+        let auto_sleep_stale_before = now - WEEKLY_AUTO_SLEEP_REFRESH_INTERVAL;
         let mut due = Vec::new();
         let mut stale = Vec::new();
         for account in &accounts {
@@ -505,13 +521,29 @@ impl QuotaService {
                 None => due.push(account.id().clone()),
                 Some(_)
                     if account.quota().exhaustion_refresh_due(now, interval)
-                        || refreshes
+                        || schedule
+                            .windows
                             .get(account.id())
                             .is_some_and(|entry| entry.is_due(now)) =>
                 {
                     due.push(account.id().clone())
                 }
-                Some(s) if !account.quota().is_exhausted() && s.observed_at <= stale_before => {
+                Some(s)
+                    if account.is_weekly_quota_auto_disabled()
+                        && schedule
+                            .auto_sleep_attempts
+                            .get(account.id())
+                            .copied()
+                            .map_or(s.observed_at, |last| last.max(s.observed_at))
+                            <= auto_sleep_stale_before =>
+                {
+                    due.push(account.id().clone())
+                }
+                Some(s)
+                    if account.enabled()
+                        && !account.quota().is_exhausted()
+                        && s.observed_at <= stale_before =>
+                {
                     stale.push(s)
                 }
                 Some(_) => {}
@@ -537,13 +569,16 @@ impl QuotaService {
         due.truncate(32);
         // 只推迟本轮选中的窗口，失败后避免每轮重试，成功时由新版本重算
         for id in &due {
-            if let Some(entry) = refreshes.get_mut(id)
+            if let Some(entry) = schedule.windows.get_mut(id)
                 && entry.is_due(now)
             {
                 entry.due_at = Some(now + interval);
             }
+            if auto_sleep_ids.contains(id) {
+                schedule.auto_sleep_attempts.insert(id.clone(), now);
+            }
         }
-        drop(refreshes);
+        drop(schedule);
         let mut results = stream::iter(due)
             .map(|id| async move { self.refresh(&id).await })
             .buffer_unordered(4);

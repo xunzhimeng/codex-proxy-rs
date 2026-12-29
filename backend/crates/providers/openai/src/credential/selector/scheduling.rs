@@ -1222,9 +1222,7 @@ impl CodexCredentialSelector {
         let child_binding_key = request
             .session_affinity_observation
             .and_then(CodexSessionAffinity::child_key)
-            .filter(|_| {
-                !diagnostic && !selection_hint && affinity_mode == AccountAffinity::Strict
-            });
+            .filter(|_| !diagnostic && !selection_hint && affinity_mode == AccountAffinity::Strict);
         let is_distinct_child = request
             .session_affinity_observation
             .is_some_and(|obs| obs.child_key().is_some());
@@ -1731,30 +1729,65 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .and_then(|scope| scope.state.as_ref());
             let mut excluded = constraints.excluded_accounts(&candidates, session_exclusions);
-            if !diagnostic
-                && pinned_account.is_none()
-                && let SiwcEligibility::PreferNonSiwcUnlessOwner(explicit_owner) =
-                    request.siwc_eligibility
-            {
-                let verified_owner = explicit_owner.or(bound_account);
-                let now = SystemTime::now();
-                let has_available_non_siwc = candidates.iter().any(|candidate| {
-                    candidate.account.authentication_kind() != crate::credential::SIWC
-                        && !excluded.contains(candidate.account.id())
-                        && candidate
-                            .account
-                            .status_projection(now, candidate.signals.cooldown)
-                            .status
-                            == AccountStatus::Normal
-                });
-                for candidate in &candidates {
-                    if candidate.account.authentication_kind() != crate::credential::SIWC {
-                        continue;
+            if !diagnostic && pinned_account.is_none() {
+                match request.siwc_eligibility {
+                    SiwcEligibility::PreferNonSiwc => {
+                        let now = SystemTime::now();
+                        let has_available_non_siwc = candidates.iter().any(|candidate| {
+                            candidate.account.authentication_kind() != crate::credential::SIWC
+                                && !excluded.contains(candidate.account.id())
+                                && candidate
+                                    .account
+                                    .status_projection(now, candidate.signals.cooldown)
+                                    .status
+                                    == AccountStatus::Normal
+                        });
+                        if has_available_non_siwc {
+                            for candidate in &candidates {
+                                if candidate.account.authentication_kind()
+                                    == crate::credential::SIWC
+                                {
+                                    excluded.insert(candidate.account.id().clone());
+                                }
+                            }
+                        }
                     }
-                    let owned_by_this_siwc = verified_owner == Some(candidate.account.id());
-                    if !owned_by_this_siwc && (verified_owner.is_some() || has_available_non_siwc) {
-                        excluded.insert(candidate.account.id().clone());
+                    SiwcEligibility::PreferNonSiwcUnlessOwner(explicit_owner) => {
+                        let verified_owner = explicit_owner.or(bound_account);
+                        let now = SystemTime::now();
+                        let verified_owner_available = verified_owner.is_some_and(|owner| {
+                            candidates.iter().any(|candidate| {
+                                candidate.account.id() == owner
+                                    && !excluded.contains(owner)
+                                    && candidate
+                                        .account
+                                        .status_projection(now, candidate.signals.cooldown)
+                                        .status
+                                        == AccountStatus::Normal
+                            })
+                        });
+                        let has_available_non_siwc = candidates.iter().any(|candidate| {
+                            candidate.account.authentication_kind() != crate::credential::SIWC
+                                && !excluded.contains(candidate.account.id())
+                                && candidate
+                                    .account
+                                    .status_projection(now, candidate.signals.cooldown)
+                                    .status
+                                    == AccountStatus::Normal
+                        });
+                        for candidate in &candidates {
+                            if candidate.account.authentication_kind() != crate::credential::SIWC {
+                                continue;
+                            }
+                            let owned_by_this_siwc = verified_owner == Some(candidate.account.id());
+                            if !owned_by_this_siwc
+                                && (verified_owner_available || has_available_non_siwc)
+                            {
+                                excluded.insert(candidate.account.id().clone());
+                            }
+                        }
                     }
+                    SiwcEligibility::Allowed | SiwcEligibility::Disallowed => {}
                 }
             }
             let auth_failed = if !diagnostic

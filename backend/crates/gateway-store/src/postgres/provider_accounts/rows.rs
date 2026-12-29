@@ -449,6 +449,7 @@ pub(crate) fn core_account_from_summary(
         summary.last_error_reason,
         summary.last_error_message,
     )
+    .with_auto_disabled_reason(summary.auto_disabled_reason)
     .with_scheduling(summary.concurrency_limit, summary.weight)
     .with_model_access(summary.model_access)
     .with_quota_settings(summary.quota_settings, summary.quota_paused)

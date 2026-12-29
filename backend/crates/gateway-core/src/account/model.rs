@@ -11,6 +11,9 @@ use crate::validation::{IdentifierError, validate_text};
 
 use super::CredentialError;
 
+/// 7 天周额度耗尽触发自动休眠的持久化原因标识
+pub const AUTO_DISABLED_REASON_WEEKLY_QUOTA: &str = "weekly_quota_exhausted";
+
 /// `provider_accounts.id` 的核心值对象
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProviderAccountId(String);
@@ -884,6 +887,7 @@ pub struct ProviderAccount {
     authentication_kind: String,
     revision: CredentialRevision,
     enabled: bool,
+    auto_disabled_reason: Option<String>,
     concurrency_limit: Option<AccountConcurrencyLimit>,
     weight: AccountWeight,
     quota_settings: super::AccountQuotaSettings,
@@ -926,6 +930,7 @@ impl ProviderAccount {
             authentication_kind,
             revision,
             enabled: true,
+            auto_disabled_reason: None,
             concurrency_limit: None,
             weight: AccountWeight::DEFAULT,
             quota_settings: super::AccountQuotaSettings::disabled(),
@@ -1067,6 +1072,12 @@ impl ProviderAccount {
     }
 
     #[must_use]
+    pub fn with_auto_disabled_reason(mut self, reason: Option<String>) -> Self {
+        self.auto_disabled_reason = reason;
+        self
+    }
+
+    #[must_use]
     pub const fn with_scheduling(
         mut self,
         concurrency_limit: Option<AccountConcurrencyLimit>,
@@ -1169,6 +1180,17 @@ impl ProviderAccount {
     #[must_use]
     pub const fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    #[must_use]
+    pub fn auto_disabled_reason(&self) -> Option<&str> {
+        self.auto_disabled_reason.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_weekly_quota_auto_disabled(&self) -> bool {
+        !self.enabled
+            && self.auto_disabled_reason.as_deref() == Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA)
     }
 
     #[must_use]

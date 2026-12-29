@@ -1180,3 +1180,109 @@ async fn google_one_credits_require_opt_in_and_sufficient_balance() {
         }
     }
 }
+
+#[tokio::test]
+async fn weekly_quota_auto_disabled_account_refreshes_periodically_while_manual_disabled_is_skipped()
+ {
+    use gateway_core::account::AUTO_DISABLED_REASON_WEEKLY_QUOTA;
+
+    let server = MockServer::start().await;
+    upstream(&server, json!(0.5), Duration::ZERO).await;
+    let f = Fixture::new(&server.uri());
+    let primary = f.store.primary();
+    let cancel = CancellationToken::new();
+
+    // 先建立基线快照（所有窗口重置时间均在远期 2099 年）
+    f.quota.reconcile(&cancel).await.unwrap();
+    let queries = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/v1internal:retrieveUserQuotaSummary")
+            .count()
+    };
+    assert_eq!(queries().await, 1);
+
+    // 1. 管理员手动停用账号即使快照已过期超过 30 分钟也不刷新
+    let aged = SystemTime::now() - Duration::from_secs(35 * 60);
+    primary.quota.lock().unwrap().as_mut().unwrap().observed_at = aged;
+    {
+        let mut loaded = primary.loaded.lock().unwrap();
+        loaded.account = loaded
+            .account
+            .clone()
+            .with_account_facts(
+                false,
+                CredentialState::Ready,
+                QuotaState::allowed(aged),
+                None,
+                None,
+            )
+            .with_auto_disabled_reason(None);
+    }
+    f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(queries().await, 1);
+
+    // 2. 周额度自动休眠账号在快照未满 30 分钟时不触发重复刷新
+    let fresh = SystemTime::now() - Duration::from_secs(10 * 60);
+    primary.quota.lock().unwrap().as_mut().unwrap().observed_at = fresh;
+    {
+        let mut loaded = primary.loaded.lock().unwrap();
+        loaded.account = loaded
+            .account
+            .clone()
+            .with_auto_disabled_reason(Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA.to_owned()));
+    }
+    f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(queries().await, 1);
+
+    // 3. 周额度自动休眠账号快照满 30 分钟后执行周期刷新并更新本地快照
+    primary.quota.lock().unwrap().as_mut().unwrap().observed_at = aged;
+    f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(queries().await, 2);
+    assert!(primary.quota.lock().unwrap().as_ref().unwrap().observed_at > aged);
+
+    // 4. 自动休眠周期复核失败时同样节流 30 分钟，避免每轮空转重试上游
+    primary.quota.lock().unwrap().as_mut().unwrap().observed_at = aged;
+    // 上一轮刚成功记录过尝试时间，先以新 Fixture 验证失败分支
+    let fail_server = MockServer::start().await;
+    upstream(&fail_server, json!(0.5), Duration::ZERO).await;
+    let fail_f = Fixture::new(&fail_server.uri());
+    let fail_primary = fail_f.store.primary();
+    fail_f.quota.reconcile(&cancel).await.unwrap();
+    fail_primary
+        .quota
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .observed_at = aged;
+    {
+        let mut loaded = fail_primary.loaded.lock().unwrap();
+        loaded.account = loaded
+            .account
+            .clone()
+            .with_account_facts(
+                false,
+                CredentialState::Ready,
+                QuotaState::allowed(aged),
+                None,
+                None,
+            )
+            .with_auto_disabled_reason(Some(AUTO_DISABLED_REASON_WEEKLY_QUOTA.to_owned()));
+    }
+    Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&fail_server)
+        .await;
+    assert!(fail_f.quota.reconcile(&cancel).await.is_err());
+    let before_retry = fail_server.received_requests().await.unwrap().len();
+    fail_f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(
+        fail_server.received_requests().await.unwrap().len(),
+        before_retry
+    );
+}

@@ -18,8 +18,12 @@ use crate::transport::protocol::responses::WebSocketRequirement;
 pub(crate) enum SiwcEligibility<'a> {
     /// 允许正常选择 SIWC 账号
     Allowed,
-    /// 请求携带密文历史（reasoning / compaction `cmp_*`）；仅允许已确权归属该 SIWC 账号的续接，
-    /// 未知归属时优先选择非 SIWC 账号（仅剩 SIWC 账号时仍保留兜底）
+    /// 请求包含 SIWC 会拒绝的顶层字段（`conversation` / `prompt` / `background: true`）
+    /// 池内存在健康非 SIWC 账号时完全避开 SIWC，仅剩 SIWC 时仍放行至 `siwc::validate` 返回明确 400
+    PreferNonSiwc,
+    /// 请求携带密文历史（reasoning / compaction `cmp_*`）
+    /// 原归属账号仍健康可用或存在其他健康非 SIWC 账号时排除其余 SIWC 账号，
+    /// 原归属不可用且无健康非 SIWC 账号时允许故障转移至健康 SIWC 账号
     PreferNonSiwcUnlessOwner(Option<&'a ProviderAccountId>),
     /// 请求包含 SIWC 不支持的输入项类型或内容模态，完全禁止选择 SIWC 账号
     Disallowed,

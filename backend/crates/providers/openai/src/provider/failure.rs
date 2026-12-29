@@ -227,9 +227,7 @@ pub(super) fn with_atomic_failure_events(
             && (error.retry_is_prohibited()
                 || error.continuation_failure() == Some(ContinuationFailure::HistoryUnavailable)))
             || error.kind() == ProviderErrorKind::Unsupported);
-    if client_reject_400
-        && let Some(detail) = responses_websocket_error(&events, context)
-    {
+    if client_reject_400 && let Some(detail) = responses_websocket_error(&events, context) {
         error = error.with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
             400,
             Some(b"application/json".to_vec()),

@@ -1202,9 +1202,7 @@ async fn siwc_encrypted_history_prefers_oauth_unless_verified_siwc_owner() {
             "{label}"
         );
 
-        // 3. 已确权归属为外部 OAuth 账号时不得把该密文路由到 SIWC 账号
-        let siwc_only = Arc::new(MemoryAccountStore::default());
-        siwc_only.seed_siwc("acct_provider_contract").await;
+        // 3. 原归属 OAuth 账号仍健康可用时继续路由到该 OAuth 账号，不落入 SIWC
         let foreign_req = request(body.clone(), Map::new()).with_provider_session_state(
             ProviderSessionState::new(
                 "openai",
@@ -1216,26 +1214,138 @@ async fn siwc_encrypted_history_prefers_oauth_unless_verified_siwc_owner() {
             )
             .unwrap(),
         );
-        let foreign_err = provider(&siwc_only)
+        let foreign_healthy_stream = provider(&mixed)
             .execute(
-                planned_request("openai", Operation::Generate(foreign_req)),
+                planned_request("openai", Operation::Generate(foreign_req.clone())),
                 context(
-                    &format!("req_enc_foreign_{label}"),
+                    &format!("req_enc_foreign_healthy_{label}"),
                     CancellationToken::new(),
                 ),
             )
             .await
-            .err()
-            .unwrap_or_else(|| {
-                panic!("{label}: foreign OAuth encrypted history must not hit SIWC")
+            .unwrap_or_else(|error| {
+                panic!("{label}: healthy OAuth owner should stay preferred over SIWC: {error:?}")
             });
         assert_eq!(
-            foreign_err.kind(),
-            ProviderErrorKind::NoEligibleAccount,
+            foreign_healthy_stream
+                .metadata()
+                .provider_account_id()
+                .as_str(),
+            "acct_scope_new",
             "{label}"
         );
 
-        // 4. 纯 SIWC 池（自用-SIWC）在无归属信息时仍允许 SIWC 兜底
+        // 4. 原归属 OAuth 账号不可用（被排除或耗尽）且池内无其他健康非 SIWC 账号时，允许故障转移至健康 SIWC 账号
+        let oauth_excluded_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_enc_oauth_failover_{label}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                None,
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let oauth_failover_stream = provider(&mixed)
+            .execute(
+                planned_request("openai", Operation::Generate(foreign_req)),
+                oauth_excluded_ctx,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: unavailable OAuth owner with no non-SIWC left should fail over to healthy SIWC: {error:?}"
+                )
+            });
+        assert_eq!(
+            oauth_failover_stream
+                .metadata()
+                .provider_account_id()
+                .as_str(),
+            "acct_provider_contract",
+            "{label}"
+        );
+
+        // 5. 纯 SIWC 多号池：原归属 SIWC 健康时留在原账号；原归属 SIWC 不可用时故障转移至池内其他健康 SIWC 账号
+        let siwc_multi = Arc::new(MemoryAccountStore::default());
+        siwc_multi.seed_siwc("acct_provider_contract").await;
+        siwc_multi.seed_siwc("acct_scope_new").await;
+        let siwc_owned_req = request(body.clone(), Map::new()).with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".to_owned(), json!("acct_provider_contract")),
+                    ("conversation_id".to_owned(), json!("conv_siwc_multi")),
+                    ("continuation_scope".to_owned(), json!("replay_required")),
+                ]),
+            )
+            .unwrap(),
+        );
+        let siwc_stay_stream = provider(&siwc_multi)
+            .execute(
+                planned_request("openai", Operation::Generate(siwc_owned_req.clone())),
+                context(
+                    &format!("req_enc_siwc_stay_{label}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{label}: healthy SIWC owner should stay selected: {error:?}")
+            });
+        assert_eq!(
+            siwc_stay_stream.metadata().provider_account_id().as_str(),
+            "acct_provider_contract",
+            "{label}"
+        );
+
+        let siwc_owner_excluded_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_enc_siwc_failover_{label}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::from([ProviderAccountId::new("acct_provider_contract").unwrap()]),
+                None,
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let siwc_failover_stream = provider(&siwc_multi)
+            .execute(
+                planned_request("openai", Operation::Generate(siwc_owned_req)),
+                siwc_owner_excluded_ctx,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: unavailable SIWC owner should fail over to another healthy SIWC account: {error:?}"
+                )
+            });
+        assert_eq!(
+            siwc_failover_stream
+                .metadata()
+                .provider_account_id()
+                .as_str(),
+            "acct_scope_new",
+            "{label}"
+        );
+
+        // 6. 纯 SIWC 池在无归属信息时仍允许 SIWC 兜底
+        let siwc_only = Arc::new(MemoryAccountStore::default());
+        siwc_only.seed_siwc("acct_provider_contract").await;
         let siwc_only_stream = provider(&siwc_only)
             .execute(
                 planned_request("openai", Operation::Generate(request(body, Map::new()))),
@@ -1252,6 +1362,123 @@ async fn siwc_encrypted_history_prefers_oauth_unless_verified_siwc_owner() {
             siwc_only_stream.metadata().provider_account_id().as_str(),
             "acct_provider_contract",
             "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn siwc_rejected_request_options_prefer_non_siwc_in_mixed_pool() {
+    for (key, value) in [
+        ("conversation", json!("conv_mixed")),
+        ("prompt", json!({"id": "pmpt_mixed"})),
+        ("background", json!(true)),
+    ] {
+        let mut body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [{"role": "user", "content": "hello"}]
+        });
+        body[key] = value;
+
+        // 混合池（SIWC + OAuth）：即使会话此前已归属 SIWC，仍避开 SIWC 路由至 OAuth 账号而非触发 SIWC 400
+        let mixed_oauth = Arc::new(MemoryAccountStore::default());
+        mixed_oauth.seed_siwc("acct_provider_contract").await;
+        create_account(&mixed_oauth, "acct_scope_new").await;
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let mixed_provider = provider_with_affinity_and_base_url_and_leases(
+            &mixed_oauth,
+            affinity,
+            "http://127.0.0.1:1".to_owned(),
+            Arc::new(TestLeaseCoordinator::default()),
+        );
+
+        let turn1 = request(
+            json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "prompt_cache_key": format!("cache-siwc-opt-{key}"),
+                "input": [{"role": "user", "content": "warmup"}]
+            }),
+            Map::new(),
+        );
+        let turn1_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_siwc_opt_turn1_{key}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                None,
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let seeded = Arc::clone(&mixed_provider)
+            .execute(
+                planned_request("openai", Operation::Generate(turn1)),
+                turn1_ctx,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{key}: turn 1 should bind SIWC: {error:?}"));
+        assert_eq!(
+            seeded.metadata().provider_account_id().as_str(),
+            "acct_provider_contract"
+        );
+
+        let mut bound_body = body.clone();
+        bound_body["prompt_cache_key"] = json!(format!("cache-siwc-opt-{key}"));
+        let oauth_stream = mixed_provider
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(bound_body, Map::new())),
+                ),
+                context(
+                    &format!("req_siwc_opt_oauth_{key}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{key}: mixed SIWC+OAuth pool should route to OAuth: {error:?}")
+            });
+        assert_eq!(
+            oauth_stream.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{key}"
+        );
+
+        // 混合池（SIWC + API Key）：同样避开 SIWC 路由至 API Key 账号
+        let mixed_api_key = Arc::new(MemoryAccountStore::default());
+        mixed_api_key.seed_siwc("acct_provider_contract").await;
+        mixed_api_key
+            .seed_api_key(
+                "acct_scope_new",
+                "http://127.0.0.1:1/v1".to_owned(),
+                provider_openai::credential::ResponsesTransport::Http,
+            )
+            .await;
+        let api_key_stream = provider(&mixed_api_key)
+            .execute(
+                planned_request("openai", Operation::Generate(request(body, Map::new()))),
+                context(
+                    &format!("req_siwc_opt_apikey_{key}"),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{key}: mixed SIWC+API-Key pool should route to API Key: {error:?}")
+            });
+        assert_eq!(
+            api_key_stream.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{key}"
         );
     }
 }

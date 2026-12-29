@@ -1029,6 +1029,10 @@ impl Provider for CodexProvider {
         } else if crate::transport::siwc::has_unsupported_input(generate.protocol_payload().body())
         {
             crate::credential::SiwcEligibility::Disallowed
+        } else if crate::transport::siwc::has_rejected_request_options(
+            generate.protocol_payload().body(),
+        ) {
+            crate::credential::SiwcEligibility::PreferNonSiwc
         } else if crate::transport::siwc::has_encrypted_history(generate.protocol_payload().body())
         {
             crate::credential::SiwcEligibility::PreferNonSiwcUnlessOwner(verified_history_owner)

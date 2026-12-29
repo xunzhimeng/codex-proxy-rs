@@ -732,6 +732,7 @@ async fn error_origin_filters_matching_requests_before_counting_and_paging() {
         (Connection, None, vec!["edge_2"]),
         (Unknown, None, vec!["edge_3"]),
         (Upstream, Some("main"), vec!["edge_4", "edge_1"]),
+        (Upstream, Some("MAIN"), vec!["edge_4", "edge_1"]),
         (Proxy, Some("other"), vec![]),
     ] {
         for current_page in 1..=ids.len() + 1 {

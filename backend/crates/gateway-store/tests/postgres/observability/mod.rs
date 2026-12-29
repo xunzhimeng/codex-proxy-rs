@@ -1174,7 +1174,8 @@ async fn usage_account_filter_matches_only_historical_names_and_emails() {
         (All, "alice", 1, 2, Some("req_observe_failed")),
         (All, "alice", 2, 2, Some("req_observe_success")),
         (Error(None), "@example", 1, 0, None),
-        (All, "ALICE", 1, 0, None),
+        (All, "ALICE", 1, 2, Some("req_observe_failed")),
+        (All, "ALICE", 2, 2, Some("req_observe_success")),
         (All, "alice%ops", 1, 0, None),
         (All, "public-model", 1, 0, None),
     ] {
@@ -1221,10 +1222,12 @@ async fn usage_search_should_match_account_email_and_name_substrings() {
         "count@example.invalid",
         "example.invalid",
         "rimary",
+        "EXAMPLE.INVALID",
+        "PRIMARY",
     ] {
         assert_usage_search_ids(&database.pool, range, search, &["req_observe_success"]).await;
     }
-    for search in ["missing@example.invalid", "EXAMPLE.INVALID", "PRIMARY"] {
+    for search in ["missing@example.invalid"] {
         assert_usage_search_ids(&database.pool, range, search, &[]).await;
     }
 
@@ -1430,6 +1433,21 @@ async fn usage_and_error_search_match_key_names_instead_of_credentials() {
                     Some("Production_%专用")
                 );
             }
+            let by_key_name = repository
+                .list_usage_records(UsageRecordQuery {
+                    status: Default::default(),
+                    range,
+                    filter: UsageRecordFilter {
+                        client_api_key_name: Some(search.to_owned()),
+                        ..UsageRecordFilter::default()
+                    },
+                    current_page: 1,
+                    page_size: ObservabilityPageSize::new(10).expect("page size"),
+                })
+                .await
+                .expect("filter usage by client API key name");
+            assert_eq!(by_key_name.total, expected, "client_api_key_name: {search}");
+            assert_eq!(by_key_name.items.len() as u64, expected);
             let errors = repository
                 .list_ops_errors(OpsErrorQuery {
                     range,
@@ -1519,7 +1537,8 @@ async fn ops_search_should_match_literal_substrings_from_both_sources() {
         ("observe_failed", 2),
         ("_limit", 2),
         ("observe_retry", 1),
-        ("OBSERVE", 0),
+        ("OBSERVE", 2),
+        ("OBSERVE_RETRY", 1),
         ("req%", 0),
         ("rate%limit", 0),
         ("rate__limit", 0),
@@ -2346,9 +2365,9 @@ async fn admin_observability_adapter_preserves_utc_queries_metrics_costs_and_det
             status: Default::default(),
             range,
             filter: admin_observability::UsageFilter {
-                model_contains: None,
+                model_contains: Some("UPSTREAM-MODEL".to_owned()),
                 client_api_key_name: None,
-                provider_account_search: Some("@example.invalid".to_owned()),
+                provider_account_search: Some("@EXAMPLE.INVALID".to_owned()),
                 client_api_key_ref: Some("key_observe".to_owned()),
                 request_id: Some("req_observe_success".to_owned()),
                 provider_account_ref: Some("acct_observe".to_owned()),
@@ -2361,7 +2380,7 @@ async fn admin_observability_adapter_preserves_utc_queries_metrics_costs_and_det
                 attempt_index: Some(1),
                 response_id: Some("resp_observe_success".to_owned()),
                 upstream_request_id: Some("upstream_req_success".to_owned()),
-                search: Some("upstream-model".to_owned()),
+                search: Some("UPSTREAM-MODEL".to_owned()),
             },
             current_page: 1,
             page_size: ObservabilityPageSize::new(10).expect("page size"),

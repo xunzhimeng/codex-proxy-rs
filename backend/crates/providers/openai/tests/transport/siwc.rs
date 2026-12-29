@@ -245,3 +245,30 @@ fn siwc_detects_encrypted_history_for_reasoning_and_compaction_items() {
         );
     }
 }
+
+#[test]
+fn siwc_detects_rejected_request_options() {
+    for allowed in [
+        json!({"model": "gpt-6.3-astra", "input": [{"role": "user", "content": "hi"}]}),
+        json!({"model": "gpt-6.3-astra", "conversation": null, "prompt": null, "background": false}),
+        json!({"model": "gpt-6.3-astra", "background": null}),
+    ] {
+        assert!(
+            !wire::has_rejected_request_options(allowed.as_object().unwrap()),
+            "expected SIWC-compatible options: {allowed}"
+        );
+        assert!(wire::validate(allowed.as_object().unwrap()).is_ok());
+    }
+
+    for rejected in [
+        json!({"model": "gpt-6.3-astra", "conversation": "conv_123"}),
+        json!({"model": "gpt-6.3-astra", "prompt": {"id": "pmpt_123"}}),
+        json!({"model": "gpt-6.3-astra", "background": true}),
+    ] {
+        assert!(
+            wire::has_rejected_request_options(rejected.as_object().unwrap()),
+            "expected SIWC-rejected options: {rejected}"
+        );
+        assert!(wire::validate(rejected.as_object().unwrap()).is_err());
+    }
+}

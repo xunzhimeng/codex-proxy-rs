@@ -434,3 +434,297 @@ async fn allowed_expired_window_refresh_is_throttled_when_observation_is_unchang
     service.synchronize().await.expect("throttled repeat check");
     assert_eq!(server.received_requests().await.expect("requests").len(), 1);
 }
+
+async fn create_weekly_quota_auto_disabled_account(
+    store: &Arc<MemoryAccountStore>,
+    account_id: &str,
+) {
+    let mut prepared = provider_openai::credential::CodexCredentialAdmin
+        .prepare_import(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret(&format!("token-{account_id}")),
+            verified_account: profile(&format!("chatgpt-{account_id}")),
+            next_refresh_at: Some(Utc::now() + chrono::Duration::minutes(30)),
+            enabled: false,
+        })
+        .expect("prepare auto-slept OAuth credential");
+    prepared.account = prepared.account.with_auto_disabled_reason(Some(
+        gateway_core::account::AUTO_DISABLED_REASON_WEEKLY_QUOTA.to_owned(),
+    ));
+    store
+        .create_account(prepared)
+        .await
+        .expect("seed auto-slept OAuth credential");
+}
+
+#[tokio::test]
+async fn disabled_credits_account_with_exhausted_weekly_window_refreshes_periodically() {
+    let mut now = SystemTime::now();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_weekly_quota_auto_disabled_account(&store, "acct_sleep_credits").await;
+    store.enable_quota_credits("acct_sleep_credits");
+    let account = store.account("acct_sleep_credits").expect("account");
+    assert!(account.is_weekly_quota_auto_disabled());
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let short_reset = now_secs + 18_000;
+    let week_reset = now_secs + 604_800;
+    let usage = |week_used: u32, allowed: bool| {
+        json!({
+            "credits": {"has_credits": true, "unlimited": false, "balance": "50"},
+            "rate_limit": {
+                "allowed": allowed,
+                "limit_reached": !allowed,
+                "primary_window": {
+                    "used_percent": 0,
+                    "reset_at": short_reset,
+                    "limit_window_seconds": 18_000,
+                },
+                "secondary_window": {
+                    "used_percent": week_used,
+                    "reset_at": week_reset,
+                    "limit_window_seconds": 604_800,
+                },
+            }
+        })
+    };
+
+    mount_usage(&server, usage(100, false)).await;
+    service
+        .refresh_account(account.id())
+        .await
+        .expect("seed exhausted weekly window with credits");
+    // 开启自动使用点数且有可用点数时，QuotaState 仍为 Allowed（非 Exhausted）
+    assert_eq!(
+        store
+            .account("acct_sleep_credits")
+            .expect("account")
+            .quota()
+            .access(),
+        QuotaAccessState::Allowed
+    );
+
+    mount_usage(&server, usage(100, false)).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("initial 30m periodic check")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    // 30 分钟内节流不重复轮询
+    advance_clock(&mut now, 29 * 60).await;
+    service
+        .synchronize_at(now)
+        .await
+        .expect("throttled check within 30m");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    // 30 分钟后再次复核并观测到上游提前重置周额度
+    mount_usage(&server, usage(0, true)).await;
+    advance_clock(&mut now, 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("early reset check at 30m")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    // 周额度已恢复后退出 30 分钟周期复核
+    advance_clock(&mut now, 35 * 60).await;
+    service
+        .synchronize_at(now)
+        .await
+        .expect("recovered account leaves 30m periodic schedule");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+}
+
+#[tokio::test]
+async fn weekly_quota_auto_disabled_account_refreshes_when_used_percent_reaches_100_without_limit_reached()
+{
+    let mut now = SystemTime::now();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_weekly_quota_auto_disabled_account(&store, "acct_sleep_percent_100").await;
+    store.enable_quota_credits("acct_sleep_percent_100");
+    let account = store.account("acct_sleep_percent_100").expect("account");
+    assert!(account.is_weekly_quota_auto_disabled());
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let short_reset = now_secs + 18_000;
+    let week_reset = now_secs + 604_800;
+    let usage = |week_used: u32| {
+        json!({
+            "credits": {"has_credits": true, "unlimited": false, "balance": "50"},
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": 0,
+                    "reset_at": short_reset,
+                    "limit_window_seconds": 18_000,
+                },
+                "secondary_window": {
+                    "used_percent": week_used,
+                    "limit_reached": false,
+                    "reset_at": week_reset,
+                    "limit_window_seconds": 604_800,
+                },
+            }
+        })
+    };
+
+    mount_usage(&server, usage(100)).await;
+    service
+        .refresh_account(account.id())
+        .await
+        .expect("seed 100% weekly window without limit_reached");
+    assert_eq!(
+        store
+            .account("acct_sleep_percent_100")
+            .expect("account")
+            .quota()
+            .access(),
+        QuotaAccessState::Allowed
+    );
+
+    mount_usage(&server, usage(100)).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("initial 30m periodic check")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    advance_clock(&mut now, 29 * 60).await;
+    service
+        .synchronize_at(now)
+        .await
+        .expect("throttled check within 30m");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    mount_usage(&server, usage(0)).await;
+    advance_clock(&mut now, 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("early reset check at 30m")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    advance_clock(&mut now, 35 * 60).await;
+    service
+        .synchronize_at(now)
+        .await
+        .expect("recovered account leaves 30m periodic schedule");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+}
+
+#[tokio::test]
+async fn manually_disabled_credits_account_with_exhausted_weekly_window_skips_periodic_refresh() {
+    let mut now = SystemTime::now();
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account_with_enabled(&store, "acct_manual_disabled_credits", false).await;
+    store.enable_quota_credits("acct_manual_disabled_credits");
+    let account = store
+        .account("acct_manual_disabled_credits")
+        .expect("account");
+    assert!(account.auto_disabled_reason().is_none());
+    assert!(!account.is_weekly_quota_auto_disabled());
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let short_reset = now_secs + 18_000;
+    let week_reset = now_secs + 604_800;
+    let usage = json!({
+        "credits": {"has_credits": true, "unlimited": false, "balance": "50"},
+        "rate_limit": {
+            "allowed": false,
+            "limit_reached": true,
+            "primary_window": {
+                "used_percent": 0,
+                "reset_at": short_reset,
+                "limit_window_seconds": 18_000,
+            },
+            "secondary_window": {
+                "used_percent": 100,
+                "reset_at": week_reset,
+                "limit_window_seconds": 604_800,
+            },
+        }
+    });
+
+    mount_usage(&server, usage.clone()).await;
+    service
+        .refresh_account(account.id())
+        .await
+        .expect("seed exhausted weekly window on manually disabled account");
+    assert_eq!(
+        store
+            .account("acct_manual_disabled_credits")
+            .expect("account")
+            .quota()
+            .access(),
+        QuotaAccessState::Allowed
+    );
+
+    mount_usage(&server, usage).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("manual disabled account skipped on first scan")
+            .updated,
+        0
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+
+    advance_clock(&mut now, 35 * 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("manual disabled account still skipped after 35m")
+            .updated,
+        0
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+}

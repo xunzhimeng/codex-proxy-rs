@@ -12,7 +12,7 @@ pub(crate) fn push_usage_filter(
     alias: &str,
 ) {
     if let Some(value) = &filter.client_api_key_name {
-        query.push(format!(" and {alias}.client_api_key_name_snapshot like "));
+        query.push(format!(" and {alias}.client_api_key_name_snapshot ilike "));
         query.push_bind(literal_contains_pattern(value));
         query.push(" escape '\\'");
     }
@@ -57,9 +57,9 @@ pub(crate) fn push_usage_filter(
     ] {
         let Some(value) = value else { continue };
         let pattern = literal_contains_pattern(value);
-        query.push(format!(" and ({alias}.{first} like "));
+        query.push(format!(" and ({alias}.{first} ilike "));
         query.push_bind(pattern.clone());
-        query.push(format!(" escape '\\' or {alias}.{second} like "));
+        query.push(format!(" escape '\\' or {alias}.{second} ilike "));
         query.push_bind(pattern);
         query.push(" escape '\\')");
     }
@@ -105,7 +105,7 @@ pub(crate) fn push_usage_filter(
     }
     if let Some(value) = &filter.search {
         let pattern = literal_contains_pattern(value);
-        query.push(format!(" and ({alias}.requested_model_id like "));
+        query.push(format!(" and ({alias}.requested_model_id ilike "));
         query.push_bind(pattern.clone());
         for column in [
             "upstream_model_id",
@@ -114,7 +114,7 @@ pub(crate) fn push_usage_filter(
             "provider_account_email_snapshot",
             "provider_account_name_snapshot",
         ] {
-            query.push(format!(" escape '\\' or {alias}.{column} like "));
+            query.push(format!(" escape '\\' or {alias}.{column} ilike "));
             query.push_bind(pattern.clone());
         }
         query.push(" escape '\\'");

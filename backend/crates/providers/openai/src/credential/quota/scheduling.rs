@@ -327,6 +327,27 @@ impl CodexQuotaSchedulingProjection {
     }
 }
 
+fn exhausted_future_weekly_window_reset(
+    snapshot: &CodexAccountQuotaSnapshot,
+    now: SystemTime,
+) -> Option<SystemTime> {
+    snapshot
+        .windows()
+        .iter()
+        .filter(|window| {
+            window.is_account_wide()
+                && window.kind() == CodexQuotaWindowKind::Weekly
+                && (window.limit_reached()
+                    || window
+                        .used_percent()
+                        .is_some_and(|used| used.is_finite() && used >= 100.0))
+        })
+        .filter_map(CodexQuotaWindow::reset_at)
+        .map(SystemTime::from)
+        .filter(|reset| *reset > now)
+        .min()
+}
+
 fn quota_refresh_candidate(
     account: ProviderAccount,
     snapshot: Option<&CodexAccountQuotaSnapshot>,
@@ -345,6 +366,17 @@ fn quota_refresh_candidate(
     }
     // 正常账号首次进入周期候选也要等待宽限期，不能由“无刷新历史”绕过
     let snapshot = snapshot?;
+    if account.is_weekly_quota_auto_disabled()
+        && let Some(weekly_reset) = exhausted_future_weekly_window_reset(snapshot, now)
+    {
+        // 自动休眠期间（含开启点数续命仍维持 Allowed 的账号）保持 30 分钟低频复核，
+        // 以便上游提前重置周额度后触发自动唤醒，同时保留更早窗口到期时的宽限期复核
+        let target_reset = snapshot
+            .earliest_used_window_reset()
+            .map(SystemTime::from)
+            .map_or(weekly_reset, |earliest| earliest.min(weekly_reset));
+        return Some((account, Some(target_reset)));
+    }
     if account.quota_paused() {
         let reset_at = snapshot
             .windows()

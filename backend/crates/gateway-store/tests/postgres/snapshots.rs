@@ -1472,7 +1472,9 @@ async fn queued_history_keeps_frozen_identity_after_configuration_deletion() {
         }
         for (key_name, account_search, expected) in [
             (Some("Original Key"), None, 1),
+            (Some("original key"), None, 1),
             (None, Some("Original Account"), 1),
+            (None, Some("ORIGINAL ACCOUNT"), 1),
             (Some("Original Key"), Some("Original Account"), 1),
             (Some("Original"), None, 1),
             (Some("ginal K"), None, 1),

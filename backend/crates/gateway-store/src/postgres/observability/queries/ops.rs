@@ -399,7 +399,7 @@ fn push_contains_search(statement: &mut QueryBuilder<Postgres>, columns: &[&str]
         if index > 0 {
             statement.push(" or ");
         }
-        statement.push(format!("{column} like "));
+        statement.push(format!("{column} ilike "));
         statement.push_bind(pattern.clone());
         statement.push(" escape '\\'");
     }

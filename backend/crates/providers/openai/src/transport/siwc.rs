@@ -168,17 +168,29 @@ pub(crate) fn has_encrypted_history(body: &Map<String, Value>) -> bool {
         })
 }
 
-/// 账号隔离会清除无归属的 conversation，须在此之前拒绝无法解析的引用
-pub(crate) fn validate(body: &Map<String, Value>) -> Result<(), ProviderError> {
-    if ["conversation", "prompt"]
+fn has_conversation_or_prompt_reference(body: &Map<String, Value>) -> bool {
+    ["conversation", "prompt"]
         .iter()
         .any(|key| body.get(*key).is_some_and(|v| !v.is_null()))
-    {
+}
+
+fn is_background_request(body: &Map<String, Value>) -> bool {
+    body.get("background") == Some(&Value::Bool(true))
+}
+
+/// 检查请求是否包含 SIWC 校验将拒绝的顶层字段（非空 `conversation` / `prompt` 或 `background: true`）
+pub(crate) fn has_rejected_request_options(body: &Map<String, Value>) -> bool {
+    has_conversation_or_prompt_reference(body) || is_background_request(body)
+}
+
+/// 账号隔离会清除无归属的 conversation，须在此之前拒绝无法解析的引用
+pub(crate) fn validate(body: &Map<String, Value>) -> Result<(), ProviderError> {
+    if has_conversation_or_prompt_reference(body) {
         return Err(ProviderError::invalid_request(
             "Sign in with ChatGPT does not support conversation or prompt references.",
         ));
     }
-    if body.get("background") == Some(&Value::Bool(true)) {
+    if is_background_request(body) {
         return Err(ProviderError::invalid_request(
             "Sign in with ChatGPT does not support background responses.",
         ));

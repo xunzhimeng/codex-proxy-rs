@@ -17,13 +17,10 @@ use gateway_core::{
 use super::{PageSize, Revision, account_groups::AccountGroupRef, observability::TimeRange};
 
 pub use gateway_core::account::{
-    AccountConcurrencyLimit, AccountErrorReason, AccountStatus, AccountStatusFacts,
-    AccountStatusProjection, AccountWeight, CredentialState, QuotaAccessState, QuotaEvidence,
-    QuotaState, resolve_account_status,
+    AUTO_DISABLED_REASON_WEEKLY_QUOTA, AccountConcurrencyLimit, AccountErrorReason, AccountStatus,
+    AccountStatusFacts, AccountStatusProjection, AccountWeight, CredentialState, QuotaAccessState,
+    QuotaEvidence, QuotaState, resolve_account_status,
 };
-
-/// 7 天周额度耗尽触发自动休眠的持久化原因标识
-pub const AUTO_DISABLED_REASON_WEEKLY_QUOTA: &str = "weekly_quota_exhausted";
 
 /// 账号可用的管理操作
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
