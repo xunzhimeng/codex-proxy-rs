@@ -18,6 +18,7 @@ const props = defineProps<{
   exportDisabledReason: string
   groups: AccountGroupRef[]
   groupsLoading: boolean
+  persistedGroupLabel?: string
 }>()
 
 const emit = defineEmits<{
@@ -35,22 +36,38 @@ const status = defineModel<string>('status', { required: true })
 const authenticationKind = defineModel<string>('authenticationKind', { required: true })
 const provider = defineModel<string>('provider', { required: true })
 const group = defineModel<string>('group', { required: true })
-const groupOptions = computed(() => [
-  {
-    label: t('accounts.filters.allGroups'),
-    value: '',
-  },
-  {
-    label: t('accounts.filters.ungroupedAccounts'),
-    value: 'ungrouped',
-  },
-  ...props.groups.map(group => ({
-    label: group.enabled
-      ? group.name
-      : t('accounts.filters.disabled', { name: group.name }),
-    value: group.id,
-  })),
-])
+const groupOptions = computed(() => {
+  const items = props.groups.map(item => ({
+    label: item.enabled
+      ? item.name
+      : t('accounts.filters.disabled', { name: item.name }),
+    value: item.id,
+  }))
+
+  // 首屏分组目录尚未就绪或瞬时加载失败时补入缓存展示名，避免下拉框闪现原始分组 ID
+  if (
+    group.value
+    && group.value !== 'ungrouped'
+    && !props.groups.some(item => item.id === group.value)
+  ) {
+    items.push({
+      label: props.persistedGroupLabel || t('accounts.filters.groupLabel'),
+      value: group.value,
+    })
+  }
+
+  return [
+    {
+      label: t('accounts.filters.allGroups'),
+      value: '',
+    },
+    {
+      label: t('accounts.filters.ungroupedAccounts'),
+      value: 'ungrouped',
+    },
+    ...items,
+  ]
+})
 </script>
 
 <template>

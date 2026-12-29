@@ -10,6 +10,7 @@ import { useUsageInsights } from './useUsageInsights'
 
 interface UseUsageRecordsTableOptions {
   timeRangeParams: Readonly<Ref<UsageTimeRangeParams>>
+  refreshTimeRangeEnd: () => void
   latestTimeRangeParams: () => UsageTimeRangeParams
   status: Readonly<Ref<UsageRecordStatus>>
   errorOrigin: Readonly<Ref<UsageErrorOrigin | 'all'>>
@@ -58,9 +59,9 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
     total: totalRecords.value,
   }))
 
-  function snapshot() {
+  function snapshot(range: UsageTimeRangeParams = options.latestTimeRangeParams()) {
     return {
-      ...options.latestTimeRangeParams(),
+      ...range,
       provider: providerQuery.value || undefined,
       ...filterParams.value,
       status: options.status.value,
@@ -77,14 +78,15 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
       || tableParams.model !== filter.model
   }
 
-  function reloadLatestTable() {
-    tableParams = snapshot()
+  function reloadLatestTable(range?: UsageTimeRangeParams) {
+    tableParams = snapshot(range)
     return table.reloadFromStart()
   }
 
   async function loadUsageRecords() {
+    const range = options.timeRangeParams.value
     await Promise.all([
-      reloadLatestTable(),
+      reloadLatestTable(range),
       loadUsageAnalytics(scopedParams()),
     ])
   }
@@ -94,7 +96,9 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
       return
     refreshingList.value = true
     try {
-      await withMinimumDuration(reloadLatestTable)
+      // 同步推进统计截止时间并刷新顶部卡片与图表，保持整页口径一致
+      options.refreshTimeRangeEnd()
+      await withMinimumDuration(loadUsageRecords)
     }
     finally {
       refreshingList.value = false
@@ -123,6 +127,7 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
   })
 
   watch(providerQuery, () => {
+    options.refreshTimeRangeEnd()
     void loadUsageRecords()
   })
 

@@ -18,6 +18,7 @@ import UsageTimeCell from '@/components/usage-records-table/UsageTimeCell.vue'
 import UsageTokenCell from '@/components/usage-records-table/UsageTokenCell.vue'
 import UsageTransportCell from '@/components/usage-records-table/UsageTransportCell.vue'
 import UsageRecordStatusFilter from '@/components/UsageRecordStatusFilter.vue'
+import { migrateLegacyTableColumns } from '@/utils/table'
 
 defineProps<{ rows: KeyUsageRecord[], pagination: Pagination, loading: boolean }>()
 
@@ -26,8 +27,11 @@ defineEmits<{ pageChange: [page: number], pageSizeChange: [size: number] }>()
 const { t } = useI18n({ useScope: 'global' })
 
 const kind = defineModel<KeyUsageRecordKind>('kind', { required: true })
+migrateLegacyTableColumns('key-usage-records', 'key-usage-records-v2', {
+  ensureVisibleKeys: ['createdAtDisplay'],
+})
 const columns = computed(() => defineTableColumns<KeyUsageRecord>(usageDataColumns.value))
-const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(columns, 'key-usage-records')
+const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(columns, 'key-usage-records-v2')
 </script>
 
 <template>

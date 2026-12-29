@@ -351,6 +351,7 @@
       "exportSelected": "Export ({count})",
       "importTasks": "Import tasks",
       "importAccount": "Import",
+      "refreshAccounts": "Refresh accounts",
       "editSelected": "Edit ({count})"
     },
     "daybreak": {

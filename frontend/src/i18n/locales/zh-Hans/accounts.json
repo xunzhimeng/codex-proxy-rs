@@ -351,6 +351,7 @@
       "exportSelected": "导出 ({count})",
       "importTasks": "导入任务",
       "importAccount": "导入账号",
+      "refreshAccounts": "刷新账号列表",
       "editSelected": "编辑 ({count})"
     },
     "daybreak": {

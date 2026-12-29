@@ -19,6 +19,7 @@ const modelDisplay = computed(() => usageModelDisplay(props.record))
 <template>
   <div class="inline-grid max-w-full gap-1">
     <code
+      data-overflow-tooltip
       class="block max-w-full truncate font-mono text-z-sm leading-none font-heavy text-z-text"
     >
       {{ modelDisplay.primary }}
@@ -34,7 +35,7 @@ const modelDisplay = computed(() => usageModelDisplay(props.record))
           aria-hidden="true"
         />
       </IconHintPopover>
-      <code class="block truncate font-mono text-z-xs leading-none font-bold">
+      <code data-overflow-tooltip class="block min-w-0 truncate font-mono text-z-xs leading-none font-bold">
         {{ modelDisplay.secondary }}
       </code>
     </div>

@@ -78,6 +78,7 @@ const {
   handlePageSizeChange,
 } = useUsageRecordsTable({
   timeRangeParams,
+  refreshTimeRangeEnd,
   latestTimeRangeParams,
   status: recordView,
   errorOrigin,

@@ -25,7 +25,7 @@ const description = computed(() => t('usage.transportDirection', {
     <span
       v-for="transport in transports"
       :key="transport"
-      class="inline-flex h-6 min-w-10 items-center justify-center px-2 font-mono text-z-sm leading-none font-bold"
+      class="inline-flex h-5.5 min-w-8.5 items-center justify-center px-1.5 font-mono text-z-xs leading-none font-bold"
       :class="usageTransportTypeClass(transport)"
     >
       {{ transport }}

@@ -47,6 +47,7 @@ const { t } = useI18n({ useScope: 'global' })
   >
     <template #clientApiKeyName="{ displayValue }">
       <span
+        data-overflow-tooltip
         class="block max-w-full truncate font-mono text-z-sm leading-none font-bold text-z-text"
       >
         {{ displayValue }}
@@ -56,6 +57,7 @@ const { t } = useI18n({ useScope: 'global' })
     <template #provider="{ row }">
       <ProviderIconGroup
         icon-hints
+        size="sm"
         :platform-icon="row.platformIcon" :provider="String(row.provider || '')"
         :authentication-kind="row.authenticationKind"
       />
@@ -65,6 +67,7 @@ const { t } = useI18n({ useScope: 'global' })
       <UsageAccountCell :record="row" />
       <span
         v-if="row.accountNotes?.trim()"
+        data-overflow-tooltip
         class="mt-1 block max-w-full truncate text-z-xs font-emphasis text-z-text-quaternary"
       >
         {{ row.accountNotes }}
@@ -80,7 +83,7 @@ const { t } = useI18n({ useScope: 'global' })
           :upstream-peer="row.accountUpstreamPeer"
           :plan-type="row.accountPlanType"
           :plan-type-display="row.accountPlanTypeDisplay || ''"
-          size="sm"
+          size="xs"
         />
       </div>
     </template>

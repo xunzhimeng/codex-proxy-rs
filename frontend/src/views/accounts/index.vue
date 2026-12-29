@@ -3,15 +3,17 @@ import type { Account } from '@/api'
 
 import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZPageHeader, ZPagination, ZPopover, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
 
-import { CalendarClock, ChevronDown } from '@lucide/vue'
+import { CalendarClock, ChevronDown, RefreshCw } from '@lucide/vue'
 import { useElementSize } from '@vueuse/core'
 import { computed, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
+import IconHintPopover from '@/components/IconHintPopover.vue'
 import LastUsedAtCell from '@/components/LastUsedAtCell.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useAccountGroupCatalog } from '@/composables/useAccountGroupCatalog'
+import { useAsyncAction } from '@/composables/useAsyncAction'
 import { accountIdentityLabel } from '@/utils/accountIdentity'
 import AccountConcurrencyModal from './components/account-concurrency-modal/index.vue'
 import AccountConnectionTestModal from './components/account-connection-test-modal/index.vue'
@@ -78,6 +80,13 @@ const tableColumns = computed(() => {
     : column)
 })
 const {
+  groups,
+  loading: groupsLoading,
+  error: groupsError,
+  loadGroups,
+} = useAccountGroupCatalog({ immediate: false })
+
+const {
   loading,
   accounts,
   loadAccounts,
@@ -87,6 +96,7 @@ const {
   authenticationKindQuery,
   statusQuery,
   groupQuery,
+  persistedGroupLabel,
   sort,
   accountSummary,
   accountPagination,
@@ -94,13 +104,11 @@ const {
   handlePageChange,
   handlePageSizeChange,
   handleSortChange,
-} = useAccountsQuery()
-
-const {
+} = useAccountsQuery({
   groups,
-  loading: groupsLoading,
+  groupsError,
   loadGroups,
-} = useAccountGroupCatalog()
+})
 
 const {
   selectedIds,
@@ -129,6 +137,34 @@ function finishBatchEdit() {
 }
 
 const importTasks = useAccountImportTasks({ reload: reloadAccountsAndGroups })
+const refreshIcon = useTemplateRef<HTMLSpanElement>('refreshIcon')
+const { loading: refreshing, run: runRefresh } = useAsyncAction()
+
+function refreshAccountsPage() {
+  if (loading.value || refreshing.value)
+    return
+  return runRefresh(async () => {
+    try {
+      await Promise.all([
+        // background 保留当前页码与已渲染行、不闪整表遮罩；不传 silent 以保留手动刷新失败提示
+        loadAccounts({ background: true }),
+        loadGroups(),
+        importTasks.refresh(true),
+      ])
+    }
+    finally {
+      // 数据立即更新，图标按实际动画进度转完当前圈再停
+      const spin = refreshIcon.value?.getAnimations()[0]
+      if (spin?.effect) {
+        const { currentIteration, progress } = spin.effect.getComputedTiming()
+        if (!currentIteration || progress !== 0) {
+          spin.effect.updateTiming({ iterations: (currentIteration ?? 0) + 1 })
+          await spin.finished.catch(() => undefined)
+        }
+      }
+    }
+  })
+}
 const {
   open: showImportTasks,
   tasks: recentImportTasks,
@@ -195,6 +231,7 @@ const {
           v-model:group="groupQuery"
           :groups="groups"
           :groups-loading="groupsLoading"
+          :persisted-group-label="persistedGroupLabel"
           :selected-count="selectedIds.size"
           :batch-deleting="batchDeleting"
           :exporting-accounts="exportingAccounts"
@@ -224,6 +261,25 @@ const {
               @reorder="setColumnOrder"
               @reset="resetColumns"
             />
+            <IconHintPopover :label="t('accounts.filters.refreshAccounts')">
+              <template #reference="{ label }">
+                <ZIconButton
+                  variant="plain"
+                  size="default"
+                  :aria-label="label"
+                  :loading="refreshing"
+                  :disabled="loading || refreshing"
+                  @click="refreshAccountsPage"
+                >
+                  <template #loading>
+                    <span ref="refreshIcon" class="inline-flex origin-center animate-spin motion-reduce:animate-none will-change-transform">
+                      <RefreshCw class="size-4.5" aria-hidden="true" />
+                    </span>
+                  </template>
+                  <RefreshCw class="size-4.5" aria-hidden="true" />
+                </ZIconButton>
+              </template>
+            </IconHintPopover>
           </template>
         </AccountFilters>
       </template>
