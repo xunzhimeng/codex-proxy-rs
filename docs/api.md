@@ -3710,6 +3710,8 @@ Dashboard 的当前账号摘要包含 `upstream`，结构与账号列表一致�
 
 调用方使用 `metric` 标识系列，字段顺序和展示文本不能作为标识
 
+`kind=latency` 时，首页汇总和趋势接口的 `summary[]` 按整个查询区间的有效样本计算首 Token P95、总耗时 P95 和输出速率 P50，与相同时间范围、未筛选平台的响应性能卡片口径一致。折线上的每个点只统计对应时间桶内的样本
+
 `points[]` 提供趋势图与首页卡片使用的请求数、Tokens、缓存比例、错误数、成功率、
 `latencyValue`、首 Token P95、总延迟 P95 和输出吞吐 P50，以及时间标签与展示值
 请求并发与内部调度等待通过 `/api/admin/usage/insights/performance?metric=load` 查询
