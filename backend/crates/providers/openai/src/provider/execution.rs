@@ -1782,6 +1782,9 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
             .map(turn_state::token_hash);
         let outbound_turn_state_hash = response.outbound_turn_state_hash;
         let outbound_routing_cookie = response.outbound_routing_cookie;
+        let websocket_reused = response
+            .websocket_pool_decision
+            .is_some_and(|decision| decision.is_reuse());
         let http_status_ok = response.diagnostics.status_code == Some(200);
         if let Some(turn_state) = response.turn_state.as_deref() {
             turn_state_owners.record(turn_state, active_account.id());
@@ -2100,6 +2103,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                     &turn_state_owners,
                     active_account.id(),
                     response_transport,
+                    websocket_reused,
                     outbound_turn_state_hash,
                     outbound_routing_cookie,
                     response_turn_state_hash,
@@ -2301,6 +2305,7 @@ fn cold_response_stream(response: ColdResponse) -> EventStream {
                 &turn_state_owners,
                 active_account.id(),
                 response_transport,
+                websocket_reused,
                 outbound_turn_state_hash,
                 outbound_routing_cookie,
                 response_turn_state_hash,
@@ -2376,6 +2381,7 @@ fn finalize_turn_state_observation(
     turn_state_owners: &turn_state::TurnStateOwnershipCache,
     account_id: &gateway_core::account::ProviderAccountId,
     transport: CodexBackendTransport,
+    websocket_reused: bool,
     outbound_turn_state_hash: Option<[u8; 32]>,
     outbound_routing_cookie: bool,
     response_turn_state_hash: Option<[u8; 32]>,
@@ -2448,13 +2454,22 @@ fn finalize_turn_state_observation(
         }
     } else {
         ctx.single_verified_incoming_hash.map(|incoming_hash| {
-            turn_state_owners.observe_completed_turn(
-                account_id,
-                transport,
-                ctx.session_hash,
-                incoming_hash,
-                response_turn_state_hash,
-            )
+            if websocket_reused {
+                // 复用已建连的 WS 连接不会重新握手，response.turn_state 只是建连时缓存的旧票据快照，
+                // 不能当作本轮上游新签发票据来判定换票，否则下游携带历史旧票时每轮复用都会误报 rotated。
+                turn_state::TurnStateObservationReport::skipped(
+                    transport,
+                    "reused_websocket_connection",
+                )
+            } else {
+                turn_state_owners.observe_completed_turn(
+                    account_id,
+                    transport,
+                    ctx.session_hash,
+                    incoming_hash,
+                    response_turn_state_hash,
+                )
+            }
         })
     };
 

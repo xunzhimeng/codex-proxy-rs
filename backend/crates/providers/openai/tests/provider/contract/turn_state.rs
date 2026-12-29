@@ -1807,3 +1807,155 @@ async fn passive_rotation_tracks_per_session_streak_independently_and_bounds_cap
         "newest session must remain in the bounded streak map"
     );
 }
+
+#[tokio::test]
+async fn passive_rotation_skips_reused_websocket_connections_while_keeping_fresh_handshake_detection()
+ {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_session_affinity").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        async fn send_turn(
+            ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+            resp_id: String,
+            emit_metadata_token: Option<&'static str>,
+        ) {
+            let created = json!({
+                "type": "response.created",
+                "response": {"id": resp_id, "model": "gpt-5.4", "status": "in_progress", "output": []}
+            });
+            let completed = json!({
+                "type": "response.completed",
+                "response": {
+                    "id": resp_id,
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                }
+            });
+            ws.send(Message::Text(created.to_string().into()))
+                .await
+                .unwrap();
+            if let Some(tok) = emit_metadata_token {
+                ws.send(Message::Text(
+                    json!({
+                        "type": "response.metadata",
+                        "headers": {"x-codex-turn-state": [tok]}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            ws.send(Message::Text(completed.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        // 连接 1：首次建连签发 ws-tok-1，完成后关闭连接模拟后续重连
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws1 = crate::transport::accept_codex_test_websocket_with(stream, |_, response| {
+            response
+                .headers_mut()
+                .append("x-codex-turn-state", "ws-tok-1".parse().unwrap());
+        })
+        .await;
+        ws1.next().await.unwrap().unwrap();
+        send_turn(&mut ws1, "resp_ws_0".to_owned(), None).await;
+        ws1.close(None).await.unwrap();
+
+        // 连接 2：重连握手签发 ws-tok-2，并在后续复用轮次模拟上游 response.metadata 携带 ws-tok-2
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws2 = crate::transport::accept_codex_test_websocket_with(stream, |_, response| {
+            response
+                .headers_mut()
+                .append("x-codex-turn-state", "ws-tok-2".parse().unwrap());
+        })
+        .await;
+        for turn in 1..=3 {
+            loop {
+                match ws2.next().await.unwrap().unwrap() {
+                    Message::Text(_) => break,
+                    Message::Ping(payload) => ws2.send(Message::Pong(payload)).await.unwrap(),
+                    other => panic!("expected response.create text frame, got {other:?}"),
+                }
+            }
+            let meta_tok = if turn >= 2 { Some("ws-tok-2") } else { None };
+            send_turn(&mut ws2, format!("resp_ws_{turn}"), meta_tok).await;
+        }
+        ws2.close(None).await.unwrap();
+    });
+
+    let ws_request = |turn_id: &str, token: Option<&str>| {
+        let mut body = session_turn_body("sess-ws-reuse", turn_id, "gpt-5.4");
+        body["prompt_cache_key"] = json!("sess-ws-reuse");
+        let Operation::Generate(generate) = full_request(body, token, true) else {
+            unreachable!();
+        };
+        Operation::Generate(
+            generate.with_provider_session_state(
+                ProviderSessionState::new(
+                    "openai",
+                    Map::from_iter([
+                        ("account_id".to_owned(), json!("acct_session_affinity")),
+                        ("conversation_id".to_owned(), json!("conv-ws-reuse")),
+                        ("continuation_scope".to_owned(), json!("persisted")),
+                    ]),
+                )
+                .unwrap(),
+            ),
+        )
+    };
+    let provider = provider_with_base_url(&store, base_url);
+
+    // 1) 首轮建连拿到 ws-tok-1（无 incoming 票据，不触发换票判定）
+    let first = collect_turn_state_check(
+        &provider,
+        ws_request("turn-0", None),
+        context("req_ws_reuse_0", CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert!(first.is_none());
+    // 等服务端关闭 ws1 帧到达客户端连接池，确保下一轮走 ws_new 新建连接 2
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2) 新建连接 2（ws_new），下游仍携带旧票 ws-tok-1，101 握手返回 ws-tok-2 -> 真实新建连换票记 1 次 rotated
+    let fresh_handshake = collect_turn_state_check(
+        &provider,
+        ws_request("turn-1", Some("ws-tok-1")),
+        context("req_ws_reuse_1", CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .expect("fresh websocket handshake should emit turnStateCheck");
+    assert_eq!(fresh_handshake["transport"], "websocket");
+    assert_eq!(fresh_handshake["status"], "rotated");
+    assert_eq!(fresh_handshake["sessionStreak"], 1);
+
+    // 3) 后续 2 轮复用同一条 WS 连接（ws_reused），即便上游在 response.metadata 里带出 ws-tok-2
+    //    且下游仍带旧票 ws-tok-1，也不得再重复误报 rotated
+    for turn in 2..=3 {
+        let reused = collect_turn_state_check(
+            &provider,
+            ws_request(&format!("turn-{turn}"), Some("ws-tok-1")),
+            context(&format!("req_ws_reuse_{turn}"), CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .expect("reused websocket turn should emit skipped turnStateCheck");
+        assert_eq!(reused["transport"], "websocket");
+        assert_eq!(reused["status"], "skipped");
+        assert_eq!(reused["reason"], "reused_websocket_connection");
+        assert_eq!(reused["sessionStreak"], 0);
+        assert_eq!(reused["suspected"], false);
+    }
+
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
