@@ -236,6 +236,16 @@ enum KnownChatgptPlan {
     EduPro,
 }
 
+fn known_plan(plan: &str) -> Option<KnownChatgptPlan> {
+    let normalized = plan.trim().to_ascii_lowercase();
+    let plan = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&normalized);
+    KnownChatgptPlan::deserialize(plan).ok()
+}
+
+pub(super) fn known_plan_name(plan: &str) -> Option<&'static str> {
+    known_plan(plan).map(KnownChatgptPlan::raw_value)
+}
+
 impl KnownChatgptPlan {
     const fn raw_value(self) -> &'static str {
         match self {
