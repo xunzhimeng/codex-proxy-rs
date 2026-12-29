@@ -553,7 +553,7 @@ async fn disabled_credits_account_with_exhausted_weekly_window_refreshes_periodi
 
 #[tokio::test]
 async fn weekly_quota_auto_disabled_account_refreshes_when_used_percent_reaches_100_without_limit_reached()
-{
+ {
     let mut now = SystemTime::now();
     let store = Arc::new(MemoryAccountStore::default());
     create_weekly_quota_auto_disabled_account(&store, "acct_sleep_percent_100").await;
