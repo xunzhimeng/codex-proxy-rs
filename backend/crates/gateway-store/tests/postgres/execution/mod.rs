@@ -2469,7 +2469,7 @@ async fn key_limits_are_local_failures_without_execution_or_recovered_quota() {
     let Some(database) = TestDatabase::create("key_limit_rejection").await else {
         return;
     };
-    let store = crate::postgres::execution_store(&database.pool);
+    let store = PgExecutionStore::new(database.pool.clone());
     let repository = observability_repository(&database.pool);
     let request = accepted_request("req_key_limit");
     let range = zero_attempt_range(&request);

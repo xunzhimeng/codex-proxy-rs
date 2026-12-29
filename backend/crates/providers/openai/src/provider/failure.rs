@@ -1113,7 +1113,13 @@ pub(super) fn map_stream_error(
     let allows_pre_delivery_retry = stream_transport_allows_pre_delivery_retry(&error);
     let websocket_failure = error.transport() == Some(CodexBackendTransport::WebSocket);
     let mut failure = if let Some(failure) = error.upstream_failure() {
-        map_upstream_failure(failure, None, ReplayBoundary::BeforeSemanticOutput, account)
+        map_upstream_failure(
+            failure,
+            None,
+            ReplayBoundary::BeforeSemanticOutput,
+            account,
+            None,
+        )
     } else {
         map_client_error(error, UpstreamSendState::Sent, None)
     };

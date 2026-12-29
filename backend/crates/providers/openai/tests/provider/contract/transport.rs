@@ -76,7 +76,7 @@ async fn http_model_etag_never_renews_a_catalog_or_overrides_its_etag() {
                 revision: account.revision(),
                 plan: account.plan_type().map(str::to_owned),
                 etag: Some(CATALOG_TAG.to_owned()),
-                observed_at: SystemTime::now() - Duration::from_mins(61),
+                observed_at: SystemTime::now() - Duration::from_hours(6) - Duration::from_mins(1),
             },
             &document,
         )

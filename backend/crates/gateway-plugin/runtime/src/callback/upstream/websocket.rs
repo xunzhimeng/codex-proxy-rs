@@ -105,7 +105,7 @@ pub(super) async fn open(
         client,
         network,
         call,
-        maximum_buffered_body_bytes,
+        maximum_payload,
         ..
     } = *http;
     if !payload.is_empty() || !managed.websocket_allowed {
@@ -166,12 +166,8 @@ pub(super) async fn open(
     let mut trailers = Vec::new();
     let mut payload = Vec::new();
     if let Some(body) = response.body.as_mut() {
-        while let Some(chunk) = body
-            .read(wire::HTTP_CHUNK_BYTES)
-            .await
-            .map_err(http_error)?
-        {
-            if payload.len() + chunk.len() > maximum_buffered_body_bytes {
+        while let Some(chunk) = body.read(64 * 1024).await.map_err(http_error)? {
+            if payload.len() + chunk.len() > maximum_payload {
                 return Err(invalid());
             }
             payload.extend_from_slice(&chunk);

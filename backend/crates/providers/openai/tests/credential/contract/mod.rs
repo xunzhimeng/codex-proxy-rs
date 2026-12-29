@@ -1991,7 +1991,6 @@ async fn plan_change_restores_selection_after_an_incomplete_quota_refresh() {
         .record_failure(
             selected.account(),
             &oauth_auth("at-primary"),
-            None,
             CodexAccountFailure::UsageLimitExhausted {
                 reset_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(reset as u64)),
                 window_minutes: Some(300),

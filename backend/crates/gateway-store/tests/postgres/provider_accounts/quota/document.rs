@@ -249,7 +249,7 @@ async fn quota_merge_can_only_replace_the_snapshot_it_read() {
             notes: None,
             enabled: None,
             concurrency_limit: None,
-            rpm_limit: None,
+            client_profile: None,
             weight: None,
             model_access: None,
             group_ids: None,

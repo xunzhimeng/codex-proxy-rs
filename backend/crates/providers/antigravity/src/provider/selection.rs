@@ -122,6 +122,7 @@ impl AntigravityProvider {
                 None => None,
             };
             if let Some(affinity) = &affinity {
+                selection.bound_session_account = affinity.bound_account().cloned();
                 affinity.apply_preference(&mut selection);
             }
             for candidate in &accounts {

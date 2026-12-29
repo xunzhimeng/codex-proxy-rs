@@ -1295,7 +1295,7 @@ where
                 }
             }
         }
-        let context = AttemptContext::new(
+        let mut context = AttemptContext::new(
             RequestAttemptContext::new(self.request_id.clone(), self.client_api_key_ref.clone())
                 .with_account_error_protection(
                     (!self.account_selection.is_diagnostic()

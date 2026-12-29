@@ -718,7 +718,7 @@ impl CodexBackendClient {
         Ok(PreparedResponseTransport {
             requirement,
             route: PreparedResponseRoute::WebSocket(Box::new(PreparedWebSocketRoute {
-                automatic_continuation: projection.prefix.is_some(),
+                automatic_continuation: !projection.prefix.is_empty(),
                 request: websocket_create,
                 prepared,
             })),
