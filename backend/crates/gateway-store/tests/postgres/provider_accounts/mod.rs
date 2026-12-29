@@ -1685,6 +1685,230 @@ async fn terminal_admin_quota_windows_assign_crossing_requests_by_completion() {
 }
 
 #[tokio::test]
+async fn batched_quota_windows_preserve_distinct_account_bounds_and_boundaries() {
+    let Some(database) = TestDatabase::create("quota_batched_distinct_windows").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    repository
+        .insert_provider_account(account("acct_batch_a", "user-batch-a"))
+        .await
+        .unwrap();
+    repository
+        .insert_provider_account(account("acct_batch_b", "user-batch-b"))
+        .await
+        .unwrap();
+    // 构造错位且非整 15 分钟边界的多账号窗口，覆盖 1h 桶、15m 桶、边际事实、跨界请求与待投影覆盖
+    let now = Utc::now().trunc_subsecs(6);
+    let start_a = now - TimeDelta::hours(4) - TimeDelta::minutes(7) - TimeDelta::seconds(13);
+    let end_a = start_a + TimeDelta::hours(5);
+    let start_b = now - TimeDelta::hours(3) - TimeDelta::minutes(22) - TimeDelta::seconds(5);
+    let end_b = start_b + TimeDelta::hours(5);
+    let week_a = start_a - TimeDelta::days(3);
+    let week_b = start_b - TimeDelta::days(2);
+
+    for seed in [
+        // acct_batch_a: 整小时桶、15m 桶、跨 Start 边界、跨 End 边界、7 天老请求
+        ModelRequestSeed {
+            request_id: "batch_a_week",
+            account_id: "acct_batch_a",
+            provider_kind: "openai",
+            model: "gpt-a-week",
+            total_tokens: 100,
+            cost_amount: "1.00",
+            started_at: week_a + TimeDelta::hours(2),
+        },
+        ModelRequestSeed {
+            request_id: "batch_a_hour",
+            account_id: "acct_batch_a",
+            provider_kind: "openai",
+            model: "gpt-a-main",
+            total_tokens: 200,
+            cost_amount: "2.00",
+            started_at: start_a + TimeDelta::hours(2),
+        },
+        ModelRequestSeed {
+            request_id: "batch_a_edge",
+            account_id: "acct_batch_a",
+            provider_kind: "openai",
+            model: "gpt-a-main",
+            total_tokens: 50,
+            cost_amount: "0.50",
+            started_at: start_a + TimeDelta::minutes(3),
+        },
+        ModelRequestSeed {
+            request_id: "batch_a_cross_start",
+            account_id: "acct_batch_a",
+            provider_kind: "openai",
+            model: "gpt-a-main",
+            total_tokens: 30,
+            cost_amount: "0.30",
+            started_at: start_a - TimeDelta::seconds(10),
+        },
+        // acct_batch_b: 错位窗口与独立模型
+        ModelRequestSeed {
+            request_id: "batch_b_hour",
+            account_id: "acct_batch_b",
+            provider_kind: "openai",
+            model: "gpt-b-main",
+            total_tokens: 400,
+            cost_amount: "4.00",
+            started_at: start_b + TimeDelta::hours(1) + TimeDelta::minutes(30),
+        },
+        ModelRequestSeed {
+            request_id: "batch_b_cross_end",
+            account_id: "acct_batch_b",
+            provider_kind: "openai",
+            model: "gpt-b-main",
+            total_tokens: 60,
+            cost_amount: "0.60",
+            started_at: end_b - TimeDelta::seconds(5),
+        },
+    ] {
+        seed_model_request(&database.pool, seed).await.unwrap();
+    }
+    sqlx::query("update model_requests set completed_at=$1 where id='batch_a_cross_start'")
+        .bind(start_a + TimeDelta::seconds(2))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("update model_requests set completed_at=$1 where id='batch_b_cross_end'")
+        .bind(end_b + TimeDelta::seconds(5))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+    let windows = vec![
+        AccountUsageWindowQuery {
+            account_id: "acct_batch_a".into(),
+            key: "primary".into(),
+            range: TimeRange {
+                start: start_a,
+                end: end_a,
+            },
+            models: None,
+        },
+        AccountUsageWindowQuery {
+            account_id: "acct_batch_a".into(),
+            key: "secondary".into(),
+            range: TimeRange {
+                start: week_a,
+                end: end_a,
+            },
+            models: None,
+        },
+        AccountUsageWindowQuery {
+            account_id: "acct_batch_a".into(),
+            key: "secondary-filtered".into(),
+            range: TimeRange {
+                start: week_a,
+                end: end_a,
+            },
+            models: Some(["gpt-a-week".into()].into()),
+        },
+        AccountUsageWindowQuery {
+            account_id: "acct_batch_b".into(),
+            key: "primary".into(),
+            range: TimeRange {
+                start: start_b,
+                end: end_b,
+            },
+            models: None,
+        },
+        AccountUsageWindowQuery {
+            account_id: "acct_batch_b".into(),
+            key: "secondary".into(),
+            range: TimeRange {
+                start: week_b,
+                end: end_b + TimeDelta::minutes(1),
+            },
+            models: None,
+        },
+    ];
+
+    let store = admin_account_store(&database.pool);
+    let before_drain = store.load_account_usage_by_windows(&windows).await.unwrap();
+    super::drain_analytics(&database.pool).await;
+    let after_drain = store.load_account_usage_by_windows(&windows).await.unwrap();
+    assert_eq!(after_drain, before_drain);
+
+    fn find<'a>(
+        rows: &'a [gateway_admin::model::accounts::AccountUsageWindowResult],
+        account_id: &str,
+        key: &str,
+    ) -> &'a gateway_admin::model::accounts::AccountUsage {
+        &rows
+            .iter()
+            .find(|r| r.account_id == account_id && r.key == key)
+            .unwrap()
+            .usage
+    }
+    // acct_batch_a primary: hour(200) + edge(50) + cross_start(30) = 280
+    assert_eq!(
+        (
+            find(&after_drain, "acct_batch_a", "primary").request_count,
+            find(&after_drain, "acct_batch_a", "primary").total_tokens
+        ),
+        (3, Some(280))
+    );
+    // acct_batch_a secondary: week(100) + 280 = 380; filtered 仅含 gpt-a-week(100)
+    assert_eq!(
+        find(&after_drain, "acct_batch_a", "secondary").total_tokens,
+        Some(380)
+    );
+    assert_eq!(
+        find(&after_drain, "acct_batch_a", "secondary-filtered").total_tokens,
+        Some(100)
+    );
+    // acct_batch_b primary 扣掉跨出 end_b 的 batch_b_cross_end(60)，仅余 400
+    assert_eq!(
+        (
+            find(&after_drain, "acct_batch_b", "primary").request_count,
+            find(&after_drain, "acct_batch_b", "primary").total_tokens
+        ),
+        (1, Some(400))
+    );
+    // acct_batch_b secondary 覆盖到 end_b+1m，包含两笔共 460
+    assert_eq!(
+        (
+            find(&after_drain, "acct_batch_b", "secondary").request_count,
+            find(&after_drain, "acct_batch_b", "secondary").total_tokens
+        ),
+        (2, Some(460))
+    );
+
+    // 投影后再修改源请求为待投影状态，批量查询结果须与单窗口及排空后完全一致
+    sqlx::query("update model_requests set total_tokens=250 where id='batch_a_hour'")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let with_pending = store.load_account_usage_by_windows(&windows).await.unwrap();
+    assert_eq!(
+        find(&with_pending, "acct_batch_a", "primary").total_tokens,
+        Some(330)
+    );
+    for single in &windows {
+        let one = store
+            .load_account_usage_by_windows(std::slice::from_ref(single))
+            .await
+            .unwrap();
+        assert_eq!(
+            &one[0],
+            with_pending
+                .iter()
+                .find(|r| r.account_id == single.account_id && r.key == single.key)
+                .unwrap()
+        );
+    }
+    super::drain_analytics(&database.pool).await;
+    assert_eq!(
+        store.load_account_usage_by_windows(&windows).await.unwrap(),
+        with_pending
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn terminal_admin_quota_window_usage_should_include_only_statusless_websocket() {
     let Some(database) = TestDatabase::create("provider_account_quota_window_websocket").await
     else {
