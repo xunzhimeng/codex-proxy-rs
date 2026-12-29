@@ -10,12 +10,14 @@ export function useAccountDevices(accountId: Ref<string>, open: Ref<boolean>) {
   const devices = shallowRef<AccountDevices | null>(null)
   const request = useRequestState()
   const action = useRequestState()
+  const actionError = shallowRef('')
   const confirmAll = shallowRef(false)
 
   async function load() {
     if (!open.value || request.loading.value)
       return
     const version = request.start()
+    actionError.value = ''
     try {
       const result = await getAccountDevices({ accountId: accountId.value }, { signal: request.signal, silent: true })
       if (request.isCurrent(version))
@@ -35,6 +37,7 @@ export function useAccountDevices(accountId: Ref<string>, open: Ref<boolean>) {
     if (!open.value || !devices.value || action.loading.value || request.loading.value)
       return
     const version = action.start()
+    actionError.value = ''
     confirmAll.value = false
     try {
       const result = await signOutAccountDevices({ accountId: accountId.value, version: devices.value.version, ...operation }, { signal: action.signal, silent: true })
@@ -43,6 +46,7 @@ export function useAccountDevices(accountId: Ref<string>, open: Ref<boolean>) {
       if (result.problem) {
         notification.warning({ message: result.problem.message })
         if (result.problem.code === 'cpr_voided_early' || result.problem.code === 'account_changed') {
+          actionError.value = result.problem.message || t('accounts.devices.queryFailed')
           devices.value = null
           return
         }
@@ -64,9 +68,9 @@ export function useAccountDevices(accountId: Ref<string>, open: Ref<boolean>) {
     catch (cause) {
       action.fail(version, cause)
       if (action.isCurrent(version) && action.error.value) {
-        notification.warning({
-          message: t('accounts.devices.requestUnconfirmed', { message: action.error.value }),
-        })
+        const message = t('accounts.devices.requestUnconfirmed', { message: action.error.value })
+        notification.warning({ message })
+        actionError.value = message
         devices.value = null
       }
     }
@@ -81,6 +85,7 @@ export function useAccountDevices(accountId: Ref<string>, open: Ref<boolean>) {
     confirmAll.value = false
     if (!isOpen)
       return
+    actionError.value = ''
     devices.value = null
     void load()
   }, { immediate: true })
@@ -89,6 +94,7 @@ export function useAccountDevices(accountId: Ref<string>, open: Ref<boolean>) {
     devices,
     loading: request.loading,
     error: request.error,
+    actionError,
     busy: action.loading,
     confirmAll,
     load,

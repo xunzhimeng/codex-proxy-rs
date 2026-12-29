@@ -26,7 +26,7 @@ export function useUsageInsights(scopedParams: () => UsageRange) {
   watch(costMetric, () => void cost.load(scopedParams()))
   watch(diagnosticDimension, () => void diagnostics.load(scopedParams()))
 
-  function loadUsageAnalytics(params: UsageRange = scopedParams()) {
+  function loadUsageAnalytics(params: UsageRange = scopedParams(), loadOptions: { keepPreviousData?: boolean } = {}) {
     // 各查询收到结果即发布，慢指标不会阻塞其他卡片
     return Promise.all([
       summary,
@@ -34,7 +34,7 @@ export function useUsageInsights(scopedParams: () => UsageRange) {
       performance,
       cost,
       diagnostics,
-    ].map(query => query.load(params)))
+    ].map(query => query.load(params, loadOptions)))
   }
 
   return {
@@ -55,10 +55,14 @@ function useUsageQuery<T>(fetch: (params: UsageRange, options: RequestOptions) =
   const request = useRequestState()
   const state = computed<UsageQueryState<T>>(() => ({ data: data.value, loading: request.loading.value, error: request.error.value }))
 
-  async function load(params: UsageRange) {
-    const id = request.start()
-    if (!options.keepPreviousData)
+  async function load(params: UsageRange, loadOptions: { keepPreviousData?: boolean } = {}) {
+    const keepPreviousData = options.keepPreviousData || loadOptions.keepPreviousData
+    const silent = Boolean(loadOptions.keepPreviousData && data.value !== null)
+    const id = request.start(silent)
+    if (!keepPreviousData)
       data.value = null
+    if (silent)
+      request.error.value = ''
     try {
       const result = await fetch(params, { signal: request.signal })
       if (request.isCurrent(id))

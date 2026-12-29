@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Account } from '@/api'
-import { ZButton, ZConfirmDialog, ZDialog, ZEmpty, ZIconButton, ZSkeleton, ZTag } from '@codex-proxy/ui'
+import { ZAlert, ZButton, ZConfirmDialog, ZDialog, ZEmpty, ZIconButton, ZSkeleton, ZTag } from '@codex-proxy/ui'
 import { LogOut, MonitorSmartphone, RefreshCw } from '@lucide/vue'
 import { computed, toRef } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -10,14 +10,14 @@ import { useAccountDevices } from './useAccountDevices'
 const props = defineProps<{ account: Account }>()
 const open = defineModel<boolean>({ required: true })
 const { t } = useI18n({ useScope: 'global' })
-const { devices, loading, error, busy, confirmAll, load, signOut } = useAccountDevices(toRef(() => props.account.id), open)
+const { devices, loading, error, actionError, busy, confirmAll, load, signOut } = useAccountDevices(toRef(() => props.account.id), open)
 const disabled = computed(() => busy.value || loading.value)
 </script>
 
 <template>
   <ZDialog
     v-model="open" :title="t('accounts.devices.title')" width="46rem"
-    :description="error ? undefined : t('accounts.devices.description')"
+    :description="error || actionError ? undefined : t('accounts.devices.description')"
     :before-close="() => !busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy"
   >
     <div class="flex min-w-0 flex-col gap-4">
@@ -25,9 +25,17 @@ const disabled = computed(() => busy.value || loading.value)
       <div v-if="loading && !devices" role="status" :aria-label="t('accounts.devices.loading')" aria-busy="true" class="grid gap-3">
         <ZSkeleton v-for="index in 3" :key="index" class="h-24 w-full rounded-z-lg" />
       </div>
+      <ZAlert v-else-if="actionError" type="warning" show-icon :closable="false">
+        <span class="whitespace-pre-line">{{ actionError }}</span>
+      </ZAlert>
+      <ZEmpty
+        v-else-if="error" role="status" surface="none"
+        :title="t('accounts.devices.queryFailed')"
+        :description="error"
+      />
       <ZEmpty
         v-else-if="!devices?.devices.length" role="status" surface="none"
-        :title="error ? t('accounts.devices.queryFailed') : t('accounts.devices.empty')"
+        :title="t('accounts.devices.empty')"
       />
       <ul v-else class="m-0 grid list-none gap-3 p-0" :aria-label="t('accounts.devices.title')">
         <li v-for="device in devices.devices" :key="device.id" class="flex min-w-0 items-start gap-3 rounded-z-lg bg-z-fill-alter p-4">

@@ -83,11 +83,11 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
     return table.reloadFromStart()
   }
 
-  async function loadUsageRecords() {
+  async function loadUsageRecords(loadOptions?: { background?: boolean }) {
     const range = options.timeRangeParams.value
     await Promise.all([
       reloadLatestTable(range),
-      loadUsageAnalytics(scopedParams()),
+      loadUsageAnalytics(scopedParams(), { keepPreviousData: loadOptions?.background }),
     ])
   }
 
@@ -98,7 +98,7 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
     try {
       // 同步推进统计截止时间并刷新顶部卡片与图表，保持整页口径一致
       options.refreshTimeRangeEnd()
-      await withMinimumDuration(loadUsageRecords)
+      await withMinimumDuration(() => loadUsageRecords({ background: true }))
     }
     finally {
       refreshingList.value = false

@@ -87,6 +87,10 @@ watch(hasPersonalInfo, (available) => {
   if (!available)
     profileOpen.value = false
 })
+watch(() => props.account.capabilities.devices, (available) => {
+  if (!available)
+    devicesOpen.value = false
+})
 watch(() => props.account.capabilities.quotaForecast, (available) => {
   if (!available)
     forecastOpen.value = false

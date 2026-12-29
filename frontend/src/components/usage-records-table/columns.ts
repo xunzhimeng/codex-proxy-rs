@@ -25,7 +25,7 @@ const usageMetricColumns = computed(() => ([
     label: t('usage.fields.reasoningEffort'),
     kind: 'status',
     align: 'left',
-    width: 88,
+    width: 96,
   },
   {
     key: 'route',
@@ -37,7 +37,7 @@ const usageMetricColumns = computed(() => ([
     key: 'transport',
     label: t('usage.fields.transport'),
     kind: 'status',
-    width: 100,
+    width: 108,
   },
   {
     key: 'tokenDetails',
@@ -49,13 +49,13 @@ const usageMetricColumns = computed(() => ([
     key: 'billing',
     label: t('usage.fields.cost'),
     kind: 'numeric',
-    minWidth: 132,
+    minWidth: 140,
   },
   {
     key: 'latency',
     label: t('usage.fields.latency'),
     kind: 'numeric',
-    size: 'md',
+    minWidth: 144,
   },
   {
     key: 'performance',
@@ -107,7 +107,7 @@ export const usageRecordColumns = computed(() => (defineTableColumns<UsageListRe
     key: 'provider',
     label: t('usage.fields.platformType'),
     kind: 'status',
-    width: 76,
+    width: 84,
     formatter: (value: unknown) => formatProviderLabel(typeof value === 'string'
       ? value
       : null),

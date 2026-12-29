@@ -153,13 +153,25 @@ function refreshAccountsPage() {
       ])
     }
     finally {
-      // 数据立即更新，图标按实际动画进度转完当前圈再停
+      // 数据立即更新，图标按实际动画进度转完当前圈再停；后台标签页暂停动画时按兜底超时收尾
       const spin = refreshIcon.value?.getAnimations()[0]
       if (spin?.effect) {
         const { currentIteration, progress } = spin.effect.getComputedTiming()
         if (!currentIteration || progress !== 0) {
           spin.effect.updateTiming({ iterations: (currentIteration ?? 0) + 1 })
-          await spin.finished.catch(() => undefined)
+          let timeoutId: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              spin.finished.catch(() => undefined),
+              new Promise<void>((resolve) => {
+                timeoutId = setTimeout(resolve, 1200)
+              }),
+            ])
+          }
+          finally {
+            if (timeoutId !== undefined)
+              clearTimeout(timeoutId)
+          }
         }
       }
     }

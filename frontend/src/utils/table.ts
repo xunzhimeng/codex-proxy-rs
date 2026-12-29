@@ -24,16 +24,16 @@ export function migrateLegacyTableColumns(
   nextTableId: string,
   options: { ensureVisibleKeys?: readonly string[] } = {},
 ) {
-  if (typeof globalThis.localStorage === 'undefined')
-    return
-
   const legacyVisibilityKey = `${TABLE_COLUMNS_STORAGE_PREFIX}${legacyTableId}`
   const legacyOrderKey = `${TABLE_COLUMN_ORDER_STORAGE_PREFIX}${legacyTableId}`
   const nextVisibilityKey = `${TABLE_COLUMNS_STORAGE_PREFIX}${nextTableId}`
 
   try {
-    const legacyVisibility = globalThis.localStorage.getItem(legacyVisibilityKey)
-    if (legacyVisibility !== null && globalThis.localStorage.getItem(nextVisibilityKey) === null) {
+    if (typeof globalThis.localStorage === 'undefined')
+      return
+    const storage = globalThis.localStorage
+    const legacyVisibility = storage.getItem(legacyVisibilityKey)
+    if (legacyVisibility !== null && storage.getItem(nextVisibilityKey) === null) {
       try {
         const parsed: unknown = JSON.parse(legacyVisibility)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -47,7 +47,7 @@ export function migrateLegacyTableColumns(
             migrated[key] = visible
           }
           if (Object.keys(migrated).length > 0)
-            globalThis.localStorage.setItem(nextVisibilityKey, JSON.stringify(migrated))
+            storage.setItem(nextVisibilityKey, JSON.stringify(migrated))
         }
       }
       catch {
@@ -55,8 +55,8 @@ export function migrateLegacyTableColumns(
       }
     }
 
-    globalThis.localStorage.removeItem(legacyVisibilityKey)
-    globalThis.localStorage.removeItem(legacyOrderKey)
+    storage.removeItem(legacyVisibilityKey)
+    storage.removeItem(legacyOrderKey)
   }
   catch {
     // 浏览器禁用或隔离存储时跳过迁移，不影响表格渲染
