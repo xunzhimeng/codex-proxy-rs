@@ -178,14 +178,26 @@ impl AnalyticsSnapshot<'_> {
         account_ids: &[String],
         boundary: QuotaBoundary,
     ) -> StoreResult<AccountStates> {
-        let mut query = QueryBuilder::<Postgres>::new("");
         let indexed = !self.status.building && self.projection_covers(range);
+        let has_pending = if indexed {
+            self.has_pending_requests().await?
+        } else {
+            false
+        };
+        let mut query = QueryBuilder::<Postgres>::new("");
         if indexed {
             // 完整投影用完成时间索引定位跨界 ID，再合并尚未投影的新版本
             // 源表只按 ID 回读，避免每个额度窗口重新扫描账号的全部历史
+            // 待投影队列在保留期批量删除时可能积压大量无关或已删除 ID，在 UNION 分支内先按源表边界收窄
             query.push("with boundary_requests as (select mr.id from request_analytics_facts mr");
             push_quota_boundary(&mut query, range, account_ids, boundary);
-            query.push(" union select request_id from request_analytics_pending_requests) ");
+            if has_pending {
+                query.push(
+                    " union select mr.id from model_requests mr join request_analytics_pending_requests p on p.request_id=mr.id",
+                );
+                push_quota_boundary(&mut query, range, account_ids, boundary);
+            }
+            query.push(") ");
         }
         query.push(usage_fact_aggregate_sql("model_requests", true));
         if indexed {
@@ -392,13 +404,19 @@ impl AnalyticsSnapshot<'_> {
     }
 
     pub(super) async fn has_pending_requests(&mut self) -> StoreResult<bool> {
-        if self.status.oldest_pending_at.is_none() {
-            return Ok(false);
+        if let Some(cached) = self.has_pending {
+            return Ok(cached);
         }
-        sqlx::query_scalar("select exists(select 1 from request_analytics_pending_requests)")
-            .fetch_one(&mut *self.tx)
-            .await
-            .map_err(|error| postgres_unavailable("check pending account usage", error))
+        let exists = if self.status.oldest_pending_at.is_none() {
+            false
+        } else {
+            sqlx::query_scalar("select exists(select 1 from request_analytics_pending_requests)")
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(|error| postgres_unavailable("check pending account usage", error))?
+        };
+        self.has_pending = Some(exists);
+        Ok(exists)
     }
 
     pub(super) fn projection_covers(&self, range: ObservabilityRange) -> bool {

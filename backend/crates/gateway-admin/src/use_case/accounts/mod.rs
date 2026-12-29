@@ -74,6 +74,15 @@ pub trait AccountsService: Send + Sync {
 
     async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError>;
 
+    async fn list_with_usage(
+        &self,
+        query: AccountListQuery,
+        include_usage: bool,
+    ) -> Result<AccountDirectoryPage, AdminError> {
+        let _ = include_usage;
+        self.list(query).await
+    }
+
     async fn export(
         &self,
         context: &MutationContext,
@@ -674,6 +683,21 @@ impl AccountsService for DefaultAccountsService {
     }
 
     async fn list(&self, query: AccountListQuery) -> Result<AccountDirectoryPage, AdminError> {
+        self.list_with_usage(query, true).await
+    }
+
+    async fn list_with_usage(
+        &self,
+        query: AccountListQuery,
+        include_usage: bool,
+    ) -> Result<AccountDirectoryPage, AdminError> {
+        if !include_usage
+            && query
+                .sort
+                .is_some_and(|sort| sort.field.uses_retained_usage())
+        {
+            return Err(AdminError::invalid("includeUsage=false 不支持按用量排序"));
+        }
         let providers = &self.providers;
         let runtime = self
             .account_runtime
@@ -709,39 +733,48 @@ impl AccountsService for DefaultAccountsService {
                 }
             }
         };
-        let mut usage_groups = BTreeMap::<AccountUsageLookback, Vec<String>>::new();
-        for item in &page.items {
-            let lookback = providers
-                .require(&item.account.provider_kind)
-                .map(|provider| provider.account_usage_lookback())
-                .unwrap_or_default();
-            usage_groups
-                .entry(lookback)
-                .or_default()
-                .push(item.account.id.clone());
-        }
-        let mut rolling_usage = BTreeMap::new();
-        for (lookback, ids) in usage_groups {
-            let range = lookback
-                .range(now, self.timezone)
-                .map_err(|_| AdminError::internal("时间超出支持范围"))?;
-            let usages = self
-                .accounts
-                .load_account_usage(range, &ids)
-                .await
-                .map_err(|error| map_store_error(error, "local account usage"))?;
-            rolling_usage.extend(
-                usages
-                    .into_iter()
-                    .map(|usage| (usage.account_id.clone(), usage)),
-            );
-        }
-        let mut quotas = self.read_quotas(&page.items, &rolling_usage).await;
-        self.attach_quota_local_usage(&page.items, &mut quotas)
-            .await?;
-        let mut selected_usage = self
-            .load_cumulative_or_peer_usage(&page.items, &quotas)
-            .await?;
+        let (mut rolling_usage, quotas, mut selected_usage) = if include_usage {
+            let mut usage_groups = BTreeMap::<AccountUsageLookback, Vec<String>>::new();
+            for item in &page.items {
+                let lookback = providers
+                    .require(&item.account.provider_kind)
+                    .map(|provider| provider.account_usage_lookback())
+                    .unwrap_or_default();
+                usage_groups
+                    .entry(lookback)
+                    .or_default()
+                    .push(item.account.id.clone());
+            }
+            let mut rolling_usage = BTreeMap::new();
+            for (lookback, ids) in usage_groups {
+                let range = lookback
+                    .range(now, self.timezone)
+                    .map_err(|_| AdminError::internal("时间超出支持范围"))?;
+                let usages = self
+                    .accounts
+                    .load_account_usage(range, &ids)
+                    .await
+                    .map_err(|error| map_store_error(error, "local account usage"))?;
+                rolling_usage.extend(
+                    usages
+                        .into_iter()
+                        .map(|usage| (usage.account_id.clone(), usage)),
+                );
+            }
+            let mut quotas = self.read_quotas(&page.items, &rolling_usage).await;
+            self.attach_quota_local_usage(&page.items, &mut quotas)
+                .await?;
+            let selected_usage = self
+                .load_cumulative_or_peer_usage(&page.items, &quotas)
+                .await?;
+            (rolling_usage, quotas, selected_usage)
+        } else {
+            (
+                BTreeMap::new(),
+                vec![empty_quota(); page.items.len()],
+                BTreeMap::new(),
+            )
+        };
         let published = self.published.snapshot_for_diagnostics();
         let mut items = Vec::with_capacity(page.items.len());
         for (mut item, quota) in page.items.into_iter().zip(quotas) {

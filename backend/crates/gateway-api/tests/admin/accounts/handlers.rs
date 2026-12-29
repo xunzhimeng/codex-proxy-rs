@@ -1144,4 +1144,36 @@ async fn list_accounts_filters_and_validates_authentication_kind() {
             );
         }
     }
+
+    // includeUsage=false 跳过额度与用量加载，并拒绝按用量排序
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/accounts?includeUsage=false")
+                .header("x-request-id", "req_lightweight_accounts")
+                .header(header::COOKIE, "cpr_session=valid-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(value["data"]["items"][0]["authenticationKind"], "siwc");
+
+    let rejected = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/accounts?includeUsage=false&sortBy=usage&sortDirection=desc")
+                .header("x-request-id", "req_lightweight_sort_reject")
+                .header(header::COOKIE, "cpr_session=valid-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
 }

@@ -4816,7 +4816,7 @@ async fn account_list_filters_by_authentication_kind() {
     let store = FakeAccountStore::with_account(oauth.clone(), events());
     *store.accounts.lock().expect("accounts") = vec![oauth, siwc, api_key];
     let provider = FakeProviderAdmin::new("openai", events());
-    let services = accounts_service(provider, store).await;
+    let services = accounts_service(provider, store.clone()).await;
 
     for (authentication_kind, expected_ids) in [
         (
@@ -4850,6 +4850,56 @@ async fn account_list_filters_by_authentication_kind() {
             .collect();
         assert_eq!(ids, expected_ids, "filter={authentication_kind:?}");
     }
+
+    // 轻量目录模式跳过本地用量与额度窗口聚合，只返回账号与分组元数据
+    store.usage_queries.lock().unwrap().clear();
+    store.quota_window_queries.lock().unwrap().clear();
+    let lightweight = services
+        .accounts()
+        .list_with_usage(
+            AccountListQuery {
+                page: 1,
+                page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+                provider_kind: None,
+                authentication_kind: None,
+                group_filter: None,
+                search: None,
+                status: None,
+                sort: None,
+            },
+            false,
+        )
+        .await
+        .expect("lightweight account directory succeeds");
+    assert_eq!(lightweight.total, 3);
+    assert!(store.usage_queries.lock().unwrap().is_empty());
+    assert!(store.quota_window_queries.lock().unwrap().is_empty());
+    assert!(lightweight.items.iter().all(|item| item.usage.is_none()));
+
+    let sort_err = services
+        .accounts()
+        .list_with_usage(
+            AccountListQuery {
+                page: 1,
+                page_size: gateway_admin::model::PageSize::new(20).unwrap(),
+                provider_kind: None,
+                authentication_kind: None,
+                group_filter: None,
+                search: None,
+                status: None,
+                sort: Some(gateway_admin::model::accounts::AccountSort {
+                    field: gateway_admin::model::accounts::AccountSortField::Usage,
+                    direction: gateway_admin::model::accounts::SortDirection::Desc,
+                }),
+            },
+            false,
+        )
+        .await
+        .expect_err("lightweight mode rejects usage sorting");
+    assert_eq!(
+        sort_err.kind(),
+        gateway_admin::model::AdminErrorKind::Invalid
+    );
 }
 
 #[async_trait]

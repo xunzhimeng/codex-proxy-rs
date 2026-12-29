@@ -110,13 +110,13 @@ where
     S: SessionState + Send + Sync,
 {
     let time = crate::time::TimePresenter::new(state.admin_services().timezone());
-    let command = query.validate().map_err(map_wire_error)?;
+    let (command, include_usage) = query.validate_with_options().map_err(map_wire_error)?;
     let page = command.page;
     let page_size = command.page_size.get();
     let result = state
         .admin_services()
         .accounts()
-        .list(command)
+        .list_with_usage(command, include_usage)
         .await
         .map_err(map_service_error)?;
     let data = account_page_data(result, page, page_size, Utc::now(), time);

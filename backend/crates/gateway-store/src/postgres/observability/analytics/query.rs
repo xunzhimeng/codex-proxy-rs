@@ -12,6 +12,7 @@ pub(super) struct BucketPlan {
 pub(crate) struct AnalyticsSnapshot<'a> {
     pub tx: sqlx::Transaction<'a, Postgres>,
     pub(super) status: AnalyticsStatus,
+    pub(super) has_pending: Option<bool>,
     approximate: bool,
 }
 
@@ -76,6 +77,7 @@ impl<'a> AnalyticsSnapshot<'a> {
         Ok(Self {
             tx,
             status,
+            has_pending: None,
             approximate: false,
         })
     }

@@ -33,6 +33,7 @@ pub struct ListQuery {
     pub status: Option<String>,
     pub sort_by: Option<String>,
     pub sort_direction: Option<String>,
+    pub include_usage: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +155,11 @@ impl BatchUpdateAccountsRequest {
 impl ListQuery {
     /// 解析并校验全部 wire 字段，生成 Admin 查询命令
     pub fn validate(self) -> Result<AccountListQuery, WireValidationError> {
+        self.validate_with_options().map(|(query, _)| query)
+    }
+
+    /// 解析并校验 wire 字段及是否加载额度与用量统计
+    pub fn validate_with_options(self) -> Result<(AccountListQuery, bool), WireValidationError> {
         let page = self.page.unwrap_or(1);
         if page == 0 {
             return Err(WireValidationError::new("page"));
@@ -205,19 +211,26 @@ impl ListQuery {
             }),
             _ => return Err(WireValidationError::new("sort")),
         };
-        Ok(AccountListQuery {
-            page,
-            page_size: PageSize::new(
-                u16::try_from(page_size).map_err(|_| WireValidationError::new("pageSize"))?,
-            )
-            .map_err(|_| WireValidationError::new("pageSize"))?,
-            provider_kind,
-            authentication_kind,
-            group_filter,
-            search,
-            status,
-            sort,
-        })
+        let include_usage = self.include_usage.unwrap_or(true);
+        if !include_usage && sort.is_some_and(|sort| sort.field.uses_retained_usage()) {
+            return Err(WireValidationError::new("includeUsage"));
+        }
+        Ok((
+            AccountListQuery {
+                page,
+                page_size: PageSize::new(
+                    u16::try_from(page_size).map_err(|_| WireValidationError::new("pageSize"))?,
+                )
+                .map_err(|_| WireValidationError::new("pageSize"))?,
+                provider_kind,
+                authentication_kind,
+                group_filter,
+                search,
+                status,
+                sort,
+            },
+            include_usage,
+        ))
     }
 }
 

@@ -95,12 +95,17 @@ impl PgRequestAnalyticsRepository {
                     .execute(&mut *transaction).await.map_err(|error| postgres_unavailable("set analytics projection work_mem", error))?;
             }
             let mut result = AnalyticsMaintenance::default();
-            // 历史删除可能一次排入大量旧任务，给仍存在的请求预留半批名额，避免实时统计饥饿
-            // 其余名额仍按最早入队消费，两类任务都能前进；同一快照内选版本，沿用精确版本 ACK
-            let rows = sqlx::query("with live as materialized (
-                select pending.request_id, pending.change_version from request_analytics_pending_requests pending
-                join model_requests source on source.id=pending.request_id
-                order by pending.oldest_pending_at, pending.request_id limit ($1::bigint / 2)
+            // 历史删除可能一次排入大量旧任务，只检查最新有界窗口里的存活请求，避免每批扫穿全部已删队列
+            // 其余名额仍按最早入队消费，两类任务都能有界前进；同一快照内选版本，沿用精确版本 ACK
+            let rows = sqlx::query("with recent as (
+                select pending.request_id, pending.change_version, pending.oldest_pending_at
+                from request_analytics_pending_requests pending
+                order by pending.oldest_pending_at desc, pending.request_id desc
+                limit ($1::bigint * 2)
+            ), live as materialized (
+                select recent.request_id, recent.change_version from recent
+                join model_requests source on source.id=recent.request_id
+                order by recent.oldest_pending_at, recent.request_id limit ($1::bigint / 2)
             ), oldest as (
                 select pending.request_id, pending.change_version from request_analytics_pending_requests pending
                 where not exists (select 1 from live where live.request_id=pending.request_id)
