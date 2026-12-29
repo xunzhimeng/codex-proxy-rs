@@ -1017,6 +1017,7 @@ impl AccountsService for DefaultAccountsService {
                         previous_settings,
                         revision: item.account.credential_revision,
                         observed_at,
+                        access_observed_at: item.account.quota.observed_at().map(Into::into),
                         paused,
                     },
                 );

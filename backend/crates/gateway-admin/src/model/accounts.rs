@@ -392,6 +392,7 @@ pub struct PreparedQuotaPause {
     pub settings: gateway_core::account::AccountQuotaSettings,
     pub previous_settings: gateway_core::account::AccountQuotaSettings,
     pub observed_at: Option<DateTime<Utc>>,
+    pub access_observed_at: Option<DateTime<Utc>>,
     pub revision: Revision,
     pub paused: bool,
 }
