@@ -1,3 +1,12 @@
+# v3.67.26
+
+修复复用 WebSocket 连接（`ws_reused`）场景下被动 `turnStateCheck` 持续误报 `rotated` 导致单会话连续换票计数暴涨与告警误触发的问题。
+
+- **被动换票观测修正**（`provider-openai`）：
+  - 在 `execution.rs` 的 `finalize_turn_state_observation` 中识别连接池复用（`websocket_pool_decision.is_reuse()`）：当请求复用既有 WebSocket 连接时，本轮不会执行新的 101 握手、也不会把下游请求头 `x-codex-turn-state` 发送给上游；被动观测直接返回 `status: "skipped", reason: "reused_websocket_connection"`，避免 `http_sse -> websocket` 下游持续携带历史旧票据与流尾 `response.metadata` 票据比对时每轮重复累加 `sessionStreak` 与 `rotated` 占比。
+  - 完整保留 `x-codex-turn-state` 归属记录、透传转发、账号切换隔离、HTTP SSE 被动轮换观测，以及新建 WebSocket 握手（`ws_new` / `ws_connected_fast`）的真实换票检测能力。
+  - 在 `tests/provider/contract/turn_state.rs` 补充 `passive_rotation_skips_reused_websocket_connections_while_keeping_fresh_handshake_detection` 契约回归测试，覆盖新建 WS 握手检出 `rotated` 与后续池复用轮次（含 `response.metadata` 回传）稳定返回 `skipped (reused_websocket_connection)`。
+
 # v3.67.25
 
 完善非官方 Codex 客户端在 Codex OAuth 上的请求兼容性与会话/缓存卫生，并系统性根治 OpenAI SIWC（Sign in with ChatGPT）账号在多模态、非白名单输入项/托管工具、跨账号密文历史及能力拒绝场景下的 400 错误与无故障转移问题。
