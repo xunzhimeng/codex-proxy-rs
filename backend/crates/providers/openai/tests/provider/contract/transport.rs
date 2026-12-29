@@ -1743,3 +1743,647 @@ async fn subscription_sharing_unsupported_capability_maps_to_replay_safe_failove
         Some(400)
     );
 }
+
+fn scheduled_contract_scope(
+    account_ids: &[&str],
+    off_shift_accounts: &[&str],
+    off_shift_session: gateway_core::account::duty::OffShiftSession,
+) -> Arc<FrozenAccountScope> {
+    use gateway_core::account::duty::{AccountSchedules, SchedulePolicy};
+
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let mut schedules = AccountSchedules {
+        policy: SchedulePolicy {
+            enabled: true,
+            off_shift_session,
+            early_finish: false,
+            limit_percent: 80,
+        },
+        ..AccountSchedules::default()
+    };
+    for &id in off_shift_accounts {
+        schedules.accounts.insert(id.to_owned(), Vec::new());
+    }
+    let directory = RuntimeAccountDirectory::new(
+        account_ids
+            .iter()
+            .map(|&id| {
+                (
+                    ProviderAccountId::new(id).unwrap(),
+                    RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                )
+            })
+            .collect(),
+    )
+    .with_schedules(schedules);
+    Arc::new(FrozenAccountScope::new(
+        Arc::new(directory),
+        ClientRoutingScope::all_accounts(),
+    ))
+}
+
+#[tokio::test]
+async fn siwc_encrypted_history_respects_account_shift_schedules() {
+    use gateway_core::account::duty::OffShiftSession;
+
+    for (label, encrypted_item) in [
+        (
+            "compaction",
+            json!({"type": "compaction", "id": "cmp_shift", "encrypted_content": "WkhGcompaction"}),
+        ),
+        (
+            "reasoning",
+            json!({"type": "reasoning", "id": "rs_shift", "summary": [], "encrypted_content": "WkhGreasoning"}),
+        ),
+    ] {
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [
+                encrypted_item,
+                {"role": "user", "content": "continue"}
+            ]
+        });
+        let make_ctx = |req_id: &str, scope: Arc<FrozenAccountScope>| {
+            AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(req_id).unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now() + Duration::from_secs(30),
+                account_policy(),
+                AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+                None,
+                CancellationToken::new(),
+            )
+        };
+
+        // 1. 混合池（OAuth 下班 + SIWC 值班）：无论 Rebind 还是无绑定的 Keep，均应故障转移至值班 SIWC，而非 503 NoEligibleAccount
+        let mixed = Arc::new(MemoryAccountStore::default());
+        mixed.seed_siwc("acct_provider_contract").await;
+        create_account(&mixed, "acct_scope_new").await;
+        for (mode_label, off_shift_session) in [
+            ("rebind", OffShiftSession::Rebind),
+            ("keep_unbound", OffShiftSession::Keep),
+        ] {
+            let scope = scheduled_contract_scope(
+                &["acct_provider_contract", "acct_scope_new"],
+                &["acct_scope_new"],
+                off_shift_session,
+            );
+            let stream = provider(&mixed)
+                .execute(
+                    planned_request(
+                        "openai",
+                        Operation::Generate(request(body.clone(), Map::new())),
+                    ),
+                    make_ctx(
+                        &format!("req_siwc_shift_mixed_{mode_label}_{label}"),
+                        scope,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{label}/{mode_label}: off-shift OAuth with on-shift SIWC must fail over to SIWC: {error:?}"
+                    )
+                });
+            assert_eq!(
+                stream.metadata().provider_account_id().as_str(),
+                "acct_provider_contract",
+                "{label}/{mode_label}"
+            );
+        }
+
+        // 2. 纯 SIWC 多号池：原归属 SIWC 下班（Rebind 或无真实会话绑定的显式归属 Keep），值班 SIWC 应接管而非返回 NoEligibleAccount
+        let siwc_multi = Arc::new(MemoryAccountStore::default());
+        siwc_multi.seed_siwc("acct_provider_contract").await;
+        siwc_multi.seed_siwc("acct_scope_new").await;
+        let explicit_siwc_owner_req = request(body.clone(), Map::new())
+            .with_provider_session_state(
+                ProviderSessionState::new(
+                    "openai",
+                    Map::from_iter([
+                        ("account_id".to_owned(), json!("acct_provider_contract")),
+                        ("conversation_id".to_owned(), json!("conv_siwc_shift")),
+                        ("continuation_scope".to_owned(), json!("replay_required")),
+                    ]),
+                )
+                .unwrap(),
+            );
+        for (mode_label, off_shift_session) in [
+            ("rebind", OffShiftSession::Rebind),
+            ("keep_unbound", OffShiftSession::Keep),
+        ] {
+            let scope = scheduled_contract_scope(
+                &["acct_provider_contract", "acct_scope_new"],
+                &["acct_provider_contract"],
+                off_shift_session,
+            );
+            let stream = provider(&siwc_multi)
+                .execute(
+                    planned_request(
+                        "openai",
+                        Operation::Generate(explicit_siwc_owner_req.clone()),
+                    ),
+                    make_ctx(
+                        &format!("req_siwc_shift_owner_{mode_label}_{label}"),
+                        scope,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{label}/{mode_label}: off-shift SIWC owner must fail over to on-shift SIWC: {error:?}"
+                    )
+                });
+            assert_eq!(
+                stream.metadata().provider_account_id().as_str(),
+                "acct_scope_new",
+                "{label}/{mode_label}"
+            );
+        }
+
+        // 3. 已真实会话绑定（!selection_hint）的原 SIWC 归属下班：Rebind 迁移至值班 SIWC；Keep 保留原下班归属 SIWC
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let bound_provider = provider_with_affinity(&siwc_multi, affinity);
+        let session_ctx = Map::from_iter([(
+            "session_id".to_owned(),
+            json!(format!("sess_shift_{label}")),
+        )]);
+        let seed_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_siwc_shift_seed_{label}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                None,
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let seeded = Arc::clone(&bound_provider)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(
+                        json!({
+                            "model": "gpt-6.3-astra",
+                            "stream": true,
+                            "input": [{"role": "user", "content": "bind owner"}]
+                        }),
+                        session_ctx.clone(),
+                    )),
+                ),
+                seed_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seeded.metadata().provider_account_id().as_str(),
+            "acct_provider_contract"
+        );
+        drop(seeded);
+
+        let keep_scope = scheduled_contract_scope(
+            &["acct_provider_contract", "acct_scope_new"],
+            &["acct_provider_contract"],
+            OffShiftSession::Keep,
+        );
+        let kept = Arc::clone(&bound_provider)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(body.clone(), session_ctx.clone())),
+                ),
+                make_ctx(&format!("req_siwc_shift_bound_keep_{label}"), keep_scope),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{label}: OffShiftSession::Keep should retain bound SIWC owner: {error:?}")
+            });
+        assert_eq!(
+            kept.metadata().provider_account_id().as_str(),
+            "acct_provider_contract",
+            "{label}"
+        );
+
+        let rebind_scope = scheduled_contract_scope(
+            &["acct_provider_contract", "acct_scope_new"],
+            &["acct_provider_contract"],
+            OffShiftSession::Rebind,
+        );
+        let rebound = bound_provider
+            .execute(
+                planned_request("openai", Operation::Generate(request(body, session_ctx))),
+                make_ctx(&format!("req_siwc_shift_bound_rebind_{label}"), rebind_scope),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label}: OffShiftSession::Rebind should fail over off-shift bound SIWC owner to on-shift SIWC: {error:?}"
+                )
+            });
+        assert_eq!(
+            rebound.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn siwc_rejected_request_options_reach_validate_when_non_siwc_is_off_shift() {
+    use gateway_core::account::duty::OffShiftSession;
+
+    let mixed = Arc::new(MemoryAccountStore::default());
+    mixed.seed_siwc("acct_provider_contract").await;
+    create_account(&mixed, "acct_scope_new").await;
+
+    for (key, value) in [
+        ("conversation", json!("conv_off_shift")),
+        ("prompt", json!({"id": "pmpt_off_shift"})),
+        ("background", json!(true)),
+    ] {
+        let mut body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [{"role": "user", "content": "hello"}]
+        });
+        body[key] = value;
+
+        for (mode_label, off_shift_session) in [
+            ("rebind", OffShiftSession::Rebind),
+            ("keep_unbound", OffShiftSession::Keep),
+        ] {
+            let scope = scheduled_contract_scope(
+                &["acct_provider_contract", "acct_scope_new"],
+                &["acct_scope_new"],
+                off_shift_session,
+            );
+            let ctx = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(format!("req_siwc_opt_offshift_{mode_label}_{key}"))
+                        .unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now() + Duration::from_secs(30),
+                account_policy(),
+                AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+                None,
+                CancellationToken::new(),
+            );
+            let error = provider(&mixed)
+                .execute(
+                    planned_request(
+                        "openai",
+                        Operation::Generate(request(body.clone(), Map::new())),
+                    ),
+                    ctx,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{key}/{mode_label}: off-shift OAuth with on-shift SIWC must reach siwc::validate"
+                    )
+                });
+            assert_eq!(
+                error.send_state(),
+                UpstreamSendState::NotSent,
+                "{key}/{mode_label}"
+            );
+            assert_eq!(
+                error.kind(),
+                ProviderErrorKind::InvalidRequest,
+                "{key}/{mode_label}: expected 400 InvalidRequest from siwc::validate, got {error:?}"
+            );
+        }
+
+        // 对照：真实会话已绑定到下班 OAuth 且策略为 OffShiftSession::Keep 时，OAuth 仍允许接单并避开 SIWC
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let bound_provider = provider_with_affinity(&mixed, affinity);
+        let session_ctx = Map::from_iter([(
+            "session_id".to_owned(),
+            json!(format!("sess_opt_keep_{key}")),
+        )]);
+        let seed_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_siwc_opt_seed_{key}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::from([ProviderAccountId::new("acct_provider_contract").unwrap()]),
+                None,
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let seeded = Arc::clone(&bound_provider)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(request(
+                        json!({
+                            "model": "gpt-6.3-astra",
+                            "stream": true,
+                            "input": [{"role": "user", "content": "bind oauth"}]
+                        }),
+                        session_ctx.clone(),
+                    )),
+                ),
+                seed_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seeded.metadata().provider_account_id().as_str(),
+            "acct_scope_new"
+        );
+        drop(seeded);
+        let keep_scope = scheduled_contract_scope(
+            &["acct_provider_contract", "acct_scope_new"],
+            &["acct_scope_new"],
+            OffShiftSession::Keep,
+        );
+        let keep_ctx = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_siwc_opt_keep_{key}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(keep_scope),
+            None,
+            CancellationToken::new(),
+        );
+        let kept_stream = bound_provider
+            .execute(
+                planned_request("openai", Operation::Generate(request(body, session_ctx))),
+                keep_ctx,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{key}: OffShiftSession::Keep bound OAuth should stay selected: {error:?}")
+            });
+        assert_eq!(
+            kept_stream.metadata().provider_account_id().as_str(),
+            "acct_scope_new",
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn siwc_encrypted_history_ignores_selection_hint_as_verified_owner() {
+    use gateway_core::account::AccountAffinity;
+
+    for (label, encrypted_item) in [
+        (
+            "compaction",
+            json!({"type": "compaction", "id": "cmp_hint", "encrypted_content": "WkhGcompaction"}),
+        ),
+        (
+            "reasoning",
+            json!({"type": "reasoning", "id": "rs_hint", "summary": [], "encrypted_content": "WkhGreasoning"}),
+        ),
+    ] {
+        for (mode_label, affinity_mode) in [
+            ("preferred", AccountAffinity::Preferred),
+            ("strict", AccountAffinity::Strict),
+        ] {
+            let mixed = Arc::new(MemoryAccountStore::default());
+            mixed.seed_siwc("acct_provider_contract").await;
+            create_account(&mixed, "acct_scope_new").await;
+
+            let make_ctx = |req_id: &str, excluded: BTreeSet<ProviderAccountId>| {
+                AttemptContext::new(
+                    RequestAttemptContext::new(
+                        ModelRequestId::new(req_id).unwrap(),
+                        ClientApiKeyId::new("key_openai_contract").unwrap(),
+                    ),
+                    NonZeroU32::MIN,
+                    SystemTime::now() + Duration::from_secs(30),
+                    account_policy().with_account_affinity(affinity_mode),
+                    AccountAttemptContext::new(excluded, None, None)
+                        .with_account_scope(contract_account_scope()),
+                    None,
+                    CancellationToken::new(),
+                )
+            };
+
+            // 1. prompt_cache_key (CLIENT_CACHE_PREFERENCE, selection_hint=true) 绑定到 SIWC 后，
+            //    跨会话携带 encrypted_content 不得将该 SIWC 视作 verified_owner，必须避开 SIWC 路由到 OAuth
+            let cache_affinity = Arc::new(MemorySessionAffinity::default());
+            let cache_provider = provider_with_affinity(&mixed, cache_affinity.clone());
+            let cache_key = format!("shared-cache-key-{mode_label}-{label}");
+            let turn1 = request(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "prompt_cache_key": cache_key,
+                    "input": [{"role": "user", "content": "session 1 warmup"}]
+                }),
+                Map::new(),
+            );
+            let seeded = Arc::clone(&cache_provider)
+                .execute(
+                    planned_request("openai", Operation::Generate(turn1)),
+                    make_ctx(
+                        &format!("req_hint_cache_seed_{mode_label}_{label}"),
+                        BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                seeded.metadata().provider_account_id().as_str(),
+                "acct_provider_contract"
+            );
+            drop(seeded);
+            let cache_lookups_before = cache_affinity.lookup_keys().len();
+
+            let turn2 = request(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "prompt_cache_key": cache_key,
+                    "input": [
+                        encrypted_item.clone(),
+                        {"role": "user", "content": "session 2 foreign encrypted history"}
+                    ]
+                }),
+                Map::new(),
+            );
+            let routed = cache_provider
+                .execute(
+                    planned_request("openai", Operation::Generate(turn2)),
+                    make_ctx(
+                        &format!("req_hint_cache_enc_{mode_label}_{label}"),
+                        BTreeSet::new(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{label}/{mode_label}: prompt_cache_key hint must not route encrypted_content to SIWC: {error:?}"
+                    )
+                });
+            assert!(
+                cache_affinity.lookup_keys().len() > cache_lookups_before,
+                "{label}/{mode_label}: expected prompt_cache_key lookup on turn 2"
+            );
+            assert_eq!(
+                routed.metadata().provider_account_id().as_str(),
+                "acct_scope_new",
+                "{label}/{mode_label}: prompt_cache_key selection_hint must not count as verified SIWC owner"
+            );
+            drop(routed);
+
+            // 2. 同开场提示词哈希 (CONTENT_PREFERENCE, selection_hint=true) 绑定到 SIWC 后，
+            //    携带 encrypted_content 的续轮同样不得把该 SIWC 视作 verified_owner
+            let content_affinity = Arc::new(MemorySessionAffinity::default());
+            let content_provider = provider_with_affinity(&mixed, content_affinity.clone());
+            let opening_prompt = format!("shared opening prompt {mode_label} {label}");
+            let content_turn1 = request(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "instructions": "shared system instructions",
+                    "input": [{"role": "user", "content": opening_prompt}]
+                }),
+                Map::new(),
+            );
+            let content_seeded = Arc::clone(&content_provider)
+                .execute(
+                    planned_request("openai", Operation::Generate(content_turn1)),
+                    make_ctx(
+                        &format!("req_hint_content_seed_{mode_label}_{label}"),
+                        BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                content_seeded.metadata().provider_account_id().as_str(),
+                "acct_provider_contract"
+            );
+            drop(content_seeded);
+            let content_lookups_before = content_affinity.lookup_keys().len();
+
+            let content_turn2 = request(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "instructions": "shared system instructions",
+                    "input": [
+                        {"role": "user", "content": opening_prompt},
+                        encrypted_item.clone(),
+                        {"role": "user", "content": "follow-up with foreign encrypted history"}
+                    ]
+                }),
+                Map::new(),
+            );
+            let content_routed = content_provider
+                .execute(
+                    planned_request("openai", Operation::Generate(content_turn2)),
+                    make_ctx(
+                        &format!("req_hint_content_enc_{mode_label}_{label}"),
+                        BTreeSet::new(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{label}/{mode_label}: content preference hint must not route encrypted_content to SIWC: {error:?}"
+                    )
+                });
+            assert!(
+                content_affinity.lookup_keys().len() > content_lookups_before,
+                "{label}/{mode_label}: expected content-preference lookup on turn 2"
+            );
+            assert_eq!(
+                content_routed.metadata().provider_account_id().as_str(),
+                "acct_scope_new",
+                "{label}/{mode_label}: content-preference selection_hint must not count as verified SIWC owner"
+            );
+            drop(content_routed);
+
+            // 3. 对照：真实 session_id（root-session, selection_hint=false）绑定的 SIWC 仍被识别为 verified_owner
+            let real_affinity = Arc::new(MemorySessionAffinity::default());
+            let real_provider = provider_with_affinity(&mixed, real_affinity);
+            let real_ctx = Map::from_iter([(
+                "session_id".to_owned(),
+                json!(format!("real-session-{mode_label}-{label}")),
+            )]);
+            let real_turn1 = request(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "input": [{"role": "user", "content": "bind real session"}]
+                }),
+                real_ctx.clone(),
+            );
+            let real_seeded = Arc::clone(&real_provider)
+                .execute(
+                    planned_request("openai", Operation::Generate(real_turn1)),
+                    make_ctx(
+                        &format!("req_real_sess_seed_{mode_label}_{label}"),
+                        BTreeSet::from([ProviderAccountId::new("acct_scope_new").unwrap()]),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                real_seeded.metadata().provider_account_id().as_str(),
+                "acct_provider_contract"
+            );
+            drop(real_seeded);
+
+            let real_turn2 = request(
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "input": [
+                        encrypted_item.clone(),
+                        {"role": "user", "content": "continue real SIWC session"}
+                    ]
+                }),
+                real_ctx,
+            );
+            let real_routed = real_provider
+                .execute(
+                    planned_request("openai", Operation::Generate(real_turn2)),
+                    make_ctx(
+                        &format!("req_real_sess_enc_{mode_label}_{label}"),
+                        BTreeSet::new(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{label}/{mode_label}: verified session_id SIWC owner should stay selected: {error:?}"
+                    )
+                });
+            assert_eq!(
+                real_routed.metadata().provider_account_id().as_str(),
+                "acct_provider_contract",
+                "{label}/{mode_label}: real session_id binding must remain verified SIWC owner"
+            );
+        }
+    }
+}

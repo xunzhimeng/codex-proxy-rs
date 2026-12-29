@@ -1729,18 +1729,48 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .and_then(|scope| scope.state.as_ref());
             let mut excluded = constraints.excluded_accounts(&candidates, session_exclusions);
-            if !diagnostic && pinned_account.is_none() {
+            if !diagnostic
+                && pinned_account.is_none()
+                && matches!(
+                    request.siwc_eligibility,
+                    SiwcEligibility::PreferNonSiwc | SiwcEligibility::PreferNonSiwcUnlessOwner(_)
+                )
+            {
+                let now = SystemTime::now();
+                let shift_context = AccountSelectionContext {
+                    policy,
+                    now,
+                    excluded_accounts: BTreeSet::new(),
+                    busy_accounts: BTreeSet::new(),
+                    preferred_account: None,
+                    bound_session_account: constraints
+                        .continuation_account
+                        .or(ownership.bound_account)
+                        .cloned(),
+                    preferred_account_overrides_weight: true,
+                    round_robin_cursor,
+                    eligibility,
+                    account_scope: request.attempt.account_scope().cloned(),
+                    reserved_concurrency,
+                };
+                let is_available = |candidate: &AccountCandidate| {
+                    !excluded.contains(candidate.account.id())
+                        && shift_context
+                            .account_scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.allows(candidate.account.id()))
+                        && candidate
+                            .account
+                            .status_projection(now, candidate.signals.cooldown)
+                            .status
+                            == AccountStatus::Normal
+                        && shift_context.allows_shift(candidate)
+                };
                 match request.siwc_eligibility {
                     SiwcEligibility::PreferNonSiwc => {
-                        let now = SystemTime::now();
                         let has_available_non_siwc = candidates.iter().any(|candidate| {
                             candidate.account.authentication_kind() != crate::credential::SIWC
-                                && !excluded.contains(candidate.account.id())
-                                && candidate
-                                    .account
-                                    .status_projection(now, candidate.signals.cooldown)
-                                    .status
-                                    == AccountStatus::Normal
+                                && is_available(candidate)
                         });
                         if has_available_non_siwc {
                             for candidate in &candidates {
@@ -1753,27 +1783,16 @@ impl CodexCredentialSelector {
                         }
                     }
                     SiwcEligibility::PreferNonSiwcUnlessOwner(explicit_owner) => {
-                        let verified_owner = explicit_owner.or(bound_account);
-                        let now = SystemTime::now();
+                        let verified_owner =
+                            explicit_owner.or_else(|| bound_account.filter(|_| !selection_hint));
                         let verified_owner_available = verified_owner.is_some_and(|owner| {
                             candidates.iter().any(|candidate| {
-                                candidate.account.id() == owner
-                                    && !excluded.contains(owner)
-                                    && candidate
-                                        .account
-                                        .status_projection(now, candidate.signals.cooldown)
-                                        .status
-                                        == AccountStatus::Normal
+                                candidate.account.id() == owner && is_available(candidate)
                             })
                         });
                         let has_available_non_siwc = candidates.iter().any(|candidate| {
                             candidate.account.authentication_kind() != crate::credential::SIWC
-                                && !excluded.contains(candidate.account.id())
-                                && candidate
-                                    .account
-                                    .status_projection(now, candidate.signals.cooldown)
-                                    .status
-                                    == AccountStatus::Normal
+                                && is_available(candidate)
                         });
                         for candidate in &candidates {
                             if candidate.account.authentication_kind() != crate::credential::SIWC {
