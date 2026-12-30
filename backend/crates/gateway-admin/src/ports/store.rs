@@ -377,6 +377,15 @@ pub trait AccountStore:
     ) -> AdminStoreResult<Option<Revision>> {
         Ok(None)
     }
+
+    /// 手动结束指定账号的软休眠并记录 `last_rest_ended_at = now` 触发恢复冷却期；实际解除时推进 `config_revision`
+    async fn clear_account_rest_state(
+        &self,
+        _account_id: &gateway_core::account::ProviderAccountId,
+        _now: DateTime<Utc>,
+    ) -> AdminStoreResult<Option<Revision>> {
+        Ok(None)
+    }
 }
 
 /// 软休眠巡检读取的单账号事实与 24h/4h 聚合统计

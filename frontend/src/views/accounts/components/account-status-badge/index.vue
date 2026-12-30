@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountRestState, AccountStatus } from '@/api'
 
-import { ZPopover, ZScrollbar } from '@codex-proxy/ui'
+import { ZButton, ZPopover, ZScrollbar } from '@codex-proxy/ui'
+import { Sun } from '@lucide/vue'
 import { computed } from 'vue'
 
 import { useI18n } from 'vue-i18n'
@@ -15,6 +16,7 @@ const props = withDefaults(
     autoDisabledReason?: string | null
     autoResumeAtDisplay?: string | null
     restState?: AccountRestState | null
+    resumingRest?: boolean
     errorReason?: AccountErrorReason | null
     errorMessage?: string | null
     rateLimitRecoveryDisplay?: string | null
@@ -29,6 +31,7 @@ const props = withDefaults(
     autoDisabledReason: null,
     autoResumeAtDisplay: null,
     restState: null,
+    resumingRest: false,
     errorReason: null,
     errorMessage: null,
     rateLimitRecoveryDisplay: null,
@@ -40,6 +43,10 @@ const props = withDefaults(
     variant: 'inline',
   },
 )
+
+const emit = defineEmits<{
+  resumeRest: []
+}>()
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -168,6 +175,22 @@ const presentation = computed(() =>
           <p class="text-pretty font-emphasis text-z-text">
             {{ presentation.recoveryHint }}
           </p>
+        </div>
+
+        <div v-if="status === 'normal' && restState?.active" class="flex justify-end">
+          <ZButton
+            size="small"
+            type="primary"
+            variant="plain"
+            :loading="resumingRest"
+            :disabled="resumingRest"
+            @click.stop="emit('resumeRest')"
+          >
+            <template #icon>
+              <Sun class="size-3.5" />
+            </template>
+            {{ t('accounts.actions.resumeSoftRest') }}
+          </ZButton>
         </div>
 
         <div v-if="presentation.errorText" class="overflow-hidden rounded-z bg-z-fill-tertiary">

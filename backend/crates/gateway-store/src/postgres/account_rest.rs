@@ -384,3 +384,58 @@ pub(crate) async fn apply_account_rest_updates_pg(
         .map(admin_revision)
         .transpose()
 }
+
+pub(crate) async fn clear_account_rest_state_pg(
+    pool: &PgPool,
+    account_id: &ProviderAccountId,
+    now: DateTime<Utc>,
+) -> AdminStoreResult<Option<AdminRevision>> {
+    let mut transaction = pool.begin().await.map_err(|source| {
+        admin_store_error(
+            ENTITY,
+            postgres_unavailable("begin clear account rest state", source),
+        )
+    })?;
+    let result: StoreResult<Option<Revision>> = async {
+        sqlx::query_scalar::<_, i64>(
+            "select config_revision from runtime_settings where id = 1 for update",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|source| {
+            postgres_unavailable("lock runtime settings for clear account rest state", source)
+        })?;
+
+        let updated: Option<String> = sqlx::query_scalar(
+            "update account_rest_states
+                set rest_until = null,
+                    rest_reason = null,
+                    rest_group_id = null,
+                    rest_started_at = null,
+                    last_rest_ended_at = $2,
+                    updated_at = now()
+              where provider_account_id = $1
+                and rest_until is not null
+             returning provider_account_id",
+        )
+        .bind(account_id.as_str())
+        .bind(now)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|source| postgres_unavailable("clear account rest state", source))?;
+
+        if updated.is_some() {
+            let revision = bump_config_revision_in_transaction(&mut transaction).await?;
+            Ok(Some(revision))
+        } else {
+            Ok(None)
+        }
+    }
+    .await;
+
+    finish_admin_transaction(transaction, result, "clear account rest state")
+        .await
+        .map_err(|error| admin_store_error(ENTITY, error))?
+        .map(admin_revision)
+        .transpose()
+}

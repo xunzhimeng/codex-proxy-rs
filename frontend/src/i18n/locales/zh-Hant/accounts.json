@@ -443,6 +443,8 @@
       "reauthorize": "重新授權",
       "downloadModelCatalog": "下載模型目錄",
       "restoreState": "重置狀態",
+      "resumeSoftRest": "結束軟休眠",
+      "softRestResumed": "已結束軟休眠，賬號已恢復接新會話",
       "staleSelection": "所選賬號數據已失效，請重新選擇",
       "exportUnsupported": "所選帳號中有帳號不支援匯出憑據",
       "deleted": "賬號已刪除",

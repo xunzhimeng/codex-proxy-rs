@@ -443,6 +443,8 @@
       "reauthorize": "Reauthorize",
       "downloadModelCatalog": "Download model catalog",
       "restoreState": "Reset status",
+      "resumeSoftRest": "End soft-rest",
+      "softRestResumed": "Soft-rest ended; account can now accept new sessions",
       "staleSelection": "Selected account data is out of date, select the accounts again",
       "exportUnsupported": "Some selected accounts do not support credential export",
       "deleted": "Account deleted",

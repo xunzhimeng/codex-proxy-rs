@@ -274,3 +274,35 @@ async fn disabling_policy_clears_active_rest_states() {
     let updates = store.rest_updates.lock().unwrap();
     assert!(!updates[0].state.is_resting_at_utc(now));
 }
+
+#[tokio::test]
+async fn manually_resumed_account_respects_cap_grace_window() {
+    let now = Utc::now();
+    let mut policy = AccountRestPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    policy.rotational_rest.enabled = false;
+    let mut row = make_row(
+        "acct_00000000000000000000000000000001",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        120,
+        5000,
+        1800,
+        20,
+        500,
+    );
+    // 刚在 30 分钟前手动唤醒 -> 120 分钟冷却期内不立刻重新按回 24h 封顶休眠
+    row.current_state.last_rest_ended_at = Some(now - Duration::minutes(30));
+
+    let (services, store) = build_rest_harness(vec![row], policy).await;
+    services
+        .accounts()
+        .reconcile_account_rest_policy(now)
+        .await
+        .unwrap();
+    assert!(!*store.rest_bumped.lock().unwrap());
+    let updates = store.rest_updates.lock().unwrap();
+    assert!(!updates[0].state.is_resting_at_utc(now));
+}

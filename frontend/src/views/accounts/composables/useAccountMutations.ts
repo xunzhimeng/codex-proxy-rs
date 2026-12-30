@@ -11,6 +11,7 @@ import {
   recoverAccount,
   refreshAccount,
   refreshAccountQuota,
+  resumeAccountRest,
 } from '@/api'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useDownload } from '@/composables/useDownload'
@@ -47,6 +48,7 @@ export function useAccountMutations(options: {
   const pendingDeleteAccount = ref<Account | null>(null)
   const deleteCount = ref(0)
   const recoveringAccounts = useIdSet<string>()
+  const resumingRestAccounts = useIdSet<string>()
   const refreshingAccounts = useIdSet<string>()
   const refreshingQuotaAccounts = useIdSet<string>()
   const downloadingCatalogAccounts = useIdSet<string>()
@@ -55,6 +57,7 @@ export function useAccountMutations(options: {
   const batchDeletingAction = useAsyncAction()
   const exportingAccountsAction = useAsyncAction()
   const recoveringAccountIds = recoveringAccounts.ids
+  const resumingRestAccountIds = resumingRestAccounts.ids
   const refreshingAccountIds = refreshingAccounts.ids
   const refreshingQuotaAccountIds = refreshingQuotaAccounts.ids
   const downloadingCatalogAccountIds = downloadingCatalogAccounts.ids
@@ -302,6 +305,24 @@ export function useAccountMutations(options: {
     })
   }
 
+  async function handleResumeRest(accountId: string) {
+    await resumingRestAccounts.run(accountId, async () => {
+      try {
+        const result = await withMinimumDuration(() => resumeAccountRest({ accountId }))
+        const remainsVisible = await options.replaceAccount(result.account)
+        if (!remainsVisible) {
+          const selectedIds = new Set(options.selectedIds.value)
+          selectedIds.delete(accountId)
+          options.selectedIds.value = selectedIds
+        }
+        ZNotification.success({
+          message: t('accounts.actions.softRestResumed'),
+        })
+      }
+      catch {}
+    })
+  }
+
   async function deleteAccountBatch(accounts: Account[], options?: RequestOptions) {
     const account = accounts[0]
     if (!account)
@@ -334,6 +355,7 @@ export function useAccountMutations(options: {
     pendingDeleteAccount,
     deleteCount,
     recoveringAccountIds,
+    resumingRestAccountIds,
     refreshingAccountIds,
     refreshingQuotaAccountIds,
     downloadingCatalogAccountIds,
@@ -348,6 +370,7 @@ export function useAccountMutations(options: {
     handleExportAccounts,
     handleDownloadModelCatalog,
     handleRecover,
+    handleResumeRest,
     handleRefresh,
     handleRefreshQuota,
     handleQuotaReset,

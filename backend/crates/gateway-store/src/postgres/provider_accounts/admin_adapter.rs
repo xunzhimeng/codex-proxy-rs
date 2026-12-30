@@ -1013,6 +1013,15 @@ impl AccountStore for PgAdminAccountStore {
         )
         .await
     }
+
+    async fn clear_account_rest_state(
+        &self,
+        account_id: &CoreProviderAccountId,
+        now: DateTime<Utc>,
+    ) -> AdminStoreResult<Option<AdminRevision>> {
+        crate::postgres::account_rest::clear_account_rest_state_pg(&self.pool, account_id, now)
+            .await
+    }
 }
 
 pub(super) fn prepare_import(

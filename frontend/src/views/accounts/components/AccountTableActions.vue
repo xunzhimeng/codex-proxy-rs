@@ -3,7 +3,7 @@ import type { Account } from '@/api'
 
 import { ZIconButton, ZMenuItem } from '@codex-proxy/ui'
 
-import { Download, KeyRound, Pencil, Power, RefreshCw, RotateCcw, Trash2, Wifi } from '@lucide/vue'
+import { Download, KeyRound, Pencil, Power, RefreshCw, RotateCcw, Sun, Trash2, Wifi } from '@lucide/vue'
 
 import { useI18n } from 'vue-i18n'
 import RowActionMenu from '@/components/RowActionMenu.vue'
@@ -13,6 +13,7 @@ defineProps<{
   deleting: boolean
   downloadingCatalog: boolean
   recovering: boolean
+  resumingRest: boolean
   refreshing: boolean
   testing: boolean
   togglingScheduling: boolean
@@ -22,6 +23,7 @@ const emit = defineEmits<{
   edit: [account: Account]
   delete: [account: Account]
   recover: [accountId: string]
+  resumeRest: [accountId: string]
   test: [account: Account]
   refresh: [accountId: string]
   reauthorize: [account: Account]
@@ -105,6 +107,17 @@ const { t } = useI18n({ useScope: 'global' })
           <Download class="size-3.5 text-z-text-quaternary" />
         </template>
         {{ t('accounts.actions.downloadModelCatalog') }}
+      </ZMenuItem>
+      <ZMenuItem
+        v-if="account.restState?.active"
+        :loading="resumingRest"
+        :disabled="resumingRest"
+        @click.stop="emit('resumeRest', account.id)"
+      >
+        <template #icon>
+          <Sun class="size-3.5 text-z-text-quaternary" />
+        </template>
+        {{ t('accounts.actions.resumeSoftRest') }}
       </ZMenuItem>
       <ZMenuItem
         :loading="recovering"

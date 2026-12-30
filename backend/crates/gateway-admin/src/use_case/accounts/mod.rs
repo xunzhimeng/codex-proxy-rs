@@ -206,6 +206,13 @@ pub trait AccountsService: Send + Sync {
         Ok(())
     }
 
+    async fn resume_account_rest(
+        &self,
+        _account_id: ProviderAccountId,
+    ) -> Result<AccountDirectoryItem, AdminError> {
+        Err(AdminError::invalid("账号不支持手动结束软休眠"))
+    }
+
     async fn reset_credits(
         &self,
         _context: &MutationContext,
@@ -1448,6 +1455,13 @@ impl AccountsService for DefaultAccountsService {
         now: chrono::DateTime<Utc>,
     ) -> Result<(), AdminError> {
         self.reconcile_account_rest_policy_at(now).await
+    }
+
+    async fn resume_account_rest(
+        &self,
+        account_id: ProviderAccountId,
+    ) -> Result<AccountDirectoryItem, AdminError> {
+        self.resume_account_rest_at(&account_id, Utc::now()).await
     }
 
     async fn reset_credits(

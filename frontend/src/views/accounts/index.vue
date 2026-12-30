@@ -194,6 +194,7 @@ const {
   pendingDeleteAccount,
   deleteCount,
   recoveringAccountIds,
+  resumingRestAccountIds,
   refreshingAccountIds,
   refreshingQuotaAccountIds,
   downloadingCatalogAccountIds,
@@ -208,6 +209,7 @@ const {
   handleExportAccounts,
   handleDownloadModelCatalog,
   handleRecover,
+  handleResumeRest,
   handleRefresh,
   handleRefreshQuota,
   handleQuotaReset,
@@ -365,6 +367,7 @@ const {
                 :auto-disabled-reason="row.autoDisabledReason"
                 :auto-resume-at-display="row.autoResumeAtDisplay"
                 :rest-state="row.restState"
+                :resuming-rest="resumingRestAccountIds.has(row.id)"
                 :error-reason="row.errorReason"
                 :error-message="row.errorMessage"
                 :rate-limit-recovery-display="row.quota.rateLimitRecoveryDisplay"
@@ -373,6 +376,7 @@ const {
                 :recovery-probe-required="row.quota.recoveryProbeRequired"
                 :next-refresh-at="row.nextRefreshAt"
                 :next-refresh-at-display="row.nextRefreshAtDisplay"
+                @resume-rest="handleResumeRest(row.id)"
               />
             </template>
 
@@ -406,6 +410,7 @@ const {
                 :deleting="deletingAccount"
                 :downloading-catalog="downloadingCatalogAccountIds.has(row.id)"
                 :recovering="recoveringAccountIds.has(row.id)"
+                :resuming-rest="resumingRestAccountIds.has(row.id)"
                 :refreshing="refreshingAccountIds.has(row.id)"
                 :testing="connectionTest?.testingAccountId === row.id"
                 :toggling-scheduling="togglingSchedulingAccountIds.has(row.id)"
@@ -413,6 +418,7 @@ const {
                 @delete="requestDeleteAccount"
                 @download-model-catalog="handleDownloadModelCatalog"
                 @recover="handleRecover"
+                @resume-rest="handleResumeRest"
                 @refresh="handleRefresh"
                 @reauthorize="createModal?.reauthorize($event)"
                 @test="connectionTest?.open($event)"

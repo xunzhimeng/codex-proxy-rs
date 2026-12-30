@@ -148,6 +148,14 @@ export function recoverAccount(data: AccountIdParam) {
   })
 }
 
+export function resumeAccountRest(data: AccountIdParam) {
+  return request<{ account: Account }>({
+    url: '/api/admin/accounts/rest/resume',
+    method: 'POST',
+    data,
+  })
+}
+
 export function updateAccount(data: AccountUpdateParam) {
   return request<AccountUpdateResponse>({
     url: '/api/admin/accounts/update',

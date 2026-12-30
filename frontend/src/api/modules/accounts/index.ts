@@ -32,6 +32,7 @@ export {
   getAccountDetail,
   getAccounts,
   recoverAccount,
+  resumeAccountRest,
   updateAccount,
 } from './management'
 

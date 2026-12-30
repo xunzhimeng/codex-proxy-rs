@@ -14,6 +14,9 @@ use crate::ports::store::{AccountRestReconcileRow, AccountRestStateUpdate};
 
 use super::*;
 
+/// 手动唤醒或软休眠结束后对 24h 封顶的最小恢复冷却期（分钟），避免 60s 巡检立刻把刚唤醒的账号重新按回休眠
+const CAP_REST_GRACE_MINUTES: i64 = 120;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AccountRestPlan {
     pub updates: Vec<AccountRestStateUpdate>,
@@ -21,6 +24,26 @@ pub(crate) struct AccountRestPlan {
 }
 
 impl DefaultAccountsService {
+    pub(super) async fn resume_account_rest_at(
+        &self,
+        account_id: &ProviderAccountId,
+        now: DateTime<Utc>,
+    ) -> Result<AccountDirectoryItem, AdminError> {
+        if let Some(revision) = self
+            .accounts
+            .clear_account_rest_state(account_id, now)
+            .await
+            .map_err(|error| map_store_error(error, "clear account rest state"))?
+        {
+            publish_committed(self.snapshot.as_ref(), revision).await?;
+            tracing::info!(
+                account_id = account_id.as_str(),
+                "管理员手动结束账号软休眠，已恢复接新会话"
+            );
+        }
+        self.quota(account_id, false).await
+    }
+
     pub(super) async fn reconcile_account_rest_policy_at(
         &self,
         now: DateTime<Utc>,
@@ -152,8 +175,16 @@ pub(crate) fn plan_account_rest_updates(
     }
 
     // 2. 24h 多维封顶软保护：任一维度（有效会话数 / 请求数 / USD）触线即进入 90–150m 软休眠
+    let cap_grace = Duration::minutes(CAP_REST_GRACE_MINUTES);
     for (idx, row) in rows.iter().enumerate() {
         if !row.ready_healthy || next_states[idx].is_resting_at_utc(now) {
+            continue;
+        }
+        // 刚结束软休眠或管理员手动唤醒后的冷却窗口内，不立刻重新触发 24h 封顶
+        if next_states[idx]
+            .last_rest_ended_at
+            .is_some_and(|ended| now.signed_duration_since(ended) < cap_grace)
+        {
             continue;
         }
         if let Some(reason) = cap_breach_reason(row, policy) {
