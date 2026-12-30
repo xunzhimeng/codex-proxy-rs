@@ -1,5 +1,6 @@
 //! 账号管理用例测试及共享 Provider、存储替身
 
+mod account_rest;
 mod reset_credit_automation;
 mod weekly_quota_auto_sleep;
 
@@ -730,6 +731,9 @@ pub(super) struct FakeAccountStore {
     automations: Mutex<
         BTreeMap<String, gateway_admin::model::reset_credit_automation::ResetCreditAutomation>,
     >,
+    rest_reconcile_rows: Mutex<Vec<gateway_admin::ports::store::AccountRestReconcileRow>>,
+    rest_updates: Mutex<Vec<gateway_admin::ports::store::AccountRestStateUpdate>>,
+    rest_bumped: Mutex<bool>,
 }
 
 impl FakeAccountStore {
@@ -771,6 +775,9 @@ impl FakeAccountStore {
             update_commands: Mutex::new(Vec::new()),
             automation_before_save: Mutex::default(),
             automations: Mutex::default(),
+            rest_reconcile_rows: Mutex::default(),
+            rest_updates: Mutex::default(),
+            rest_bumped: Mutex::default(),
         })
     }
 
@@ -1467,6 +1474,24 @@ impl AccountStore for FakeAccountStore {
         }
         Ok((resumed > 0).then(|| revision(4)))
     }
+
+    async fn load_account_rest_reconcile_rows(
+        &self,
+        _now: chrono::DateTime<Utc>,
+        _effective_session_min_turns: u32,
+    ) -> AdminStoreResult<Vec<gateway_admin::ports::store::AccountRestReconcileRow>> {
+        Ok(self.rest_reconcile_rows.lock().expect("rest rows").clone())
+    }
+
+    async fn apply_account_rest_updates(
+        &self,
+        updates: &[gateway_admin::ports::store::AccountRestStateUpdate],
+        bump_revision: bool,
+    ) -> AdminStoreResult<Option<Revision>> {
+        *self.rest_updates.lock().expect("rest updates") = updates.to_vec();
+        *self.rest_bumped.lock().expect("rest bumped") = bump_revision;
+        Ok(bump_revision.then(|| revision(5)))
+    }
 }
 
 #[derive(Default)]
@@ -1474,6 +1499,7 @@ struct StaticSettingsStore {
     reset_credit_on_low_weekly_quota: bool,
     reset_credit_max_weekly_remaining_percent: Option<u32>,
     weekly_quota_auto_sleep: gateway_admin::model::settings::WeeklyQuotaAutoSleepSettings,
+    account_rest_policy: gateway_core::account::AccountRestPolicy,
 }
 
 #[async_trait]
@@ -1546,7 +1572,7 @@ impl SettingsStore for StaticSettingsStore {
                 reset_credit_max_weekly_remaining_percent: self
                     .reset_credit_max_weekly_remaining_percent,
                 weekly_quota_auto_sleep: self.weekly_quota_auto_sleep.clone(),
-                account_rest_policy: Default::default(),
+                account_rest_policy: self.account_rest_policy.clone(),
             },
         })
     }

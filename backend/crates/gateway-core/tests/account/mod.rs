@@ -1248,3 +1248,66 @@ fn soft_rest_blocks_new_sessions_but_retains_existing_and_allows_emergency_fallb
         .expect("emergency fallback selects soft-resting account");
     assert_eq!(selected.candidate().account.id().as_str(), "acct_a");
 }
+
+#[test]
+fn account_rest_default_policy_validates_and_resolves_plan_caps() {
+    use gateway_core::account::rest::{AccountRestOverride, AccountRestPolicy};
+
+    let policy = AccountRestPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(policy.validate().is_ok());
+
+    let plus = policy
+        .effective_cap_for("acct_0123456789abcdef0123456789abcdef", Some("plus"))
+        .unwrap();
+    assert_eq!(plus.effective_sessions, 40);
+    assert_eq!(plus.requests, 1200);
+    assert_eq!(plus.usd, 150);
+
+    let prolite = policy
+        .effective_cap_for(
+            "acct_0123456789abcdef0123456789abcdef",
+            Some("SELF_SERVE_BUSINESS_PROLITE"),
+        )
+        .unwrap();
+    assert_eq!(prolite.effective_sessions, 105);
+    assert_eq!(prolite.requests, 4500);
+    assert_eq!(prolite.usd, 1500);
+
+    let pro500 = policy
+        .effective_cap_for("acct_0123456789abcdef0123456789abcdef", Some("pro500"))
+        .unwrap();
+    assert_eq!(pro500.effective_sessions, 250);
+    assert_eq!(pro500.requests, 12000);
+    assert_eq!(pro500.usd, 5000);
+
+    let mut overridden = AccountRestPolicy::default();
+    overridden.account_overrides.insert(
+        "acct_0123456789abcdef0123456789abcdef".to_owned(),
+        AccountRestOverride {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        overridden
+            .effective_cap_for("acct_0123456789abcdef0123456789abcdef", Some("team"))
+            .is_none()
+    );
+    overridden.account_overrides.insert(
+        "acct_0123456789abcdef0123456789abcdef".to_owned(),
+        AccountRestOverride {
+            disabled: false,
+            effective_sessions: Some(0),
+            requests: Some(0),
+            usd: Some(0),
+        },
+    );
+    assert!(
+        overridden
+            .effective_cap_for("acct_0123456789abcdef0123456789abcdef", Some("team"))
+            .is_none()
+    );
+}
