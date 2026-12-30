@@ -522,6 +522,106 @@ async fn proxy_capacity_protects_downstream_bindings_and_blocks_unpooled_bypass(
 }
 
 #[tokio::test]
+async fn proxy_capacity_evicts_stale_bound_idle_socket_after_grace_period() {
+    let control = ResponseControl::default().with_connection_cancellation(CancellationToken::new());
+    let proxy = LimitedProxy::start(32).await;
+    let pool = limited_pool();
+    let client = proxy.client(pool.clone(), "acct_a", 1);
+    let mut pinned = pooled_websocket_request("stale-bound");
+    pinned.downstream_websocket_connection_id = Some("downstream-stale".to_owned());
+    client
+        .create_response(
+            &pinned,
+            request_context("stale-bound-first", Some("test-upstream"))
+                .with_response_control(Some(&control)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy.opened.load(Ordering::SeqCst), 1);
+
+    // 空闲超过 60 秒后，在代理连接数满载时允许驱逐旧的下游绑定连接，避免新请求无限阻塞
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+
+    timeout(Duration::from_secs(3), respond(&client, "new-after-grace"))
+        .await
+        .unwrap();
+    assert_eq!(proxy.opened.load(Ordering::SeqCst), 2);
+    assert!(proxy.peak.load(Ordering::SeqCst) <= 1);
+
+    // 被驱逐的旧绑定会话继续携带 previous_response_id 时，应保留标准续接丢失回放契约
+    let mut continuation = pinned.clone();
+    continuation.set_previous_response_id(Some("resp_proxy_0".to_owned()));
+    continuation.previous_response_scope = Some(PreviousResponseScope::ConnectionLocal);
+    let error = client
+        .create_response(
+            &continuation,
+            request_context("stale-bound-continuation", Some("test-upstream"))
+                .with_response_control(Some(&control)),
+        )
+        .await
+        .unwrap_err();
+    let CodexClientError::WebSocket(error) = error else {
+        panic!("expected WebSocket continuation loss error");
+    };
+    assert_eq!(
+        error.continuation_unavailable_reason(),
+        Some(PreviousResponseUnavailableReason::ReusedConnectionLost)
+    );
+    assert_eq!(
+        error.connection_observation().unwrap().exit_reason(),
+        "proxy_capacity_evicted"
+    );
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_capacity_prefers_evicting_unbound_idle_before_stale_bound_idle() {
+    let control = ResponseControl::default().with_connection_cancellation(CancellationToken::new());
+    let proxy = LimitedProxy::start(32).await;
+    let pool = limited_pool();
+    let client = proxy.client(pool.clone(), "acct_a", 2);
+    let mut pinned = pooled_websocket_request("bound-older");
+    pinned.downstream_websocket_connection_id = Some("downstream-older".to_owned());
+    client
+        .create_response(
+            &pinned,
+            request_context("bound-older", Some("test-upstream"))
+                .with_response_control(Some(&control)),
+        )
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(70)).await;
+    tokio::time::resume();
+    // 较新的无绑定连接也占满第 2 个名额；满载时应优先驱逐无绑定连接，保留绑定连接
+    respond(&client, "unbound-newer").await;
+    assert_eq!(proxy.opened.load(Ordering::SeqCst), 2);
+
+    timeout(Duration::from_secs(3), respond(&client, "third-client"))
+        .await
+        .unwrap();
+    assert_eq!(proxy.opened.load(Ordering::SeqCst), 3);
+
+    // 绑定连接仍应完好复用
+    client
+        .create_response(
+            &pinned,
+            request_context("bound-older-reuse", Some("test-upstream"))
+                .with_response_control(Some(&control)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        proxy.opened.load(Ordering::SeqCst),
+        3,
+        "bound socket must survive when an unbound idle socket is available to evict"
+    );
+    pool.shutdown().await;
+}
+
+#[tokio::test]
 async fn proxy_capacity_waits_for_busy_connections_then_reclaims_returned_idle() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let proxy = LimitedProxy::with_gates(32, None, Some(gate.clone())).await;

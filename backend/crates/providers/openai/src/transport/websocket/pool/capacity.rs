@@ -1,13 +1,19 @@
 //! WebSocket 共享建连计数与出站代理的物理连接预算
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use gateway_core::account::OutboundProxy;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+
+/// 代理连接池满载且无可回收的无绑定空闲连接时，允许回收已空闲足够久的下游绑定连接，避免新请求长期阻塞
+const BOUND_IDLE_EVICTION_GRACE: Duration = Duration::from_secs(60);
 
 use super::state::{WebSocketPoolSlot, close_pooled_connection};
 use super::{CodexWebSocketPool, CodexWebSocketPoolKey};
@@ -95,9 +101,10 @@ impl CodexWebSocketPool {
             if parallel {
                 return Ok(None);
             }
-            let evicted = {
+            let (evicted, next_bound_eviction_at) = {
                 let mut state = self.lock_state();
-                let oldest = state
+                let now = tokio::time::Instant::now();
+                let oldest_unbound = state
                     .slots
                     .iter()
                     .filter_map(|(key, slot)| match slot {
@@ -111,7 +118,36 @@ impl CodexWebSocketPool {
                     })
                     .min_by_key(|(_, idle_since)| *idle_since)
                     .map(|(key, _)| key.clone());
-                oldest.and_then(|key| {
+                let (evict_target, next_bound_eviction_at) = if let Some(key) = oldest_unbound {
+                    (Some((key, false, Duration::ZERO)), None)
+                } else {
+                    let oldest_bound = state
+                        .slots
+                        .iter()
+                        .filter_map(|(key, slot)| match slot {
+                            WebSocketPoolSlot::Idle { idle_since, .. }
+                                if key.proxy_capacity_key == proxy_key
+                                    && state.has_downstream_binding(key) =>
+                            {
+                                Some((key, *idle_since))
+                            }
+                            _ => None,
+                        })
+                        .min_by_key(|(_, idle_since)| *idle_since)
+                        .map(|(key, idle_since)| (key.clone(), idle_since));
+                    match oldest_bound {
+                        Some((key, idle_since)) => {
+                            let idle_for = now.saturating_duration_since(idle_since);
+                            if idle_for >= BOUND_IDLE_EVICTION_GRACE {
+                                (Some((key, true, idle_for)), None)
+                            } else {
+                                (None, Some(idle_since + BOUND_IDLE_EVICTION_GRACE))
+                            }
+                        }
+                        None => (None, None),
+                    }
+                };
+                let evicted = evict_target.and_then(|(key, bound, idle_for)| {
                     let WebSocketPoolSlot::Idle { connection, .. } = state.slots.remove(&key)?
                     else {
                         return None;
@@ -123,15 +159,25 @@ impl CodexWebSocketPool {
                             .websocket
                             .observation()
                             .with_exit_reason("proxy_capacity_evicted"),
-                        tokio::time::Instant::now(),
+                        now,
                     );
-                    tracing::info!(
-                        proxy_scope_hash = proxy_key,
-                        websocket_connection_id = %connection.websocket.connection_id(),
-                        "Evicted idle WebSocket for proxy capacity"
-                    );
+                    if bound {
+                        tracing::info!(
+                            proxy_scope_hash = proxy_key,
+                            websocket_connection_id = %connection.websocket.connection_id(),
+                            idle_ms = idle_for.as_millis(),
+                            "Evicted stale bound idle WebSocket for proxy capacity"
+                        );
+                    } else {
+                        tracing::info!(
+                            proxy_scope_hash = proxy_key,
+                            websocket_connection_id = %connection.websocket.connection_id(),
+                            "Evicted idle WebSocket for proxy capacity"
+                        );
+                    }
                     Some(*connection)
-                })
+                });
+                (evicted, next_bound_eviction_at)
             };
             if let Some(connection) = evicted {
                 // 等待旧 socket 真正关闭后再占用它释放的名额，避免 CONNECT 瞬时超额
@@ -140,6 +186,12 @@ impl CodexWebSocketPool {
             }
             tokio::select! {
                 _ = &mut changed => {}
+                () = async {
+                    match next_bound_eviction_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
                 _ = self.shutdown.cancelled() => return Err(CodexWebSocketExchangeError::SharedConnectFailed),
             }
         }
