@@ -728,3 +728,117 @@ async fn manually_disabled_credits_account_with_exhausted_weekly_window_skips_pe
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn weekly_quota_paused_account_rechecks_every_two_hours_and_recovers_on_early_reset() {
+    let mut now = SystemTime::now();
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_weekly_paused_early_reset";
+    let mut verified_account = profile(&format!("chatgpt-{id}"));
+    verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::hours(24));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: id.to_owned(),
+            name: id.to_owned(),
+            secret: secret(&format!("token-{id}")),
+            verified_account,
+            next_refresh_at: Some(Utc::now() + chrono::Duration::hours(12)),
+            enabled: true,
+        })
+        .await;
+    store.set_quota_settings(
+        id,
+        serde_json::from_value(json!({"codex:604800s": {"limitPercent": 98}})).unwrap(),
+    );
+    let account = store.account(id).expect("account");
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let short_reset = now_secs + 18_000;
+    let week_reset = now_secs + 604_800;
+    let usage = |week_used: u32| {
+        json!({
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": 0,
+                    "reset_at": short_reset,
+                    "limit_window_seconds": 18_000,
+                },
+                "secondary_window": {
+                    "used_percent": week_used,
+                    "limit_reached": false,
+                    "reset_at": week_reset,
+                    "limit_window_seconds": 604_800,
+                },
+            }
+        })
+    };
+
+    mount_usage(&server, usage(98)).await;
+    service
+        .refresh_account(account.id())
+        .await
+        .expect("seed 98% weekly quota pause");
+    assert!(store.account(id).expect("account").quota_paused());
+    // 以实际观测完成时刻作为起点，避免测试 HTTP 往返毫秒差导致 120m 边界少几毫秒
+    now = SystemTime::now();
+
+    mount_usage(&server, usage(98)).await;
+    // 刚触发暂停未满 2 小时，不空转拉取上游
+    advance_clock(&mut now, 119 * 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("before 2h window")
+            .updated,
+        0
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+
+    // 满 2 小时触发一次低频复核；若上游仍为 98%，继续保持暂停且进入下个 2 小时节流
+    advance_clock(&mut now, 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("2h early-reset check")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+    assert!(store.account(id).expect("account").quota_paused());
+
+    // 再次未满 2 小时不重复拉取
+    advance_clock(&mut now, 90 * 60).await;
+    service
+        .synchronize_at(now)
+        .await
+        .expect("throttled inside second 2h window");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    // 下一个 2 小时到达时上游已提前重置周额度 -> 自动解除 quota_paused
+    mount_usage(&server, usage(0)).await;
+    advance_clock(&mut now, 30 * 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("second 2h check catches early reset")
+            .updated,
+        1
+    );
+    assert!(!store.account(id).expect("account").quota_paused());
+}

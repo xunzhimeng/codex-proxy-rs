@@ -225,7 +225,7 @@ impl CodexQuotaSchedulingProjection {
             .collect::<Vec<_>>();
         let candidate_ids = candidates
             .iter()
-            .map(|(account, _)| account.id().clone())
+            .map(|(account, _, _)| account.id().clone())
             .collect::<BTreeSet<_>>();
         let refreshed_at = TokioInstant::now();
         let mut state = self
@@ -236,11 +236,19 @@ impl CodexQuotaSchedulingProjection {
             .last_periodic_refresh_at
             .retain(|account_id, _| candidate_ids.contains(account_id));
 
-        // 已耗尽账号到达 reset 后短周期复核，其余时间保留 30 分钟兜底
+        // 已耗尽账号到达 reset 后短周期复核，其余时间保留 30 分钟兜底；
+        // 周额度保护暂停账号保留 2 小时低频复核以捕获上游提前全局重置；
         // 正常账号仅在非零用量窗口经过宽限期后参与，未更新时复用周期节流
         let mut reserved = Vec::new();
-        for (account, target_reset) in candidates {
-            if !periodic_quota_refresh_due(&state, &account, target_reset, now, refreshed_at) {
+        for (account, target_reset, interval_override) in candidates {
+            if !periodic_quota_refresh_due(
+                &state,
+                &account,
+                target_reset,
+                interval_override,
+                now,
+                refreshed_at,
+            ) {
                 continue;
             }
             state.last_periodic_refresh_at.insert(
@@ -352,7 +360,7 @@ fn quota_refresh_candidate(
     account: ProviderAccount,
     snapshot: Option<&CodexAccountQuotaSnapshot>,
     now: SystemTime,
-) -> Option<(ProviderAccount, Option<SystemTime>)> {
+) -> Option<(ProviderAccount, Option<SystemTime>, Option<Duration>)> {
     if !access_token_is_current(&account, now) {
         return None;
     }
@@ -362,7 +370,7 @@ fn quota_refresh_candidate(
             let at = SystemTime::from(snapshot?.denied_window(state)?.reset_at()?);
             (at > state.observed_at()?).then_some(at)
         });
-        return Some((account, reset_at));
+        return Some((account, reset_at, None));
     }
     // 正常账号首次进入周期候选也要等待宽限期，不能由“无刷新历史”绕过
     let snapshot = snapshot?;
@@ -375,10 +383,10 @@ fn quota_refresh_candidate(
             .earliest_used_window_reset()
             .map(SystemTime::from)
             .map_or(weekly_reset, |earliest| earliest.min(weekly_reset));
-        return Some((account, Some(target_reset)));
+        return Some((account, Some(target_reset), None));
     }
     if account.quota_paused() {
-        let reset_at = snapshot
+        let reached_windows = snapshot
             .windows()
             .iter()
             .filter(|window| {
@@ -387,16 +395,41 @@ fn quota_refresh_candidate(
                         .quota_settings()
                         .reached(window.key(), window.used_percent())
             })
-            .filter_map(CodexQuotaWindow::reset_at)
+            .collect::<Vec<_>>();
+        let has_weekly_paused = reached_windows
+            .iter()
+            .any(|window| window.kind() == CodexQuotaWindowKind::Weekly);
+        let reset_at = reached_windows
+            .iter()
+            .filter_map(|window| window.reset_at())
             .map(SystemTime::from)
             .min();
-        // 已知重置时刻时等到宽限期后再复核，避免暂停账号每 30 分钟空转拉取 wham/usage
         return match reset_at {
-            Some(reset) => reset
-                .checked_add(QUOTA_RESET_GRACE)
-                .is_some_and(|due_at| due_at <= now)
-                .then_some((account, Some(reset))),
-            None => Some((account, None)),
+            Some(reset)
+                if reset
+                    .checked_add(QUOTA_RESET_GRACE)
+                    .is_some_and(|due_at| due_at <= now) =>
+            {
+                Some((account, Some(reset), None))
+            }
+            Some(reset) if has_weekly_paused => {
+                // 7 天周额度保护暂停（如 98%）期间，不死等 7 天后的旧 reset_at，
+                // 观测满 2 小时后按 2 小时低频复核上游，以便捕获提前全局重置并自动恢复
+                let observed_at = snapshot
+                    .quota()
+                    .observed_at()
+                    .unwrap_or(snapshot.observed_at());
+                now.duration_since(observed_at)
+                    .is_ok_and(|age| age >= WEEKLY_PAUSED_EARLY_RESET_CHECK_INTERVAL)
+                    .then_some((
+                        account,
+                        Some(reset),
+                        Some(WEEKLY_PAUSED_EARLY_RESET_CHECK_INTERVAL),
+                    ))
+            }
+            // 短周期（如 5h）暂停已知重置时刻时等到宽限期后再复核，避免每 30 分钟空转拉取 wham/usage
+            Some(_) => None,
+            None => Some((account, None, None)),
         };
     }
     snapshot
@@ -407,17 +440,18 @@ fn quota_refresh_candidate(
                 .checked_add(QUOTA_RESET_GRACE)
                 .is_some_and(|due_at| due_at <= now)
         })
-        .map(|reset_at| (account, Some(reset_at)))
+        .map(|reset_at| (account, Some(reset_at), None))
 }
 
 fn periodic_quota_refresh_due(
     state: &CodexQuotaProjectionState,
     account: &ProviderAccount,
     reset_at: Option<SystemTime>,
+    interval_override: Option<Duration>,
     now: SystemTime,
     monotonic_now: TokioInstant,
 ) -> bool {
-    let mut interval = PERIODIC_QUOTA_REFRESH_RETRY_INTERVAL;
+    let mut interval = interval_override.unwrap_or(PERIODIC_QUOTA_REFRESH_RETRY_INTERVAL);
     let due_at = if account.quota().is_exhausted() {
         if let Some(since_reset) = reset_at.and_then(|reset| now.duration_since(reset).ok()) {
             // 上游边界附近可能仍返回旧额度，首次复核也保留传播余量
