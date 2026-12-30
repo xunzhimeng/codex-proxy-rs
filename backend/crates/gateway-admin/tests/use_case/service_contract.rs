@@ -108,7 +108,14 @@ fn contract_type(mut item: Item, name: &str) -> Item {
         0,
         if matches!(name, "ResetWindowWeights" | "QuotaResetConfig") {
             parse_quote!(#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)])
-        } else if name == "WeeklyQuotaAutoSleepSettings" {
+        } else if matches!(
+            name,
+            "WeeklyQuotaAutoSleepSettings"
+                | "AccountRestPlanCap"
+                | "AccountRestOverride"
+                | "RotationalRestPolicy"
+                | "AccountRestPolicy"
+        ) {
             parse_quote!(#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)])
         } else if name == "SmartSchedulingConfig" {
             parse_quote!(#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)])
@@ -129,6 +136,13 @@ fn contract_type(mut item: Item, name: &str) -> Item {
                     .is_some_and(|id| id == "pattern" || id == "name")
             {
                 field.attrs.retain(|attr| !attr.path().is_ident("serde"));
+            }
+            if matches!(name, "AccountRestPolicy" | "RotationalRestPolicy") {
+                for attr in &mut field.attrs {
+                    if attr.path().is_ident("serde") {
+                        *attr = parse_quote!(#[serde(default)]);
+                    }
+                }
             }
         }
     }
@@ -275,6 +289,15 @@ fn sdk_settings_contract_matches_host_declarations() {
                 "PrivacyRuleOutcome",
                 "PrivacyPreviewRequest",
                 "PrivacyPreviewResult",
+            ][..],
+        ),
+        (
+            "../gateway-core/src/account/rest.rs",
+            &[
+                "AccountRestPlanCap",
+                "AccountRestOverride",
+                "RotationalRestPolicy",
+                "AccountRestPolicy",
             ][..],
         ),
         (

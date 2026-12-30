@@ -196,13 +196,6 @@ pub struct PrivacyPreviewResult {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WeeklyQuotaAutoSleepSettings {
-    pub enabled: bool,
-    pub lead_minutes: u32,
-    pub group_ids: Vec<String>,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountRestPlanCap {
     #[serde(default)]
     pub effective_sessions: u32,
@@ -230,16 +223,20 @@ pub struct RotationalRestPolicy {
     pub enabled: bool,
     #[serde(default)]
     pub check_interval_seconds: u32,
+    /// 组内至少保留的在线健康账号数（默认 2，即组内 >=3 个健康号时即可让最高负载号轮休）
     #[serde(default)]
     pub min_active_accounts: u32,
+    /// 单组最多同时轮休比例（百分比，1..=50，默认 25%，至少 1 个且不突破 min_active_accounts）
     #[serde(default)]
     pub max_resting_ratio_percent: u8,
+    /// 上一次轮休结束后至少连续工作多少分钟才可再次被选中轮休
     #[serde(default)]
     pub min_work_minutes: u32,
     #[serde(default)]
     pub rest_min_minutes: u32,
     #[serde(default)]
     pub rest_max_minutes: u32,
+    /// 为空时应用于全部启用分组；非空时仅应用于白名单分组
     #[serde(default)]
     pub group_ids: Vec<String>,
 }
@@ -260,6 +257,13 @@ pub struct AccountRestPolicy {
     pub account_overrides: BTreeMap<String, AccountRestOverride>,
     #[serde(default)]
     pub rotational_rest: RotationalRestPolicy,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WeeklyQuotaAutoSleepSettings {
+    pub enabled: bool,
+    pub lead_minutes: u32,
+    pub group_ids: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
