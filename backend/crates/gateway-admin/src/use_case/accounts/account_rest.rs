@@ -389,6 +389,7 @@ mod tests {
     use super::*;
     use gateway_core::account::rest::AccountRestOverride;
 
+    #[expect(clippy::too_many_arguments, reason = "测试夹具构造单行软休眠统计")]
     fn make_row(
         id: &str,
         plan: &str,

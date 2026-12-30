@@ -20,16 +20,16 @@ const { groups, loading: loadingGroups } = useAccountGroupCatalog()
 
 const model = defineModel<AccountRestPolicy>({ required: true })
 
-const builtInPlans: Array<{ key: string, labelKey: string }> = [
-  { key: 'plus', labelKey: 'settings.accountRestPolicy.plans.plus' },
-  { key: 'team', labelKey: 'settings.accountRestPolicy.plans.team' },
-  { key: 'self_serve_business_prolite', labelKey: 'settings.accountRestPolicy.plans.prolite' },
-  { key: 'pro', labelKey: 'settings.accountRestPolicy.plans.pro' },
-  { key: 'pro500', labelKey: 'settings.accountRestPolicy.plans.pro500' },
+const builtInPlans: string[] = [
+  'plus',
+  'team',
+  'self_serve_business_prolite',
+  'pro',
+  'pro500',
 ]
 
 const planKeys = computed(() => {
-  const keys = builtInPlans.map(item => item.key)
+  const keys = [...builtInPlans]
   for (const key of Object.keys(model.value.planCaps24h ?? {})) {
     if (!keys.includes(key))
       keys.push(key)
@@ -38,10 +38,20 @@ const planKeys = computed(() => {
 })
 
 function planLabel(key: string) {
-  const found = builtInPlans.find(item => item.key === key)
-  return found
-    ? t(found.labelKey)
-    : key
+  switch (key) {
+    case 'plus':
+      return t('settings.accountRestPolicy.plans.plus')
+    case 'team':
+      return t('settings.accountRestPolicy.plans.team')
+    case 'self_serve_business_prolite':
+      return t('settings.accountRestPolicy.plans.prolite')
+    case 'pro':
+      return t('settings.accountRestPolicy.plans.pro')
+    case 'pro500':
+      return t('settings.accountRestPolicy.plans.pro500')
+    default:
+      return key
+  }
 }
 
 function getCapField(planKey: string, field: keyof AccountRestPlanCap): string {

@@ -626,6 +626,10 @@ impl DefaultAccountsService {
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "账号目录装配同时汇聚凭据、额度、班表与软休眠快照"
+    )]
     fn directory_item(
         &self,
         account_id: &ProviderAccountId,
