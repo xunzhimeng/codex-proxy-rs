@@ -99,13 +99,14 @@ impl ResetCreditAutomationTask {
     }
 
     async fn run_due(&self) -> Result<(), WorkerTaskError> {
-        if self.should_run_weekly_auto_sleep(Instant::now())
-            && let Err(error) = self
-                .accounts
-                .reconcile_weekly_quota_auto_sleep(Utc::now())
-                .await
-        {
-            tracing::warn!(error_kind = error.kind().as_str(), "周额度自动休眠巡检失败");
+        if self.should_run_weekly_auto_sleep(Instant::now()) {
+            let now = Utc::now();
+            if let Err(error) = self.accounts.reconcile_weekly_quota_auto_sleep(now).await {
+                tracing::warn!(error_kind = error.kind().as_str(), "周额度自动休眠巡检失败");
+            }
+            if let Err(error) = self.accounts.reconcile_account_rest_policy(now).await {
+                tracing::warn!(error_kind = error.kind().as_str(), "账号智能软休眠巡检失败");
+            }
         }
         let settings = self
             .settings

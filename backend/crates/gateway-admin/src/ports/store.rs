@@ -351,6 +351,57 @@ pub trait AccountStore:
     ) -> AdminStoreResult<Option<Revision>> {
         Ok(None)
     }
+
+    /// 批量读取指定账号的最新软休眠与 24h 统计快照（供管理页实时展示）
+    async fn load_account_rest_states(
+        &self,
+        _account_ids: &[String],
+    ) -> AdminStoreResult<BTreeMap<String, gateway_core::account::AccountRestState>> {
+        Ok(BTreeMap::new())
+    }
+
+    /// 聚合所有账号的 24h/4h 负载、分组归属与当前软休眠状态，供巡检决策
+    async fn load_account_rest_reconcile_rows(
+        &self,
+        _now: DateTime<Utc>,
+        _effective_session_min_turns: u32,
+    ) -> AdminStoreResult<Vec<AccountRestReconcileRow>> {
+        Ok(Vec::new())
+    }
+
+    /// 批量持久化账号软休眠状态与 24h 统计；仅在休眠状态实际切换时推进 `config_revision`
+    async fn apply_account_rest_updates(
+        &self,
+        _updates: &[AccountRestStateUpdate],
+        _bump_revision: bool,
+    ) -> AdminStoreResult<Option<Revision>> {
+        Ok(None)
+    }
+}
+
+/// 软休眠巡检读取的单账号事实与 24h/4h 聚合统计
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRestReconcileRow {
+    pub account_id: gateway_core::account::ProviderAccountId,
+    pub plan_type: Option<String>,
+    pub enabled: bool,
+    /// `enabled && credential_state == 'ready' && quota_access_state == 'allowed' && !quota_paused`
+    pub ready_healthy: bool,
+    /// 该账号所属的全部启用且非 `ALL` 的分组 ID
+    pub group_ids: Vec<String>,
+    pub current_state: gateway_core::account::AccountRestState,
+    pub effective_sessions_24h: u32,
+    pub requests_24h: u32,
+    pub usd_24h_micros: i64,
+    pub effective_sessions_4h: u32,
+    pub requests_4h: u32,
+}
+
+/// 软休眠巡检产出的单账号状态更新
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRestStateUpdate {
+    pub account_id: gateway_core::account::ProviderAccountId,
+    pub state: gateway_core::account::AccountRestState,
 }
 
 /// 可丢失账号运行态的管理读端口；跨存储编排由 Admin application service 拥有

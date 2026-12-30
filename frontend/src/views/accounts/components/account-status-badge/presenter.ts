@@ -1,5 +1,5 @@
 import type { Component } from 'vue'
-import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
+import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountRestState, AccountStatus } from '@/api'
 import { AlertTriangle, CircleCheck, Gauge, Moon, Power, Timer } from '@lucide/vue'
 import { computed } from 'vue'
 import { quotaWindowLabel } from '@/components/account-usage-window/presenter'
@@ -43,6 +43,7 @@ interface AccountStatusPresentationInput {
   status: AccountStatus
   autoDisabledReason?: string | null
   autoResumeAtDisplay?: string | null
+  restState?: AccountRestState | null
   errorReason: AccountErrorReason | null
   errorMessage: string | null
   rateLimitRecoveryDisplay: string | null
@@ -141,10 +142,16 @@ export function resolveAccountStatusPresentation(
 ): AccountStatusPresentation {
   const { status, quota } = input
   const isWeeklyAutoSleep = status === 'disabled' && input.autoDisabledReason === 'weekly_quota_exhausted'
-  // 标签与筛选共用账号状态，错误保护、自动休眠和刷新退避只补充详情。
+  const isSoftResting = status === 'normal' && Boolean(input.restState?.active)
+  const isCapSoftRest = isSoftResting && input.restState?.reason !== 'rotational_rest'
+  // 标签与筛选共用账号状态，错误保护、自动休眠、软轮休和刷新退避只补充详情。
   const label = isWeeklyAutoSleep
     ? t('accounts.status.autoSleep')
-    : statusLabels.value[status]
+    : isSoftResting
+      ? (isCapSoftRest
+          ? t('accounts.status.capSoftRest')
+          : t('accounts.status.softRest'))
+      : statusLabels.value[status]
   const isBackoff = status !== 'disabled'
     && input.nextRefreshAt !== null
     && Date.parse(input.nextRefreshAt) > input.now
@@ -191,6 +198,19 @@ export function resolveAccountStatusPresentation(
     title = t('accounts.status.weeklyQuotaAutoSleep')
     description = t('accounts.status.weeklyQuotaAutoSleepHelp')
     recoveryHint = t('accounts.status.weeklyQuotaAutoSleepRecovery')
+    icon = Moon
+    statusStyle = statusStyles.info
+  }
+  else if (isSoftResting) {
+    title = isCapSoftRest
+      ? t('accounts.status.capSoftRestTitle')
+      : t('accounts.status.softRestTitle')
+    description = t('accounts.status.softRestHelp', {
+      sessions: input.restState?.sessions24h ?? 0,
+      requests: input.restState?.requests24h ?? 0,
+      usd: (input.restState?.usd24h ?? 0).toFixed(2),
+    })
+    recoveryHint = t('accounts.status.softRestRecovery')
     icon = Moon
     statusStyle = statusStyles.info
   }
@@ -246,6 +266,13 @@ export function resolveAccountStatusPresentation(
       value: input.autoResumeAtDisplay,
     })
   }
+  if (isSoftResting && input.restState?.restUntilDisplay) {
+    times.push({
+      key: 'soft_rest_until',
+      label: t('accounts.status.expectedRestResume'),
+      value: input.restState.restUntilDisplay,
+    })
+  }
   if (nextRefreshDisplay) {
     times.push({
       key: 'refresh',
@@ -257,6 +284,7 @@ export function resolveAccountStatusPresentation(
     || status === 'rate_limited'
     || status === 'quota_paused'
     || isWeeklyAutoSleep
+    || isSoftResting
     || isBackoff
     || modelRateLimits.length > 0
   const retry = nextRefreshDisplay

@@ -105,6 +105,7 @@ impl RuntimeAccount {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeAccountDirectory {
     pub schedules: super::duty::AccountSchedules,
+    pub rest_states: super::rest::AccountRestSnapshot,
     accounts: BTreeMap<ProviderAccountId, RuntimeAccount>,
     providers_with_accounts: BTreeSet<ProviderKind>,
     providers_by_group: BTreeMap<AccountGroupId, BTreeSet<ProviderKind>>,
@@ -128,6 +129,7 @@ impl RuntimeAccountDirectory {
         }
         Self {
             schedules: Default::default(),
+            rest_states: Default::default(),
             accounts,
             providers_with_accounts,
             providers_by_group,
@@ -149,6 +151,17 @@ impl RuntimeAccountDirectory {
     pub fn with_schedules(mut self, schedules: super::duty::AccountSchedules) -> Self {
         self.schedules = schedules;
         self
+    }
+
+    #[must_use]
+    pub fn with_rest_states(mut self, rest_states: super::rest::AccountRestSnapshot) -> Self {
+        self.rest_states = rest_states;
+        self
+    }
+
+    #[must_use]
+    pub fn is_soft_resting(&self, id: &ProviderAccountId, now: std::time::SystemTime) -> bool {
+        self.rest_states.is_soft_resting(id, now)
     }
 
     #[must_use]

@@ -1747,6 +1747,8 @@ impl CodexCredentialSelector {
                         .continuation_account
                         .or(ownership.bound_account)
                         .cloned(),
+                    verified_turn_state_owner: request.turn_state_verified_owner.cloned(),
+                    allow_soft_rest_fallback: false,
                     preferred_account_overrides_weight: true,
                     round_robin_cursor,
                     eligibility,
@@ -1765,6 +1767,7 @@ impl CodexCredentialSelector {
                             .status
                             == AccountStatus::Normal
                         && shift_context.allows_shift(candidate)
+                        && shift_context.allows_soft_rest(candidate)
                 };
                 match request.siwc_eligibility {
                     SiwcEligibility::PreferNonSiwc => {
@@ -1901,6 +1904,8 @@ impl CodexCredentialSelector {
                         .continuation_account
                         .or(ownership.bound_account)
                         .cloned(),
+                    verified_turn_state_owner: request.turn_state_verified_owner.cloned(),
+                    allow_soft_rest_fallback: false,
                     preferred_account_overrides_weight: true,
                     round_robin_cursor,
                     eligibility,
@@ -2049,6 +2054,41 @@ impl CodexCredentialSelector {
                             cold_capped_count = cold_capped.len(),
                             "OpenAI cold-start cap fell back to configured concurrency limit"
                         );
+                    }
+                }
+                // 动态两阶段软轮休紧急兜底：范围内无任何非软轮休可用健康账号时，允许本请求借用软轮休账号而不改变全局状态
+                if !diagnostic && pinned_account.is_none() {
+                    let has_eligible_without_fallback = candidates.iter().any(|candidate| {
+                        !context.excluded_accounts.contains(candidate.account.id())
+                            && context
+                                .account_scope
+                                .as_ref()
+                                .is_none_or(|scope| scope.allows(candidate.account.id()))
+                            && candidate
+                                .account
+                                .status_projection(context.now, candidate.signals.cooldown)
+                                .status
+                                == AccountStatus::Normal
+                            && context.allows_shift(candidate)
+                            && context.allows_soft_rest(candidate)
+                    });
+                    if !has_eligible_without_fallback
+                        && candidates.iter().any(|candidate| {
+                            !context.excluded_accounts.contains(candidate.account.id())
+                                && context
+                                    .account_scope
+                                    .as_ref()
+                                    .is_none_or(|scope| scope.allows(candidate.account.id()))
+                                && candidate
+                                    .account
+                                    .status_projection(context.now, candidate.signals.cooldown)
+                                    .status
+                                    == AccountStatus::Normal
+                                && context.allows_shift(candidate)
+                                && context.is_soft_resting(candidate)
+                        })
+                    {
+                        context.allow_soft_rest_fallback = true;
                     }
                 }
                 let selection = match request

@@ -21,6 +21,7 @@ use super::ClientApiKeySnapshot;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSnapshotData {
     pub schedules: gateway_core::account::duty::AccountSchedules,
+    pub rest_states: gateway_core::account::AccountRestSnapshot,
     pub config_revision: Revision,
     pub observed_current_revision: Revision,
     pub settings: SettingsValues,
@@ -104,6 +105,7 @@ impl RuntimeSnapshotRepository for PgRuntimeSnapshotRepository {
         let provider_accounts = load_provider_accounts(&mut transaction).await?;
         let mut schedules = super::account_schedules::load_schedules(&mut transaction).await?;
         schedules.timezone = self.timezone;
+        let rest_states = super::account_rest::load_rest_states(&mut transaction).await?;
         let group_memberships = load_group_memberships(&mut transaction).await?;
         transaction
             .commit()
@@ -114,6 +116,7 @@ impl RuntimeSnapshotRepository for PgRuntimeSnapshotRepository {
             RuntimeSnapshotRepository::current_config_revision(self).await?;
         Ok(RuntimeSnapshotData {
             schedules,
+            rest_states,
             config_revision,
             observed_current_revision,
             settings,
@@ -212,7 +215,8 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
                 provider_accounts,
                 group_memberships,
             )
-            .with_schedules(data.schedules))
+            .with_schedules(data.schedules)
+            .with_rest_states(data.rest_states))
         })
     }
 

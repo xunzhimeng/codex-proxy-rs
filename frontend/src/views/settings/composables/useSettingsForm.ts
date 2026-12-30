@@ -1,6 +1,6 @@
 import type { ProtectionDraft } from '../components/error-protection/policy'
 import type { rotationOptions } from '../constants'
-import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, OverloadWaitAction, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
+import type { AccountAffinity, AccountRestPolicy, CodexPrivacyPolicy, OpenAiRequestCountry, OverloadWaitAction, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
 import { cloneDeep, isEqual } from 'es-toolkit'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { detectRequestLocation, getSettings, updateSettings } from '@/api'
@@ -17,6 +17,33 @@ import { trimProtectionText } from '../components/error-protection/policy'
 type RotationStrategy = (typeof rotationOptions.value)[number]['value']
 
 const MIB = 1024 * 1024
+
+function defaultAccountRestPolicy(): AccountRestPolicy {
+  return {
+    enabled: false,
+    effectiveSessionMinTurns: 2,
+    capRestMinMinutes: 90,
+    capRestMaxMinutes: 150,
+    planCaps24h: {
+      plus: { effectiveSessions: 40, requests: 1200, usd: 150 },
+      team: { effectiveSessions: 60, requests: 2000, usd: 300 },
+      self_serve_business_prolite: { effectiveSessions: 105, requests: 4500, usd: 1500 },
+      pro: { effectiveSessions: 150, requests: 6000, usd: 2500 },
+      pro500: { effectiveSessions: 250, requests: 12000, usd: 5000 },
+    },
+    accountOverrides: {},
+    rotationalRest: {
+      enabled: true,
+      checkIntervalSeconds: 300,
+      minActiveAccounts: 2,
+      maxRestingRatioPercent: 25,
+      minWorkMinutes: 180,
+      restMinMinutes: 60,
+      restMaxMinutes: 120,
+      groupIds: [],
+    },
+  }
+}
 
 export function useSettingsForm() {
   const loading = shallowRef(true)
@@ -101,6 +128,7 @@ export function useSettingsForm() {
       leadMinutes: 30 as number | null,
       groupIds: [] as string[],
     },
+    accountRestPolicy: defaultAccountRestPolicy(),
   })
 
   function snapshot() {
@@ -229,6 +257,28 @@ export function useSettingsForm() {
       groupIds: [
         ...(data.weeklyQuotaAutoSleep?.groupIds ?? []),
       ],
+    }
+    const defaults = defaultAccountRestPolicy()
+    const incomingRest = data.accountRestPolicy
+    form.accountRestPolicy = {
+      enabled: incomingRest?.enabled ?? defaults.enabled,
+      effectiveSessionMinTurns: incomingRest?.effectiveSessionMinTurns ?? defaults.effectiveSessionMinTurns,
+      capRestMinMinutes: incomingRest?.capRestMinMinutes ?? defaults.capRestMinMinutes,
+      capRestMaxMinutes: incomingRest?.capRestMaxMinutes ?? defaults.capRestMaxMinutes,
+      planCaps24h: cloneDeep(incomingRest?.planCaps24h ?? defaults.planCaps24h),
+      accountOverrides: cloneDeep(incomingRest?.accountOverrides ?? defaults.accountOverrides),
+      rotationalRest: {
+        enabled: incomingRest?.rotationalRest?.enabled ?? defaults.rotationalRest.enabled,
+        checkIntervalSeconds: incomingRest?.rotationalRest?.checkIntervalSeconds ?? defaults.rotationalRest.checkIntervalSeconds,
+        minActiveAccounts: incomingRest?.rotationalRest?.minActiveAccounts ?? defaults.rotationalRest.minActiveAccounts,
+        maxRestingRatioPercent: incomingRest?.rotationalRest?.maxRestingRatioPercent ?? defaults.rotationalRest.maxRestingRatioPercent,
+        minWorkMinutes: incomingRest?.rotationalRest?.minWorkMinutes ?? defaults.rotationalRest.minWorkMinutes,
+        restMinMinutes: incomingRest?.rotationalRest?.restMinMinutes ?? defaults.rotationalRest.restMinMinutes,
+        restMaxMinutes: incomingRest?.rotationalRest?.restMaxMinutes ?? defaults.rotationalRest.restMaxMinutes,
+        groupIds: [
+          ...(incomingRest?.rotationalRest?.groupIds ?? []),
+        ],
+      },
     }
     mappings.value = Object.entries(data.modelMappings).map(([requestedModel, upstreamModel]) => ({
       requestedModel,
@@ -398,6 +448,15 @@ export function useSettingsForm() {
           groupIds: [
             ...new Set(form.weeklyQuotaAutoSleep.groupIds),
           ],
+        },
+        accountRestPolicy: {
+          ...cloneDeep(form.accountRestPolicy),
+          rotationalRest: {
+            ...cloneDeep(form.accountRestPolicy.rotationalRest),
+            groupIds: [
+              ...new Set(form.accountRestPolicy.rotationalRest.groupIds),
+            ],
+          },
         },
       })
       applySettings(result)

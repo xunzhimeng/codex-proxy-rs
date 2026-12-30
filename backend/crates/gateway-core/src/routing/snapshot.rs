@@ -195,6 +195,7 @@ impl SnapshotAccountGroupMemberFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotFacts {
     schedules: crate::account::duty::AccountSchedules,
+    rest_states: crate::account::rest::AccountRestSnapshot,
     config_revision: ConfigRevision,
     observed_current_revision: ConfigRevision,
     settings: SettingsValues,
@@ -219,6 +220,7 @@ impl SnapshotFacts {
             config_revision,
             observed_current_revision,
             schedules: Default::default(),
+            rest_states: Default::default(),
             settings,
             client_policies,
             account_groups,
@@ -235,6 +237,15 @@ impl SnapshotFacts {
     #[must_use]
     pub fn with_schedules(mut self, schedules: crate::account::duty::AccountSchedules) -> Self {
         self.schedules = schedules;
+        self
+    }
+
+    #[must_use]
+    pub fn with_rest_states(
+        mut self,
+        rest_states: crate::account::rest::AccountRestSnapshot,
+    ) -> Self {
+        self.rest_states = rest_states;
         self
     }
 
@@ -593,6 +604,7 @@ async fn compile_runtime_snapshot(
     let account_directory = Arc::new(
         RuntimeAccountDirectory::new(accounts)
             .with_schedules(facts.schedules)
+            .with_rest_states(facts.rest_states)
             .with_group_model_access(group_model_access)
             .with_group_fast_modes(
                 groups
@@ -971,6 +983,14 @@ impl RuntimeSnapshot {
             now,
             shift_usage,
         )
+    }
+
+    #[must_use]
+    pub fn account_rest_state(
+        &self,
+        id: &ProviderAccountId,
+    ) -> Option<&crate::account::rest::AccountRestState> {
+        self.account_directory.rest_states.get(id)
     }
 
     #[must_use]

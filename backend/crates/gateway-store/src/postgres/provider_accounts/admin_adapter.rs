@@ -980,6 +980,39 @@ impl AccountStore for PgAdminAccountStore {
         self.auto_resume_weekly_quota_accounts_by_ids_pg(account_ids, reason, context)
             .await
     }
+
+    async fn load_account_rest_states(
+        &self,
+        account_ids: &[String],
+    ) -> AdminStoreResult<BTreeMap<String, gateway_core::account::AccountRestState>> {
+        crate::postgres::account_rest::load_account_rest_states_pg(&self.pool, account_ids).await
+    }
+
+    async fn load_account_rest_reconcile_rows(
+        &self,
+        now: DateTime<Utc>,
+        effective_session_min_turns: u32,
+    ) -> AdminStoreResult<Vec<gateway_admin::ports::store::AccountRestReconcileRow>> {
+        crate::postgres::account_rest::load_account_rest_reconcile_rows_pg(
+            &self.pool,
+            now,
+            effective_session_min_turns,
+        )
+        .await
+    }
+
+    async fn apply_account_rest_updates(
+        &self,
+        updates: &[gateway_admin::ports::store::AccountRestStateUpdate],
+        bump_revision: bool,
+    ) -> AdminStoreResult<Option<AdminRevision>> {
+        crate::postgres::account_rest::apply_account_rest_updates_pg(
+            &self.pool,
+            updates,
+            bump_revision,
+        )
+        .await
+    }
 }
 
 pub(super) fn prepare_import(

@@ -162,6 +162,8 @@ pub struct RuntimeSettingsValues {
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
     #[serde(default)]
     pub weekly_quota_auto_sleep: WeeklyQuotaAutoSleepSettings,
+    #[serde(default)]
+    pub account_rest_policy: gateway_core::account::AccountRestPolicy,
 }
 
 /// 完整运行设置事实
@@ -289,6 +291,7 @@ impl RuntimeSettingsValues {
             return Err("reset_credit_max_weekly_remaining_percent");
         }
         self.weekly_quota_auto_sleep.validate()?;
+        self.account_rest_policy.validate()?;
         self.openai_websocket_pool.validate()?;
         self.openai_request_settings.validate()?;
         self.request_location

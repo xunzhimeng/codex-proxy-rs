@@ -117,6 +117,8 @@ fn context(strategy: RotationStrategy) -> AccountSelectionContext {
         busy_accounts: Default::default(),
         preferred_account: None,
         bound_session_account: None,
+        verified_turn_state_owner: None,
+        allow_soft_rest_fallback: false,
         preferred_account_overrides_weight: false,
         round_robin_cursor: 0,
         eligibility: AccountEligibilityPolicy::Enforce,
@@ -1161,4 +1163,88 @@ fn reserved_capacity_stays_bounded_when_normal_concurrency_is_unlimited() {
         .capacity_snapshot(&candidates, &reserved)
         .unwrap();
     assert_eq!((capacity.used_slots(), capacity.total_slots()), (3, 3));
+}
+
+#[test]
+fn soft_rest_blocks_new_sessions_but_retains_existing_and_allows_emergency_fallback() {
+    use gateway_core::account::rest::{AccountRestSnapshot, AccountRestState};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let now = SystemTime::now();
+    let provider = ProviderKind::new("openai").expect("provider");
+    let acct_a = ProviderAccountId::new("acct_a").expect("id");
+    let acct_b = ProviderAccountId::new("acct_b").expect("id");
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        acct_a.clone(),
+        RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+    );
+    accounts.insert(acct_b, RuntimeAccount::new(provider, BTreeSet::new()));
+    let mut rest_map = BTreeMap::new();
+    rest_map.insert(
+        acct_a.clone(),
+        AccountRestState {
+            rest_started_at: Some(now.into()),
+            rest_until: Some((now + Duration::from_secs(3600)).into()),
+            rest_reason: Some("rotational_rest".to_owned()),
+            rest_group_id: None,
+            last_rest_ended_at: None,
+            sessions_24h: 20,
+            requests_24h: 500,
+            usd_24h_micros: 12_000_000,
+        },
+    );
+    let directory = Arc::new(
+        RuntimeAccountDirectory::new(accounts).with_rest_states(AccountRestSnapshot::new(rest_map)),
+    );
+    let scope = Arc::new(FrozenAccountScope::new(
+        directory,
+        ClientRoutingScope::AllAccounts,
+    ));
+    let candidates = [
+        weighted_candidate("acct_a", 100, 0),
+        weighted_candidate("acct_b", 1, 0),
+    ];
+
+    // 1. 新会话跳过软轮休中的高权重账号 acct_a，选 acct_b
+    let mut new_session = context(RotationStrategy::Smart);
+    new_session.now = now;
+    new_session.account_scope = Some(Arc::clone(&scope));
+    let selected = AccountSelector
+        .select(&candidates, &new_session)
+        .expect("new session selects non-resting peer");
+    assert_eq!(selected.candidate().account.id().as_str(), "acct_b");
+
+    // 2. 已有显式绑定会话继续由软轮休账号 acct_a 接客
+    let mut bound_session = new_session.clone();
+    bound_session.bound_session_account = Some(acct_a.clone());
+    bound_session.prefer_retained_shift_owner(&candidates);
+    let selected = AccountSelector
+        .select(&candidates, &bound_session)
+        .expect("bound session continues on resting owner");
+    assert_eq!(selected.candidate().account.id().as_str(), "acct_a");
+
+    // 3. 仅携带已验证 turn_state 归属的老会话也继续由软轮休账号 acct_a 接客
+    let mut turn_state_session = new_session.clone();
+    turn_state_session.verified_turn_state_owner = Some(acct_a);
+    turn_state_session.prefer_retained_shift_owner(&candidates);
+    let selected = AccountSelector
+        .select(&candidates, &turn_state_session)
+        .expect("verified turn_state session continues on resting owner");
+    assert_eq!(selected.candidate().account.id().as_str(), "acct_a");
+
+    // 4. 紧急兜底：当全员均软轮休且启用 allow_soft_rest_fallback 时，允许选出软轮休账号
+    let only_resting = [weighted_candidate("acct_a", 100, 0)];
+    assert!(
+        AccountSelector
+            .select(&only_resting, &new_session)
+            .is_none()
+    );
+    let mut fallback_session = new_session;
+    fallback_session.allow_soft_rest_fallback = true;
+    let selected = AccountSelector
+        .select(&only_resting, &fallback_session)
+        .expect("emergency fallback selects soft-resting account");
+    assert_eq!(selected.candidate().account.id().as_str(), "acct_a");
 }

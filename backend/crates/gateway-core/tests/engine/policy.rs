@@ -116,6 +116,8 @@ fn context() -> AccountSelectionContext {
         busy_accounts: Default::default(),
         preferred_account: Some(account_id("acct_a")),
         bound_session_account: None,
+        verified_turn_state_owner: None,
+        allow_soft_rest_fallback: false,
         preferred_account_overrides_weight: true,
         round_robin_cursor: 0,
         eligibility: AccountEligibilityPolicy::Enforce,

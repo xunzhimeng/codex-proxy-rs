@@ -13,6 +13,7 @@ import ProviderRequestProfilesEditor from '@/components/request-profile/index.vu
 
 import { isBuiltinProvider, PROVIDER_IDS } from '@/providers/catalog'
 import AccountAffinityCard from './components/AccountAffinityCard.vue'
+import AccountRestPolicyCard from './components/AccountRestPolicyCard.vue'
 import AccountWarmupCard from './components/AccountWarmupCard.vue'
 import AntigravityQueryCard from './components/AntigravityQueryCard.vue'
 import SettingsBackupSection from './components/backup/index.vue'
@@ -264,6 +265,11 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
               v-model:enabled="form.weeklyQuotaAutoSleep.enabled"
               v-model:lead-minutes="weeklyQuotaAutoSleepLeadMinutesValue"
               v-model:group-ids="form.weeklyQuotaAutoSleep.groupIds"
+              class="col-span-full"
+              :disabled="disabled"
+            />
+            <AccountRestPolicyCard
+              v-model="form.accountRestPolicy"
               class="col-span-full"
               :disabled="disabled"
             />

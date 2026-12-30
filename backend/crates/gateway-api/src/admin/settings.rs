@@ -77,6 +77,8 @@ pub struct RuntimeSettingsFields {
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
     #[serde(default)]
     pub weekly_quota_auto_sleep: gateway_admin::model::settings::WeeklyQuotaAutoSleepSettings,
+    #[serde(default)]
+    pub account_rest_policy: gateway_core::account::AccountRestPolicy,
 }
 
 /// 运行配置投影与设置页字段的聚合响应
@@ -769,6 +771,7 @@ impl RuntimeSettingsFields {
             reset_credit_max_weekly_remaining_percent: self
                 .reset_credit_max_weekly_remaining_percent,
             weekly_quota_auto_sleep: self.weekly_quota_auto_sleep,
+            account_rest_policy: self.account_rest_policy,
         };
         values.validate().map_err(settings_validation_error)?;
         Ok(values)
@@ -818,6 +821,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             reset_credit_max_weekly_remaining_percent: settings
                 .reset_credit_max_weekly_remaining_percent,
             weekly_quota_auto_sleep: settings.weekly_quota_auto_sleep,
+            account_rest_policy: settings.account_rest_policy,
         }
     }
 }
@@ -832,6 +836,30 @@ fn settings_validation_error(field: &'static str) -> WireValidationError {
         "reset_credit_max_weekly_remaining_percent" => "resetCreditMaxWeeklyRemainingPercent",
         "weekly_quota_auto_sleep.lead_minutes" => "weeklyQuotaAutoSleep.leadMinutes",
         "weekly_quota_auto_sleep.group_ids" => "weeklyQuotaAutoSleep.groupIds",
+        "account_rest_policy.effective_session_min_turns" => {
+            "accountRestPolicy.effectiveSessionMinTurns"
+        }
+        "account_rest_policy.cap_rest_minutes" => "accountRestPolicy.capRestMinMinutes",
+        "account_rest_policy.plan_caps_24h" => "accountRestPolicy.planCaps24h",
+        "account_rest_policy.account_overrides" => "accountRestPolicy.accountOverrides",
+        "account_rest_policy.rotational_rest.check_interval_seconds" => {
+            "accountRestPolicy.rotationalRest.checkIntervalSeconds"
+        }
+        "account_rest_policy.rotational_rest.min_active_accounts" => {
+            "accountRestPolicy.rotationalRest.minActiveAccounts"
+        }
+        "account_rest_policy.rotational_rest.max_resting_ratio_percent" => {
+            "accountRestPolicy.rotationalRest.maxRestingRatioPercent"
+        }
+        "account_rest_policy.rotational_rest.min_work_minutes" => {
+            "accountRestPolicy.rotationalRest.minWorkMinutes"
+        }
+        "account_rest_policy.rotational_rest.rest_minutes" => {
+            "accountRestPolicy.rotationalRest.restMinMinutes"
+        }
+        "account_rest_policy.rotational_rest.group_ids" => {
+            "accountRestPolicy.rotationalRest.groupIds"
+        }
         "account_warmup_cron" => "accountWarmupCron",
         "audit_retention_days" => "auditRetentionDays",
         "key_queue_timeout_seconds" => "keyQueueTimeoutSeconds",

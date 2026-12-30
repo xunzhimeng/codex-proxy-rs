@@ -295,6 +295,8 @@ pub struct AccountView {
     pub daybreak: Vec<gateway_protocol::request::Daybreak>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_duty: Option<gateway_core::account::duty::ScheduleDuty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_state: Option<AccountRestStateView>,
     pub platform_icon: Option<String>,
     pub quota_settings: gateway_core::account::AccountQuotaSettings,
     pub auto_use_quota_credits: bool,
@@ -344,6 +346,29 @@ pub struct AccountView {
     pub updated_at_display: String,
     pub quota: AccountQuotaView,
     pub usage: AccountUsageView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRestStateView {
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_until_display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_started_at_display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_rest_ended_at: Option<String>,
+    pub sessions_24h: u32,
+    pub requests_24h: u32,
+    pub usd_24h: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]

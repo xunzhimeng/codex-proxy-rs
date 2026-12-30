@@ -201,6 +201,66 @@ pub struct WeeklyQuotaAutoSleepSettings {
     pub lead_minutes: u32,
     pub group_ids: Vec<String>,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRestPlanCap {
+    #[serde(default)]
+    pub effective_sessions: u32,
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub usd: u32,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRestOverride {
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub effective_sessions: Option<u32>,
+    #[serde(default)]
+    pub requests: Option<u32>,
+    #[serde(default)]
+    pub usd: Option<u32>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RotationalRestPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub check_interval_seconds: u32,
+    #[serde(default)]
+    pub min_active_accounts: u32,
+    #[serde(default)]
+    pub max_resting_ratio_percent: u8,
+    #[serde(default)]
+    pub min_work_minutes: u32,
+    #[serde(default)]
+    pub rest_min_minutes: u32,
+    #[serde(default)]
+    pub rest_max_minutes: u32,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRestPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub effective_session_min_turns: u32,
+    #[serde(default)]
+    pub cap_rest_min_minutes: u32,
+    #[serde(default)]
+    pub cap_rest_max_minutes: u32,
+    #[serde(default)]
+    pub plan_caps_24h: BTreeMap<String, AccountRestPlanCap>,
+    #[serde(default)]
+    pub account_overrides: BTreeMap<String, AccountRestOverride>,
+    #[serde(default)]
+    pub rotational_rest: RotationalRestPolicy,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSettings {
@@ -246,6 +306,8 @@ pub struct RuntimeSettings {
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
     #[serde(default)]
     pub weekly_quota_auto_sleep: WeeklyQuotaAutoSleepSettings,
+    #[serde(default)]
+    pub account_rest_policy: AccountRestPolicy,
     pub request_profiles: ProviderRequestProfiles,
     pub config_revision: Revision,
     pub model_mappings: ModelMappings,
@@ -297,6 +359,8 @@ pub struct ReplaceRuntimeSettings {
     pub reset_credit_max_weekly_remaining_percent: Option<u32>,
     #[serde(default)]
     pub weekly_quota_auto_sleep: WeeklyQuotaAutoSleepSettings,
+    #[serde(default)]
+    pub account_rest_policy: AccountRestPolicy,
     /// 读取设置时的版本；与写入在同一事务内比较，防止覆盖并发更新
     pub expected_revision: Revision,
     /// 只覆盖提交的 Provider；未提交项保留当前持久值
@@ -532,6 +596,7 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
             reset_credit_max_weekly_remaining_percent: settings
                 .reset_credit_max_weekly_remaining_percent,
             weekly_quota_auto_sleep: settings.weekly_quota_auto_sleep,
+            account_rest_policy: settings.account_rest_policy,
             expected_revision: settings.config_revision,
             request_profile_updates: settings
                 .request_profiles

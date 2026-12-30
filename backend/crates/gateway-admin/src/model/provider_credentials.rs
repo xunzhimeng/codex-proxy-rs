@@ -1402,6 +1402,7 @@ pub struct AccountDirectoryItem {
     /// 只返回确认过的档位，逐模型资格由账号模型目录提供
     pub daybreak: Vec<gateway_protocol::request::Daybreak>,
     pub schedule_duty: Option<gateway_core::account::duty::ScheduleDuty>,
+    pub rest_state: Option<gateway_core::account::AccountRestState>,
     pub model_cooldowns: Vec<gateway_core::provider_ports::ProviderScopedCooldown>,
     pub platform_icon: Option<String>,
     pub outbound_proxy_summary: Option<super::proxies::AccountProxySummary>,

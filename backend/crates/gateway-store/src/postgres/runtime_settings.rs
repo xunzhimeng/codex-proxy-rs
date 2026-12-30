@@ -154,7 +154,7 @@ pub(crate) async fn load_runtime_settings_from_pool(pool: &PgPool) -> StoreResul
                     audit_retention_days, min_codex_desktop_version,
                     min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_same_account_retries, max_retry_after_seconds, overload_wait_action, overload_retry_delays_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, max_account_rotations, session_affinity_ttl_hours,
                     prompt_rewrite_rules_json, account_error_protection_json, account_error_protection_revision,
-                    account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent, reset_credit_on_low_weekly_quota, weekly_quota_auto_sleep_json
+                    account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent, reset_credit_on_low_weekly_quota, weekly_quota_auto_sleep_json, account_rest_policy_json
              from runtime_settings where id = 1",
         )
     .fetch_optional(pool)
@@ -388,7 +388,7 @@ pub(crate) async fn load_runtime_settings_in_transaction(
                 audit_retention_days, min_codex_desktop_version,
                 min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_same_account_retries, max_retry_after_seconds, overload_wait_action, overload_retry_delays_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, max_account_rotations, session_affinity_ttl_hours,
                 prompt_rewrite_rules_json, account_error_protection_json, account_error_protection_revision,
-                account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent, reset_credit_on_low_weekly_quota, weekly_quota_auto_sleep_json
+                account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent, reset_credit_on_low_weekly_quota, weekly_quota_auto_sleep_json, account_rest_policy_json
          from runtime_settings where id = 1 for update",
     )
     .fetch_optional(&mut **transaction)
@@ -482,6 +482,7 @@ pub(crate) async fn update_runtime_settings_in_transaction(
                      weekly_quota_auto_sleep_json = $41,
                      overload_wait_action = $42,
                      overload_retry_delays_seconds = $43,
+                     account_rest_policy_json = $44,
 	                 updated_at = now()
 	             where id = 1
 	             returning config_revision",
@@ -545,6 +546,7 @@ pub(crate) async fn update_runtime_settings_in_transaction(
             .map(i64::from)
             .collect::<Vec<_>>(),
     )
+    .bind(sqlx::types::Json(&update.values.account_rest_policy))
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("update runtime settings in transaction", source))?
@@ -660,6 +662,7 @@ struct RuntimeSettingsRow {
     reset_credit_max_weekly_remaining_percent: Option<i32>,
     weekly_quota_auto_sleep_json:
         sqlx::types::Json<gateway_admin::model::settings::WeeklyQuotaAutoSleepSettings>,
+    account_rest_policy_json: sqlx::types::Json<gateway_core::account::AccountRestPolicy>,
 }
 
 fn runtime_settings_from_row(row: RuntimeSettingsRow) -> StoreResult<RuntimeSettings> {
@@ -753,6 +756,7 @@ fn runtime_settings_from_row(row: RuntimeSettingsRow) -> StoreResult<RuntimeSett
                 .transpose()
                 .map_err(|_| invalid_numeric())?,
             weekly_quota_auto_sleep: row.weekly_quota_auto_sleep_json.0,
+            account_rest_policy: row.account_rest_policy_json.0,
         },
     })
 }

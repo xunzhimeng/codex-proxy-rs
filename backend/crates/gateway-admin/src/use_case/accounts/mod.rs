@@ -1,5 +1,6 @@
 //! 统一账号目录与原生 Provider 分派
 
+mod account_rest;
 mod reset_credit_automation;
 mod weekly_quota_auto_sleep;
 
@@ -198,6 +199,13 @@ pub trait AccountsService: Send + Sync {
         Ok(())
     }
 
+    async fn reconcile_account_rest_policy(
+        &self,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<(), AdminError> {
+        Ok(())
+    }
+
     async fn reset_credits(
         &self,
         _context: &MutationContext,
@@ -249,6 +257,7 @@ pub(crate) struct DefaultAccountsService {
     upstream_info: Option<Arc<dyn crate::ports::peer::PeerUpstreamService>>,
     reset_credit_locks:
         Arc<futures::lock::Mutex<BTreeMap<ProviderAccountId, Arc<futures::lock::Mutex<()>>>>>,
+    last_rotational_rest_check_at: std::sync::Mutex<Option<chrono::DateTime<Utc>>>,
 }
 
 impl DefaultAccountsService {
@@ -279,6 +288,7 @@ impl DefaultAccountsService {
             probe,
             upstream_info,
             reset_credit_locks: Arc::new(futures::lock::Mutex::new(BTreeMap::new())),
+            last_rotational_rest_check_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -586,15 +596,24 @@ impl DefaultAccountsService {
             .await?
             .remove(&stored.account.id);
         let usage = resolve_account_usage(&quota, rolling_usage, selected_usage, lookback);
-        let schedule_duty = self
-            .published
-            .snapshot_for_diagnostics()
-            .and_then(|snapshot| {
-                snapshot.account_schedule_duty(
-                    account_id,
-                    std::time::SystemTime::now(),
-                    quota.shift_usage,
-                )
+        let published = self.published.snapshot_for_diagnostics();
+        let schedule_duty = published.as_ref().and_then(|snapshot| {
+            snapshot.account_schedule_duty(
+                account_id,
+                std::time::SystemTime::now(),
+                quota.shift_usage,
+            )
+        });
+        let rest_state = self
+            .accounts
+            .load_account_rest_states(std::slice::from_ref(&stored.account.id))
+            .await
+            .ok()
+            .and_then(|mut map| map.remove(&stored.account.id))
+            .or_else(|| {
+                published
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.account_rest_state(account_id).cloned())
             });
         Ok(self.directory_item(
             account_id,
@@ -603,6 +622,7 @@ impl DefaultAccountsService {
             quota,
             usage,
             schedule_duty,
+            rest_state,
         ))
     }
 
@@ -614,6 +634,7 @@ impl DefaultAccountsService {
         quota: ProviderQuota,
         (usage, usage_period): SelectedUsage,
         schedule_duty: Option<ScheduleDuty>,
+        rest_state: Option<gateway_core::account::AccountRestState>,
     ) -> AccountDirectoryItem {
         let (capabilities, daybreak) = provider
             .map(|provider| {
@@ -632,6 +653,7 @@ impl DefaultAccountsService {
             capabilities,
             daybreak,
             schedule_duty,
+            rest_state,
             model_cooldowns: stored.model_cooldowns,
             platform_icon: stored.platform_icon,
             outbound_proxy_summary: stored.outbound_proxy_summary,
@@ -776,6 +798,16 @@ impl AccountsService for DefaultAccountsService {
             )
         };
         let published = self.published.snapshot_for_diagnostics();
+        let page_ids: Vec<String> = page
+            .items
+            .iter()
+            .map(|item| item.account.id.clone())
+            .collect();
+        let mut rest_states = self
+            .accounts
+            .load_account_rest_states(&page_ids)
+            .await
+            .unwrap_or_default();
         let mut items = Vec::with_capacity(page.items.len());
         for (mut item, quota) in page.items.into_iter().zip(quotas) {
             let id = ProviderAccountId::new(item.account.id.clone())
@@ -794,6 +826,11 @@ impl AccountsService for DefaultAccountsService {
             let schedule_duty = published.as_ref().and_then(|snapshot| {
                 snapshot.account_schedule_duty(&id, now.into(), quota.shift_usage)
             });
+            let rest_state = rest_states.remove(&item.account.id).or_else(|| {
+                published
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.account_rest_state(&id).cloned())
+            });
             item.capacity.used_slots = in_flight
                 .as_ref()
                 .map(|counts| counts.get(&item.account.id).copied().unwrap_or(0));
@@ -804,6 +841,7 @@ impl AccountsService for DefaultAccountsService {
                 quota,
                 usage,
                 schedule_duty,
+                rest_state,
             ));
         }
         Ok(AccountDirectoryPage {
@@ -1399,6 +1437,13 @@ impl AccountsService for DefaultAccountsService {
         now: chrono::DateTime<Utc>,
     ) -> Result<(), AdminError> {
         self.reconcile_weekly_quota_auto_sleep_at(now).await
+    }
+
+    async fn reconcile_account_rest_policy(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), AdminError> {
+        self.reconcile_account_rest_policy_at(now).await
     }
 
     async fn reset_credits(

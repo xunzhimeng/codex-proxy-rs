@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
+import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountRestState, AccountStatus } from '@/api'
 
 import { ZPopover, ZScrollbar } from '@codex-proxy/ui'
 import { computed } from 'vue'
@@ -14,6 +14,7 @@ const props = withDefaults(
     status: AccountStatus
     autoDisabledReason?: string | null
     autoResumeAtDisplay?: string | null
+    restState?: AccountRestState | null
     errorReason?: AccountErrorReason | null
     errorMessage?: string | null
     rateLimitRecoveryDisplay?: string | null
@@ -27,6 +28,7 @@ const props = withDefaults(
   {
     autoDisabledReason: null,
     autoResumeAtDisplay: null,
+    restState: null,
     errorReason: null,
     errorMessage: null,
     rateLimitRecoveryDisplay: null,
@@ -48,6 +50,7 @@ const presentation = computed(() =>
     status: props.status,
     autoDisabledReason: props.autoDisabledReason,
     autoResumeAtDisplay: props.autoResumeAtDisplay,
+    restState: props.restState,
     errorReason: props.errorReason,
     errorMessage: props.errorMessage,
     rateLimitRecoveryDisplay: props.rateLimitRecoveryDisplay,

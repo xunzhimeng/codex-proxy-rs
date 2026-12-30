@@ -2135,6 +2135,7 @@ fn test_runtime_settings() -> RuntimeSettings {
             reset_credit_on_low_weekly_quota: false,
             reset_credit_max_weekly_remaining_percent: None,
             weekly_quota_auto_sleep: Default::default(),
+            account_rest_policy: Default::default(),
         },
     }
 }

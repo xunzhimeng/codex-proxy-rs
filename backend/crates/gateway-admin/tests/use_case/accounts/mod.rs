@@ -1546,6 +1546,7 @@ impl SettingsStore for StaticSettingsStore {
                 reset_credit_max_weekly_remaining_percent: self
                     .reset_credit_max_weekly_remaining_percent,
                 weekly_quota_auto_sleep: self.weekly_quota_auto_sleep.clone(),
+                account_rest_policy: Default::default(),
             },
         })
     }

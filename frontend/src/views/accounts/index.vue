@@ -364,6 +364,7 @@ const {
                 :status="row.status"
                 :auto-disabled-reason="row.autoDisabledReason"
                 :auto-resume-at-display="row.autoResumeAtDisplay"
+                :rest-state="row.restState"
                 :error-reason="row.errorReason"
                 :error-message="row.errorMessage"
                 :rate-limit-recovery-display="row.quota.rateLimitRecoveryDisplay"

@@ -77,6 +77,40 @@ export interface WeeklyQuotaAutoSleepSettings {
   groupIds: string[]
 }
 
+export interface AccountRestPlanCap {
+  effectiveSessions: number
+  requests: number
+  usd: number
+}
+
+export interface AccountRestOverride {
+  disabled: boolean
+  effectiveSessions?: number | null
+  requests?: number | null
+  usd?: number | null
+}
+
+export interface RotationalRestPolicy {
+  enabled: boolean
+  checkIntervalSeconds: number
+  minActiveAccounts: number
+  maxRestingRatioPercent: number
+  minWorkMinutes: number
+  restMinMinutes: number
+  restMaxMinutes: number
+  groupIds: string[]
+}
+
+export interface AccountRestPolicy {
+  enabled: boolean
+  effectiveSessionMinTurns: number
+  capRestMinMinutes: number
+  capRestMaxMinutes: number
+  planCaps24h: Record<string, AccountRestPlanCap>
+  accountOverrides: Record<string, AccountRestOverride>
+  rotationalRest: RotationalRestPolicy
+}
+
 export function previewPromptRewrite(rule: PromptRewriteRule, text: string, options: RequestOptions = {}) {
   return request<PromptRewritePreviewResult>({
     url: '/api/admin/settings/prompt-rewrite/preview',
@@ -138,6 +172,7 @@ export interface RuntimeSettings {
   resetCreditLeadMinutes: number
   resetCreditMaxWeeklyRemainingPercent: number | null
   weeklyQuotaAutoSleep: WeeklyQuotaAutoSleepSettings
+  accountRestPolicy: AccountRestPolicy
   updatedAt: string
   updatedAtDisplay: string
 }

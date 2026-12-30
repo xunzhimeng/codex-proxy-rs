@@ -72,6 +72,7 @@ pub(super) fn account_view(
     let AccountDirectoryItem {
         daybreak,
         schedule_duty,
+        rest_state,
         model_cooldowns,
         platform_icon,
         outbound_proxy_summary,
@@ -122,9 +123,38 @@ pub(super) fn account_view(
         .flatten();
     let auto_resume_at_display = auto_resume_at.as_ref().map(|value| time.datetime(value));
     let auto_resume_at = auto_resume_at.as_ref().map(|value| time.rfc3339(value));
+    let rest_state = rest_state.map(|state| {
+        let active = state.is_resting_at_utc(now);
+        AccountRestStateView {
+            active,
+            reason: active.then_some(state.rest_reason).flatten(),
+            rest_until: active
+                .then_some(state.rest_until)
+                .flatten()
+                .map(|value| time.rfc3339(&value)),
+            rest_until_display: active
+                .then_some(state.rest_until)
+                .flatten()
+                .map(|value| time.datetime(&value)),
+            rest_started_at: active
+                .then_some(state.rest_started_at)
+                .flatten()
+                .map(|value| time.rfc3339(&value)),
+            rest_started_at_display: active
+                .then_some(state.rest_started_at)
+                .flatten()
+                .map(|value| time.datetime(&value)),
+            rest_group_id: active.then_some(state.rest_group_id).flatten(),
+            last_rest_ended_at: state.last_rest_ended_at.map(|value| time.rfc3339(&value)),
+            sessions_24h: state.sessions_24h,
+            requests_24h: state.requests_24h,
+            usd_24h: (state.usd_24h_micros as f64 / 1_000_000.0 * 100.0).round() / 100.0,
+        }
+    });
     AccountView {
         daybreak,
         schedule_duty,
+        rest_state,
         platform_icon,
         outbound_proxy_summary,
         quota_settings: account.quota_settings,

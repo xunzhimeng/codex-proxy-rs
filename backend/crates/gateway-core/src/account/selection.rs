@@ -728,6 +728,10 @@ pub struct AccountSelectionContext {
     pub preferred_account: Option<ProviderAccountId>,
     /// 经会话绑定或原生续接验证的账号，缓存偏好不能作为旧会话凭据
     pub bound_session_account: Option<ProviderAccountId>,
+    /// 经加密 turn_state 验证归属的账号，软轮休期间同样允许继续服务老会话
+    pub verified_turn_state_owner: Option<ProviderAccountId>,
+    /// 动态紧急兜底开关：当范围内无任何非软轮休健康账号时，允许本请求借用软轮休账号
+    pub allow_soft_rest_fallback: bool,
     /// 优先账号可调度时，是否优先于其它账号的持久权重
     pub preferred_account_overrides_weight: bool,
     pub round_robin_cursor: u64,
@@ -766,18 +770,45 @@ impl AccountSelectionContext {
         }
     }
 
-    /// 下班后选择沿用原账号时，已有绑定优先于一般亲和与权重，健康和并发仍由共用资格判断约束
+    /// 账号当前是否处于软轮休或 24h 上限软保护窗口内
+    #[must_use]
+    pub fn is_soft_resting(&self, candidate: &AccountCandidate) -> bool {
+        self.account_scope.as_ref().is_some_and(|scope| {
+            scope
+                .directory()
+                .is_soft_resting(candidate.account.id(), self.now)
+        })
+    }
+
+    /// 软轮休期间所有已有会话（显式会话绑定、续接归属或已验证 turn_state）均继续由原账号接客；仅拦截新会话
+    #[must_use]
+    pub fn allows_soft_rest(&self, candidate: &AccountCandidate) -> bool {
+        if self.allow_soft_rest_fallback || !self.is_soft_resting(candidate) {
+            return true;
+        }
+        let id = candidate.account.id();
+        self.bound_session_account.as_ref() == Some(id)
+            || self.verified_turn_state_owner.as_ref() == Some(id)
+    }
+
+    /// 下班后选择沿用原账号，或原账号处于软轮休时，已有绑定优先于一般亲和与权重，健康和并发仍由共用资格判断约束
     pub fn prefer_retained_shift_owner(&mut self, candidates: &[AccountCandidate]) {
         if self.eligibility.bypasses_local_eligibility() {
             return;
         }
-        let Some(id) = &self.bound_session_account else {
+        let owner_id = self
+            .bound_session_account
+            .as_ref()
+            .or(self.verified_turn_state_owner.as_ref())
+            .cloned();
+        let Some(id) = owner_id else {
             return;
         };
-        if let Some(candidate) = candidates.iter().find(|c| c.account.id() == id)
-            && self.off_shift_policy(candidate) == Some(super::duty::OffShiftSession::Keep)
+        if let Some(candidate) = candidates.iter().find(|c| c.account.id() == &id)
+            && (self.off_shift_policy(candidate) == Some(super::duty::OffShiftSession::Keep)
+                || self.is_soft_resting(candidate))
         {
-            self.preferred_account = Some(id.clone());
+            self.preferred_account = Some(id);
             self.preferred_account_overrides_weight = true;
         }
     }
@@ -1109,7 +1140,10 @@ impl AccountSelector {
                 .account
                 .status_projection(context.now, candidate.signals.cooldown)
                 .status;
-            if status != AccountStatus::Normal || !context.allows_shift(candidate) {
+            if status != AccountStatus::Normal
+                || !context.allows_shift(candidate)
+                || !context.allows_soft_rest(candidate)
+            {
                 return Some(AccountSchedulingBlocker::LocalAvailability);
             }
         }

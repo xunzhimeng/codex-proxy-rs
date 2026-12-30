@@ -160,9 +160,24 @@ export interface AccountProxySummary {
   locationStatus: RequestLocationDetection['status']
 }
 
+export interface AccountRestState {
+  active: boolean
+  reason?: string | null
+  restUntil?: string | null
+  restUntilDisplay?: string | null
+  restStartedAt?: string | null
+  restStartedAtDisplay?: string | null
+  restGroupId?: string | null
+  lastRestEndedAt?: string | null
+  sessions24h: number
+  requests24h: number
+  usd24h: number
+}
+
 export interface Account {
   daybreak?: DaybreakTier[]
   scheduleDuty?: 'onDuty' | 'offDuty' | 'quotaReached'
+  restState?: AccountRestState | null
   platformIcon?: string | null
   quotaSettings: Record<string, AccountQuotaBucketSettings>
   autoUseQuotaCredits: boolean

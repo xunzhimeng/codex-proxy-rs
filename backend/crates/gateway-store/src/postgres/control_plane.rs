@@ -327,7 +327,8 @@ fn settings_changed_fields(
                 | "smart_scheduling"
                 | "quota_reset_window_weights"
                 | "prompt_rewrite_rules"
-                | "weekly_quota_auto_sleep" => format!("{field}_json"),
+                | "weekly_quota_auto_sleep"
+                | "account_rest_policy" => format!("{field}_json"),
                 _ => field,
             };
             fields.push(name);

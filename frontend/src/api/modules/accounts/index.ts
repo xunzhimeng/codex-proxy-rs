@@ -117,6 +117,7 @@ export type {
   AccountQuotaCredits,
   AccountQuotaWindow,
   AccountRefreshResponse,
+  AccountRestState,
   AccountStatus,
   AccountUpstream,
   AccountUsage,

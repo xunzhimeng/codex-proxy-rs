@@ -61,6 +61,8 @@ fn context(mode: AccountAffinity) -> AccountSelectionContext {
         busy_accounts: Default::default(),
         preferred_account: None,
         bound_session_account: None,
+        verified_turn_state_owner: None,
+        allow_soft_rest_fallback: false,
         preferred_account_overrides_weight: false,
         round_robin_cursor: 0,
         eligibility: AccountEligibilityPolicy::Enforce,

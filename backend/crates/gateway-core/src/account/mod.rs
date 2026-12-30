@@ -24,6 +24,8 @@ mod proxy;
 pub use proxy::{InvalidOutboundProxy, OutboundProxy};
 mod recent_requests;
 pub use recent_requests::{InvalidRecentRequestSnapshot, RecentRequestSnapshot};
+pub mod rest;
+pub use rest::*;
 mod scheduling;
 pub mod scope;
 mod selection;

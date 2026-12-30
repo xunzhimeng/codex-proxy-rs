@@ -778,7 +778,14 @@
       "weeklyQuotaAutoSleep": "週額度耗盡自動休眠",
       "weeklyQuotaAutoSleepHelp": "7 天週額度已耗盡，系統已自動停用該賬號以暫停額度輪詢與探測",
       "weeklyQuotaAutoSleepRecovery": "到達預計自動恢復時間後系統會自動重新啓用；手動啓用或停用將退出自動休眠",
-      "expectedAutoResume": "預計自動恢復"
+      "expectedAutoResume": "預計自動恢復",
+      "softRest": "軟輪休",
+      "capSoftRest": "24h軟保護",
+      "softRestTitle": "組內高負載軟輪休",
+      "capSoftRestTitle": "24h 用量封頂軟保護",
+      "softRestHelp": "近 24h 有效會話 {sessions} 個 · 請求 {requests} 次 · 費用 ${usd}。僅攔截新會話，所有已綁定老會話繼續由本號正常服務",
+      "softRestRecovery": "到達預計恢復時間自動接新會話；若同組無其他可用健康號將自動提前喚醒或動態兜底放行",
+      "expectedRestResume": "預計恢復接新"
     },
     "fields": {
       "platformType": "平臺",
