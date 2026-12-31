@@ -1975,7 +1975,7 @@ impl CodexCredentialSelector {
                     }
                 }
                 // 动态两阶段软轮休紧急兜底：对全部非诊断请求统一按客观池状态判定，放在 effective_limits 之前确保
-                // 新会话、老绑定与原生续接在全池休眠或活跃号全部满载时同口径解除并发折半，不饿死老续接也不触发容量悬崖
+                // 新会话、老绑定与原生续接在全池休眠或活跃号全部满载时同口径解除软休眠降并发，不饿死老续接也不触发容量悬崖
                 if !diagnostic {
                     let has_non_resting_with_capacity = candidates.iter().any(|candidate| {
                         !pool_excluded.contains(candidate.account.id())

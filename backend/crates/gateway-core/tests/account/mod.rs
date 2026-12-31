@@ -1324,7 +1324,7 @@ fn account_rest_default_policy_validates_and_resolves_plan_caps() {
 }
 
 #[test]
-fn soft_rest_halves_concurrency_limit() {
+fn soft_rest_scales_concurrency_limit_to_three_quarters() {
     use gateway_core::account::AccountConcurrency;
     use gateway_core::account::rest::{AccountRestSnapshot, AccountRestState};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1356,6 +1356,9 @@ fn soft_rest_halves_concurrency_limit() {
         ClientRoutingScope::AllAccounts,
     ));
 
+    let cand_8 = candidate_with_concurrency("acct_a", 0, 8);
+    let cand_6 = candidate_with_concurrency("acct_a", 0, 6);
+    let cand_5 = candidate_with_concurrency("acct_a", 0, 5);
     let cand_4 = candidate_with_concurrency("acct_a", 0, 4);
     let cand_3 = candidate_with_concurrency("acct_a", 0, 3);
     let cand_1 = candidate_with_concurrency("acct_a", 0, 1);
@@ -1364,23 +1367,26 @@ fn soft_rest_halves_concurrency_limit() {
     ctx.now = now;
     ctx.account_scope = Some(scope);
 
-    // 软休眠期间有效并发自动折半（4 -> 2, 3 -> 1, 1 -> 1）
-    assert_eq!(ctx.concurrency_limit(&cand_4), AccountConcurrency::new(2));
-    assert_eq!(ctx.concurrency_limit(&cand_3), AccountConcurrency::new(1));
+    // 软休眠期间有效并发自动降至 75%（8 -> 6, 6 -> 4, 5 -> 3, 4 -> 3, 3 -> 2, 1 -> 1）
+    assert_eq!(ctx.concurrency_limit(&cand_8), AccountConcurrency::new(6));
+    assert_eq!(ctx.concurrency_limit(&cand_6), AccountConcurrency::new(4));
+    assert_eq!(ctx.concurrency_limit(&cand_5), AccountConcurrency::new(3));
+    assert_eq!(ctx.concurrency_limit(&cand_4), AccountConcurrency::new(3));
+    assert_eq!(ctx.concurrency_limit(&cand_3), AccountConcurrency::new(2));
     assert_eq!(ctx.concurrency_limit(&cand_1), AccountConcurrency::new(1));
 
-    // 紧急兜底或诊断模式下保持原配置并发，不折半
+    // 紧急兜底或诊断模式下保持原配置并发，不降并发
     let mut fallback_ctx = ctx.clone();
     fallback_ctx.allow_soft_rest_fallback = true;
     assert_eq!(
-        fallback_ctx.concurrency_limit(&cand_4),
-        AccountConcurrency::new(4)
+        fallback_ctx.concurrency_limit(&cand_8),
+        AccountConcurrency::new(8)
     );
     let mut diag_ctx = ctx;
     diag_ctx.eligibility = AccountEligibilityPolicy::BypassForDiagnostic;
     assert_eq!(
-        diag_ctx.concurrency_limit(&cand_4),
-        AccountConcurrency::new(4)
+        diag_ctx.concurrency_limit(&cand_8),
+        AccountConcurrency::new(8)
     );
 }
 

@@ -821,7 +821,7 @@ impl AccountSelectionContext {
     }
 
     /// 本请求在该账号上可使用的并发上限；资格判断、租约与策略投影必须共用这一口径。
-    /// 账号处于软休眠期间（非诊断且非全组休眠紧急兜底）自动将有效并发折半（保底 1），
+    /// 账号处于软休眠期间（非诊断且非全组休眠紧急兜底）自动将有效并发降至 75%（向下取整、保底 1，如 `8 -> 6`、`4 -> 3`），
     /// 让存量续写老会话留在原号排队削峰而不破坏换号隔离
     #[must_use]
     pub fn concurrency_limit(&self, candidate: &AccountCandidate) -> AccountConcurrency {
@@ -839,7 +839,9 @@ impl AccountSelectionContext {
                 && self.is_soft_resting(candidate)
             {
                 match configured.limit() {
-                    Some(limit) => AccountConcurrency::new((limit.get() / 2).max(1)),
+                    Some(limit) => {
+                        AccountConcurrency::new((limit.get().saturating_mul(3) / 4).max(1))
+                    }
                     None => configured,
                 }
             } else {

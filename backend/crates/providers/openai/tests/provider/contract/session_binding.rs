@@ -8979,12 +8979,12 @@ async fn soft_rest_root_preserves_verified_turn_state_owner_and_outbound_header(
         .await
         .unwrap();
     let leases = Arc::new(TestLeaseCoordinator::default());
-    // 软休眠根 A 并发折半（4 -> 2）满载时触发临时溢出到活跃健康号 B
+    // 软休眠根 A 并发降为 75%（4 -> 3）满载时触发临时溢出到活跃健康号 B
     leases
         .signals
         .lock()
         .unwrap()
-        .insert(a.clone(), make_signals(2, 0, None));
+        .insert(a.clone(), make_signals(3, 0, None));
     let provider = provider_with_affinity_and_base_url_and_leases(
         &store,
         affinity.clone(),
@@ -9460,12 +9460,12 @@ async fn soft_rest_fallback_unifies_concurrency_across_bound_native_and_saturate
         )
     };
 
-    // 1. 全池软休眠且 A、B 均已达折半并发（2/4）：
-    //    老绑定会话与原生续接（pinned_account）均与新会话同口径解除折半（按满并发 4 放行，不被饿死）
+    // 1. 全池软休眠且 A、B 均已达软休眠 75% 并发（3/4）：
+    //    老绑定会话与原生续接（pinned_account）均与新会话同口径解除降并发（按满并发 4 放行，不被饿死）
     {
         let mut sigs = leases.signals.lock().unwrap();
-        sigs.insert(a.clone(), make_signals(2, 0, None));
-        sigs.insert(b.clone(), make_signals(2, 0, None));
+        sigs.insert(a.clone(), make_signals(3, 0, None));
+        sigs.insert(b.clone(), make_signals(3, 0, None));
     }
     let all_resting = make_scope(true);
     let mut r_bound = provider
@@ -9501,11 +9501,11 @@ async fn soft_rest_fallback_unifies_concurrency_across_bound_native_and_saturate
         ev.expect("native ok");
     }
 
-    // 2. 对照：当活跃号 B 有空余容量（0/4）时，软休眠 A 上的原生续接仍按折半并发 2 限流
+    // 2. 对照：当活跃号 B 有空余容量（0/4）时，软休眠 A 上的原生续接仍按 75% 并发 3 限流
     {
         let mut sigs = leases.signals.lock().unwrap();
         sigs.clear();
-        sigs.insert(a.clone(), make_signals(2, 0, None));
+        sigs.insert(a.clone(), make_signals(3, 0, None));
     }
     let one_active = make_scope(false);
     let native_halved_err = provider
