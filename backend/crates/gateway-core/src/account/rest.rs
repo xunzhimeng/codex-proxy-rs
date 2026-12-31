@@ -49,11 +49,11 @@ fn default_cap_rest_max_minutes() -> u32 {
 }
 
 fn default_burst_rest_min_minutes() -> u32 {
-    45
+    30
 }
 
 fn default_burst_rest_max_minutes() -> u32 {
-    90
+    60
 }
 
 fn default_plan_caps_1h() -> BTreeMap<String, AccountRestBurstCap> {
@@ -75,22 +75,22 @@ fn default_plan_caps_1h() -> BTreeMap<String, AccountRestBurstCap> {
         (
             "self_serve_business_prolite".to_owned(),
             AccountRestBurstCap {
-                requests: 450,
-                usd: 180,
+                requests: 850,
+                usd: 360,
             },
         ),
         (
             "pro".to_owned(),
             AccountRestBurstCap {
-                requests: 700,
-                usd: 300,
+                requests: 1000,
+                usd: 450,
             },
         ),
         (
             "pro500".to_owned(),
             AccountRestBurstCap {
-                requests: 1400,
-                usd: 600,
+                requests: 1800,
+                usd: 800,
             },
         ),
     ])

@@ -112,6 +112,7 @@ fn contract_type(mut item: Item, name: &str) -> Item {
             name,
             "WeeklyQuotaAutoSleepSettings"
                 | "AccountRestPlanCap"
+                | "AccountRestBurstCap"
                 | "AccountRestOverride"
                 | "RotationalRestPolicy"
                 | "AccountRestPolicy"
@@ -295,6 +296,7 @@ fn sdk_settings_contract_matches_host_declarations() {
             "../gateway-core/src/account/rest.rs",
             &[
                 "AccountRestPlanCap",
+                "AccountRestBurstCap",
                 "AccountRestOverride",
                 "RotationalRestPolicy",
                 "AccountRestPolicy",

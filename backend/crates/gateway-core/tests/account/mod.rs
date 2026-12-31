@@ -1319,8 +1319,8 @@ fn account_rest_default_policy_validates_and_resolves_plan_caps() {
             Some("self_serve_business_prolite"),
         )
         .unwrap();
-    assert_eq!(burst.requests, 450);
-    assert_eq!(burst.usd, 180);
+    assert_eq!(burst.requests, 850);
+    assert_eq!(burst.usd, 360);
 }
 
 #[test]

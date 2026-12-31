@@ -24,8 +24,8 @@ function defaultAccountRestPolicy(): AccountRestPolicy {
     effectiveSessionMinTurns: 2,
     capRestMinMinutes: 90,
     capRestMaxMinutes: 150,
-    burstRestMinMinutes: 45,
-    burstRestMaxMinutes: 90,
+    burstRestMinMinutes: 30,
+    burstRestMaxMinutes: 60,
     planCaps24h: {
       plus: { effectiveSessions: 40, requests: 1200, usd: 150 },
       team: { effectiveSessions: 60, requests: 2000, usd: 300 },
@@ -36,9 +36,9 @@ function defaultAccountRestPolicy(): AccountRestPolicy {
     planCaps1h: {
       plus: { requests: 180, usd: 25 },
       team: { requests: 300, usd: 50 },
-      self_serve_business_prolite: { requests: 450, usd: 180 },
-      pro: { requests: 700, usd: 300 },
-      pro500: { requests: 1400, usd: 600 },
+      self_serve_business_prolite: { requests: 850, usd: 360 },
+      pro: { requests: 1000, usd: 450 },
+      pro500: { requests: 1800, usd: 800 },
     },
     accountOverrides: {},
     rotationalRest: {

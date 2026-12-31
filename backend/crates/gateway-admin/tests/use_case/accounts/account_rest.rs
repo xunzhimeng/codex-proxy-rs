@@ -428,7 +428,7 @@ async fn cap_1h_burst_triggers_and_hysteresis_extends_or_escalates() {
         10,
         500,
     );
-    req_burst.requests_1h = 460;
+    req_burst.requests_1h = 860;
 
     let mut usd_burst = make_row(
         "acct_00000000000000000000000000000002",
@@ -441,7 +441,7 @@ async fn cap_1h_burst_triggers_and_hysteresis_extends_or_escalates() {
         300,
     );
     usd_burst.requests_1h = 200;
-    usd_burst.usd_1h_micros = 190 * 1_000_000;
+    usd_burst.usd_1h_micros = 380 * 1_000_000;
 
     // 1h 休眠到期时 24h 已超标 -> 直接升级为 cap_24h_requests
     let started = now - Duration::minutes(60);

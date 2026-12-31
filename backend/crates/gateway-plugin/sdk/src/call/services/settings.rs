@@ -206,6 +206,14 @@ pub struct AccountRestPlanCap {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRestBurstCap {
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub usd: u32,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountRestOverride {
     #[serde(default)]
     pub disabled: bool,
@@ -239,14 +247,6 @@ pub struct RotationalRestPolicy {
     /// 为空时应用于全部启用分组；非空时仅应用于白名单分组
     #[serde(default)]
     pub group_ids: Vec<String>,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AccountRestBurstCap {
-    #[serde(default)]
-    pub requests: u32,
-    #[serde(default)]
-    pub usd: u32,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
