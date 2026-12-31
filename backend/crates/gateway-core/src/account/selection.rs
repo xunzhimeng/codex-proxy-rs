@@ -770,13 +770,27 @@ impl AccountSelectionContext {
         }
     }
 
-    /// 账号当前是否处于软轮休或 24h 上限软保护窗口内
+    /// 账号当前是否处于软轮休或 24h / 1h 上限软保护窗口内
     #[must_use]
     pub fn is_soft_resting(&self, candidate: &AccountCandidate) -> bool {
         self.account_scope.as_ref().is_some_and(|scope| {
             scope
                 .directory()
                 .is_soft_resting(candidate.account.id(), self.now)
+        })
+    }
+
+    /// 账号是否已进入软休眠并超过指定排空宽限期（用于纯缓存软粘性轮次安全分流）
+    #[must_use]
+    pub fn is_soft_resting_past_grace(
+        &self,
+        candidate: &AccountCandidate,
+        grace: std::time::Duration,
+    ) -> bool {
+        self.account_scope.as_ref().is_some_and(|scope| {
+            scope
+                .directory()
+                .is_soft_resting_past_grace(candidate.account.id(), self.now, grace)
         })
     }
 
@@ -813,7 +827,9 @@ impl AccountSelectionContext {
         }
     }
 
-    /// 本请求在该账号上可使用的并发上限；资格判断、租约与策略投影必须共用这一口径
+    /// 本请求在该账号上可使用的并发上限；资格判断、租约与策略投影必须共用这一口径。
+    /// 账号处于软休眠期间（非诊断且非全组休眠紧急兜底）自动将有效并发折半（保底 1），
+    /// 让存量续写老会话留在原号排队削峰而不破坏换号隔离
     #[must_use]
     pub fn concurrency_limit(&self, candidate: &AccountCandidate) -> AccountConcurrency {
         if self.reserved_concurrency > 0 {
@@ -824,7 +840,18 @@ impl AccountSelectionContext {
                 .map_or(self.policy.max_concurrent_per_account(), |limit| {
                     limit.into_non_zero().into()
                 });
-            candidate.account.effective_concurrency(default)
+            let configured = candidate.account.effective_concurrency(default);
+            if !self.eligibility.bypasses_local_eligibility()
+                && !self.allow_soft_rest_fallback
+                && self.is_soft_resting(candidate)
+            {
+                match configured.limit() {
+                    Some(limit) => AccountConcurrency::new((limit.get() / 2).max(1)),
+                    None => configured,
+                }
+            } else {
+                configured
+            }
         }
     }
 }

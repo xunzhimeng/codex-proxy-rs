@@ -29,9 +29,12 @@ struct RestStateRow {
     rest_group_id: Option<String>,
     rest_started_at: Option<DateTime<Utc>>,
     last_rest_ended_at: Option<DateTime<Utc>>,
+    manual_resume_grace_until: Option<DateTime<Utc>>,
     sessions_24h: i32,
     requests_24h: i32,
     usd_24h_micros: i64,
+    requests_1h: i32,
+    usd_1h_micros: i64,
 }
 
 impl From<RestStateRow> for (String, AccountRestState) {
@@ -44,9 +47,12 @@ impl From<RestStateRow> for (String, AccountRestState) {
                 rest_group_id: row.rest_group_id,
                 rest_started_at: row.rest_started_at,
                 last_rest_ended_at: row.last_rest_ended_at,
+                manual_resume_grace_until: row.manual_resume_grace_until,
                 sessions_24h: u32::try_from(row.sessions_24h.max(0)).unwrap_or(0),
                 requests_24h: u32::try_from(row.requests_24h.max(0)).unwrap_or(0),
                 usd_24h_micros: row.usd_24h_micros.max(0),
+                requests_1h: u32::try_from(row.requests_1h.max(0)).unwrap_or(0),
+                usd_1h_micros: row.usd_1h_micros.max(0),
             },
         )
     }
@@ -57,7 +63,8 @@ pub(super) async fn load_rest_states(
 ) -> StoreResult<AccountRestSnapshot> {
     let rows = sqlx::query_as::<_, RestStateRow>(
         "select provider_account_id, rest_until, rest_reason, rest_group_id,
-                rest_started_at, last_rest_ended_at, sessions_24h, requests_24h, usd_24h_micros
+                rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                sessions_24h, requests_24h, usd_24h_micros, requests_1h, usd_1h_micros
            from account_rest_states",
     )
     .fetch_all(&mut **tx)
@@ -83,7 +90,8 @@ pub(crate) async fn load_account_rest_states_pg(
     }
     let rows = sqlx::query_as::<_, RestStateRow>(
         "select provider_account_id, rest_until, rest_reason, rest_group_id,
-                rest_started_at, last_rest_ended_at, sessions_24h, requests_24h, usd_24h_micros
+                rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                sessions_24h, requests_24h, usd_24h_micros, requests_1h, usd_1h_micros
            from account_rest_states
           where provider_account_id = any($1::text[])",
     )
@@ -114,14 +122,19 @@ struct ReconcileSqlRow {
     rest_group_id: Option<String>,
     rest_started_at: Option<DateTime<Utc>>,
     last_rest_ended_at: Option<DateTime<Utc>>,
+    manual_resume_grace_until: Option<DateTime<Utc>>,
     stored_sessions_24h: i32,
     stored_requests_24h: i32,
     stored_usd_24h_micros: i64,
+    stored_requests_1h: i32,
+    stored_usd_1h_micros: i64,
     effective_sessions_24h: i64,
     requests_24h: i64,
     usd_24h_micros: i64,
     effective_sessions_4h: i64,
     requests_4h: i64,
+    requests_1h: i64,
+    usd_1h_micros: i64,
 }
 
 pub(crate) async fn load_account_rest_reconcile_rows_pg(
@@ -164,7 +177,9 @@ pub(crate) async fn load_account_rest_reconcile_rows_pg(
             select account_id,
                    count(*)::bigint as requests_24h,
                    count(*) filter (where started_at >= $1 - interval '4 hours')::bigint as requests_4h,
-                   coalesce(round(sum(cost_amount) * 1000000)::bigint, 0) as usd_24h_micros
+                   count(*) filter (where started_at >= $1 - interval '1 hour')::bigint as requests_1h,
+                   coalesce(round(sum(cost_amount) * 1000000)::bigint, 0) as usd_24h_micros,
+                   coalesce(round(sum(cost_amount) filter (where started_at >= $1 - interval '1 hour') * 1000000)::bigint, 0) as usd_1h_micros
               from recent
              group by account_id
          ),
@@ -203,14 +218,19 @@ pub(crate) async fn load_account_rest_reconcile_rows_pg(
                 rs.rest_group_id,
                 rs.rest_started_at,
                 rs.last_rest_ended_at,
+                rs.manual_resume_grace_until,
                 coalesce(rs.sessions_24h, 0) as stored_sessions_24h,
                 coalesce(rs.requests_24h, 0) as stored_requests_24h,
                 coalesce(rs.usd_24h_micros, 0) as stored_usd_24h_micros,
+                coalesce(rs.requests_1h, 0) as stored_requests_1h,
+                coalesce(rs.usd_1h_micros, 0) as stored_usd_1h_micros,
                 coalesce(s24.effective_sessions_24h, 0)::bigint as effective_sessions_24h,
                 coalesce(r.requests_24h, 0)::bigint as requests_24h,
                 coalesce(r.usd_24h_micros, 0)::bigint as usd_24h_micros,
                 coalesce(s4.effective_sessions_4h, 0)::bigint as effective_sessions_4h,
-                coalesce(r.requests_4h, 0)::bigint as requests_4h
+                coalesce(r.requests_4h, 0)::bigint as requests_4h,
+                coalesce(r.requests_1h, 0)::bigint as requests_1h,
+                coalesce(r.usd_1h_micros, 0)::bigint as usd_1h_micros
            from provider_accounts a
            left join account_rest_states rs on rs.provider_account_id = a.id
            left join agg_req r on r.account_id = a.id
@@ -254,9 +274,12 @@ pub(crate) async fn load_account_rest_reconcile_rows_pg(
                     rest_group_id: row.rest_group_id,
                     rest_started_at: row.rest_started_at,
                     last_rest_ended_at: row.last_rest_ended_at,
+                    manual_resume_grace_until: row.manual_resume_grace_until,
                     sessions_24h: u32::try_from(row.stored_sessions_24h.max(0)).unwrap_or(0),
                     requests_24h: u32::try_from(row.stored_requests_24h.max(0)).unwrap_or(0),
                     usd_24h_micros: row.stored_usd_24h_micros.max(0),
+                    requests_1h: u32::try_from(row.stored_requests_1h.max(0)).unwrap_or(0),
+                    usd_1h_micros: row.stored_usd_1h_micros.max(0),
                 },
                 effective_sessions_24h: u32::try_from(row.effective_sessions_24h.max(0))
                     .unwrap_or(u32::MAX),
@@ -265,6 +288,8 @@ pub(crate) async fn load_account_rest_reconcile_rows_pg(
                 effective_sessions_4h: u32::try_from(row.effective_sessions_4h.max(0))
                     .unwrap_or(u32::MAX),
                 requests_4h: u32::try_from(row.requests_4h.max(0)).unwrap_or(u32::MAX),
+                requests_1h: u32::try_from(row.requests_1h.max(0)).unwrap_or(u32::MAX),
+                usd_1h_micros: row.usd_1h_micros.max(0),
             })
         })
         .collect()
@@ -293,6 +318,10 @@ pub(crate) async fn apply_account_rest_updates_pg(
         updates.iter().map(|u| u.state.rest_started_at).collect();
     let last_rest_ended_ats: Vec<Option<DateTime<Utc>>> =
         updates.iter().map(|u| u.state.last_rest_ended_at).collect();
+    let manual_resume_grace_untils: Vec<Option<DateTime<Utc>>> = updates
+        .iter()
+        .map(|u| u.state.manual_resume_grace_until)
+        .collect();
     let sessions_24h: Vec<i32> = updates
         .iter()
         .map(|u| i32::try_from(u.state.sessions_24h).unwrap_or(i32::MAX))
@@ -302,6 +331,11 @@ pub(crate) async fn apply_account_rest_updates_pg(
         .map(|u| i32::try_from(u.state.requests_24h).unwrap_or(i32::MAX))
         .collect();
     let usd_24h_micros: Vec<i64> = updates.iter().map(|u| u.state.usd_24h_micros).collect();
+    let requests_1h: Vec<i32> = updates
+        .iter()
+        .map(|u| i32::try_from(u.state.requests_1h).unwrap_or(i32::MAX))
+        .collect();
+    let usd_1h_micros: Vec<i64> = updates.iter().map(|u| u.state.usd_1h_micros).collect();
 
     let mut transaction = pool.begin().await.map_err(|source| {
         admin_store_error(
@@ -323,12 +357,14 @@ pub(crate) async fn apply_account_rest_updates_pg(
         sqlx::query(
             "insert into account_rest_states (
                 provider_account_id, rest_until, rest_reason, rest_group_id,
-                rest_started_at, last_rest_ended_at, sessions_24h, requests_24h,
-                usd_24h_micros, updated_at
+                rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                sessions_24h, requests_24h, usd_24h_micros,
+                requests_1h, usd_1h_micros, updated_at
              )
              select t.account_id, t.rest_until, t.rest_reason, t.rest_group_id,
-                    t.rest_started_at, t.last_rest_ended_at, t.sessions_24h, t.requests_24h,
-                    t.usd_24h_micros, now()
+                    t.rest_started_at, t.last_rest_ended_at, t.manual_resume_grace_until,
+                    t.sessions_24h, t.requests_24h, t.usd_24h_micros,
+                    t.requests_1h, t.usd_1h_micros, now()
                from unnest(
                     $1::text[],
                     $2::timestamptz[],
@@ -336,13 +372,17 @@ pub(crate) async fn apply_account_rest_updates_pg(
                     $4::text[],
                     $5::timestamptz[],
                     $6::timestamptz[],
-                    $7::int4[],
+                    $7::timestamptz[],
                     $8::int4[],
-                    $9::int8[]
+                    $9::int4[],
+                    $10::int8[],
+                    $11::int4[],
+                    $12::int8[]
                ) as t(
                     account_id, rest_until, rest_reason, rest_group_id,
-                    rest_started_at, last_rest_ended_at, sessions_24h, requests_24h,
-                    usd_24h_micros
+                    rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                    sessions_24h, requests_24h, usd_24h_micros,
+                    requests_1h, usd_1h_micros
                )
                join provider_accounts a on a.id = t.account_id
              on conflict (provider_account_id) do update
@@ -351,9 +391,12 @@ pub(crate) async fn apply_account_rest_updates_pg(
                     rest_group_id = excluded.rest_group_id,
                     rest_started_at = excluded.rest_started_at,
                     last_rest_ended_at = excluded.last_rest_ended_at,
+                    manual_resume_grace_until = excluded.manual_resume_grace_until,
                     sessions_24h = excluded.sessions_24h,
                     requests_24h = excluded.requests_24h,
                     usd_24h_micros = excluded.usd_24h_micros,
+                    requests_1h = excluded.requests_1h,
+                    usd_1h_micros = excluded.usd_1h_micros,
                     updated_at = now()",
         )
         .bind(&account_ids)
@@ -362,9 +405,12 @@ pub(crate) async fn apply_account_rest_updates_pg(
         .bind(&rest_group_ids)
         .bind(&rest_started_ats)
         .bind(&last_rest_ended_ats)
+        .bind(&manual_resume_grace_untils)
         .bind(&sessions_24h)
         .bind(&requests_24h)
         .bind(&usd_24h_micros)
+        .bind(&requests_1h)
+        .bind(&usd_1h_micros)
         .execute(&mut *transaction)
         .await
         .map_err(|source| postgres_unavailable("upsert account rest states", source))?;
@@ -389,6 +435,7 @@ pub(crate) async fn clear_account_rest_state_pg(
     pool: &PgPool,
     account_id: &ProviderAccountId,
     now: DateTime<Utc>,
+    manual_resume_grace_until: DateTime<Utc>,
 ) -> AdminStoreResult<Option<AdminRevision>> {
     let mut transaction = pool.begin().await.map_err(|source| {
         admin_store_error(
@@ -413,6 +460,7 @@ pub(crate) async fn clear_account_rest_state_pg(
                     rest_group_id = null,
                     rest_started_at = null,
                     last_rest_ended_at = $2,
+                    manual_resume_grace_until = $3,
                     updated_at = now()
               where provider_account_id = $1
                 and rest_until is not null
@@ -420,6 +468,7 @@ pub(crate) async fn clear_account_rest_state_pg(
         )
         .bind(account_id.as_str())
         .bind(now)
+        .bind(manual_resume_grace_until)
         .fetch_optional(&mut *transaction)
         .await
         .map_err(|source| postgres_unavailable("clear account rest state", source))?;

@@ -83,6 +83,11 @@ export interface AccountRestPlanCap {
   usd: number
 }
 
+export interface AccountRestBurstCap {
+  requests: number
+  usd: number
+}
+
 export interface AccountRestOverride {
   disabled: boolean
   effectiveSessions?: number | null
@@ -106,7 +111,10 @@ export interface AccountRestPolicy {
   effectiveSessionMinTurns: number
   capRestMinMinutes: number
   capRestMaxMinutes: number
+  burstRestMinMinutes?: number
+  burstRestMaxMinutes?: number
   planCaps24h: Record<string, AccountRestPlanCap>
+  planCaps1h?: Record<string, AccountRestBurstCap>
   accountOverrides: Record<string, AccountRestOverride>
   rotationalRest: RotationalRestPolicy
 }

@@ -378,17 +378,18 @@ pub trait AccountStore:
         Ok(None)
     }
 
-    /// 手动结束指定账号的软休眠并记录 `last_rest_ended_at = now` 触发恢复冷却期；实际解除时推进 `config_revision`
+    /// 手动结束指定账号的软休眠并记录 `last_rest_ended_at = now` 与 `manual_resume_grace_until` 触发管理员手动恢复宽限期；实际解除时推进 `config_revision`
     async fn clear_account_rest_state(
         &self,
         _account_id: &gateway_core::account::ProviderAccountId,
         _now: DateTime<Utc>,
+        _manual_resume_grace_until: DateTime<Utc>,
     ) -> AdminStoreResult<Option<Revision>> {
         Ok(None)
     }
 }
 
-/// 软休眠巡检读取的单账号事实与 24h/4h 聚合统计
+/// 软休眠巡检读取的单账号事实与 24h/4h/1h 聚合统计
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRestReconcileRow {
     pub account_id: gateway_core::account::ProviderAccountId,
@@ -404,6 +405,8 @@ pub struct AccountRestReconcileRow {
     pub usd_24h_micros: i64,
     pub effective_sessions_4h: u32,
     pub requests_4h: u32,
+    pub requests_1h: u32,
+    pub usd_1h_micros: i64,
 }
 
 /// 软休眠巡检产出的单账号状态更新

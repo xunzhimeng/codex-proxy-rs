@@ -1190,9 +1190,12 @@ fn soft_rest_blocks_new_sessions_but_retains_existing_and_allows_emergency_fallb
             rest_reason: Some("rotational_rest".to_owned()),
             rest_group_id: None,
             last_rest_ended_at: None,
+            manual_resume_grace_until: None,
             sessions_24h: 20,
             requests_24h: 500,
             usd_24h_micros: 12_000_000,
+            requests_1h: 0,
+            usd_1h_micros: 0,
         },
     );
     let directory = Arc::new(
@@ -1309,5 +1312,76 @@ fn account_rest_default_policy_validates_and_resolves_plan_caps() {
         overridden
             .effective_cap_for("acct_0123456789abcdef0123456789abcdef", Some("team"))
             .is_none()
+    );
+    let burst = policy
+        .effective_burst_cap_for(
+            "acct_0123456789abcdef0123456789abcdef",
+            Some("self_serve_business_prolite"),
+        )
+        .unwrap();
+    assert_eq!(burst.requests, 450);
+    assert_eq!(burst.usd, 180);
+}
+
+#[test]
+fn soft_rest_halves_concurrency_limit_and_tracks_grace_elapsed() {
+    use gateway_core::account::AccountConcurrency;
+    use gateway_core::account::rest::{AccountRestSnapshot, AccountRestState};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let provider = ProviderKind::new("openai").unwrap();
+    let acct_a = ProviderAccountId::new("acct_a").unwrap();
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        acct_a.clone(),
+        RuntimeAccount::new(provider, BTreeSet::new()),
+    );
+    let mut rest_map = BTreeMap::new();
+    rest_map.insert(
+        acct_a,
+        AccountRestState {
+            rest_started_at: Some((now - Duration::from_secs(20 * 60)).into()),
+            rest_until: Some((now + Duration::from_secs(3600)).into()),
+            rest_reason: Some("cap_24h_requests".to_owned()),
+            ..Default::default()
+        },
+    );
+    let directory = Arc::new(
+        RuntimeAccountDirectory::new(accounts).with_rest_states(AccountRestSnapshot::new(rest_map)),
+    );
+    let scope = Arc::new(FrozenAccountScope::new(
+        directory,
+        ClientRoutingScope::AllAccounts,
+    ));
+
+    let cand_4 = candidate_with_concurrency("acct_a", 0, 4);
+    let cand_3 = candidate_with_concurrency("acct_a", 0, 3);
+    let cand_1 = candidate_with_concurrency("acct_a", 0, 1);
+
+    let mut ctx = context(RotationStrategy::Smart);
+    ctx.now = now;
+    ctx.account_scope = Some(scope);
+
+    // 软休眠期间有效并发自动折半（4 -> 2, 3 -> 1, 1 -> 1）
+    assert_eq!(ctx.concurrency_limit(&cand_4), AccountConcurrency::new(2));
+    assert_eq!(ctx.concurrency_limit(&cand_3), AccountConcurrency::new(1));
+    assert_eq!(ctx.concurrency_limit(&cand_1), AccountConcurrency::new(1));
+    assert!(ctx.is_soft_resting_past_grace(&cand_4, Duration::from_secs(15 * 60)));
+    assert!(!ctx.is_soft_resting_past_grace(&cand_4, Duration::from_secs(25 * 60)));
+
+    // 紧急兜底或诊断模式下保持原配置并发，不折半
+    let mut fallback_ctx = ctx.clone();
+    fallback_ctx.allow_soft_rest_fallback = true;
+    assert_eq!(
+        fallback_ctx.concurrency_limit(&cand_4),
+        AccountConcurrency::new(4)
+    );
+    let mut diag_ctx = ctx;
+    diag_ctx.eligibility = AccountEligibilityPolicy::BypassForDiagnostic;
+    assert_eq!(
+        diag_ctx.concurrency_limit(&cand_4),
+        AccountConcurrency::new(4)
     );
 }

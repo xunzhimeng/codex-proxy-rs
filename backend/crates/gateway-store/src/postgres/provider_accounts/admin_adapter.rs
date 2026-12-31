@@ -1018,9 +1018,15 @@ impl AccountStore for PgAdminAccountStore {
         &self,
         account_id: &CoreProviderAccountId,
         now: DateTime<Utc>,
+        manual_resume_grace_until: DateTime<Utc>,
     ) -> AdminStoreResult<Option<AdminRevision>> {
-        crate::postgres::account_rest::clear_account_rest_state_pg(&self.pool, account_id, now)
-            .await
+        crate::postgres::account_rest::clear_account_rest_state_pg(
+            &self.pool,
+            account_id,
+            now,
+            manual_resume_grace_until,
+        )
+        .await
     }
 }
 

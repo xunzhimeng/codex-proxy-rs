@@ -1179,7 +1179,8 @@ impl CodexCredentialSelector {
                 .status_projection(context.now, selected.signals.cooldown)
                 .status
                 != AccountStatus::Normal
-                || !context.allows_shift(selected))
+                || !context.allows_shift(selected)
+                || !context.allows_soft_rest(selected))
         {
             return Ok(None);
         }
@@ -1937,6 +1938,42 @@ impl CodexCredentialSelector {
                         context.busy_accounts.insert(candidate.account.id().clone());
                     }
                 }
+                // 动态两阶段软轮休紧急兜底：范围内无任何非软轮休可用健康账号时，允许本请求借用软轮休账号而不改变全局状态；
+                // 放在 effective_limits 之前判定，确保兜底时并发上限与选号口径完全一致（不因软休眠折半）
+                if !diagnostic && pinned_account.is_none() {
+                    let has_eligible_without_fallback = candidates.iter().any(|candidate| {
+                        !context.excluded_accounts.contains(candidate.account.id())
+                            && context
+                                .account_scope
+                                .as_ref()
+                                .is_none_or(|scope| scope.allows(candidate.account.id()))
+                            && candidate
+                                .account
+                                .status_projection(context.now, candidate.signals.cooldown)
+                                .status
+                                == AccountStatus::Normal
+                            && context.allows_shift(candidate)
+                            && context.allows_soft_rest(candidate)
+                    });
+                    if !has_eligible_without_fallback
+                        && candidates.iter().any(|candidate| {
+                            !context.excluded_accounts.contains(candidate.account.id())
+                                && context
+                                    .account_scope
+                                    .as_ref()
+                                    .is_none_or(|scope| scope.allows(candidate.account.id()))
+                                && candidate
+                                    .account
+                                    .status_projection(context.now, candidate.signals.cooldown)
+                                    .status
+                                    == AccountStatus::Normal
+                                && context.allows_shift(candidate)
+                                && context.is_soft_resting(candidate)
+                        })
+                    {
+                        context.allow_soft_rest_fallback = true;
+                    }
+                }
                 let now_mono = Instant::now();
                 let mut effective_limits = HashMap::with_capacity(candidates.len());
                 let mut cold_ramping = HashSet::new();
@@ -2054,41 +2091,6 @@ impl CodexCredentialSelector {
                             cold_capped_count = cold_capped.len(),
                             "OpenAI cold-start cap fell back to configured concurrency limit"
                         );
-                    }
-                }
-                // 动态两阶段软轮休紧急兜底：范围内无任何非软轮休可用健康账号时，允许本请求借用软轮休账号而不改变全局状态
-                if !diagnostic && pinned_account.is_none() {
-                    let has_eligible_without_fallback = candidates.iter().any(|candidate| {
-                        !context.excluded_accounts.contains(candidate.account.id())
-                            && context
-                                .account_scope
-                                .as_ref()
-                                .is_none_or(|scope| scope.allows(candidate.account.id()))
-                            && candidate
-                                .account
-                                .status_projection(context.now, candidate.signals.cooldown)
-                                .status
-                                == AccountStatus::Normal
-                            && context.allows_shift(candidate)
-                            && context.allows_soft_rest(candidate)
-                    });
-                    if !has_eligible_without_fallback
-                        && candidates.iter().any(|candidate| {
-                            !context.excluded_accounts.contains(candidate.account.id())
-                                && context
-                                    .account_scope
-                                    .as_ref()
-                                    .is_none_or(|scope| scope.allows(candidate.account.id()))
-                                && candidate
-                                    .account
-                                    .status_projection(context.now, candidate.signals.cooldown)
-                                    .status
-                                    == AccountStatus::Normal
-                                && context.allows_shift(candidate)
-                                && context.is_soft_resting(candidate)
-                        })
-                    {
-                        context.allow_soft_rest_fallback = true;
                     }
                 }
                 let selection = match request
@@ -2522,12 +2524,25 @@ impl CodexCredentialSelector {
                         claim_account == primary.account_id()
                             && primary.account_id() != account.id()
                     });
-                let claim = claim_key.map(|key| ProviderSessionClaim {
-                    key,
-                    expected: claim_expected,
-                    account: claim_account,
-                    ttl: policy.session_affinity_ttl(),
-                });
+                // 全组休眠紧急兜底借用软休眠账号时只借不绑，避免把新会话永久焊死在超标休眠号上；
+                // 软休眠主账号临时溢出分流时也不顺带续期原休眠号的会话绑定 TTL
+                let fallback_borrowed_resting = context.allow_soft_rest_fallback
+                    && context.is_soft_resting(selected)
+                    && binding
+                        .as_ref()
+                        .is_none_or(|primary| primary.account_id() != account.id());
+                let skip_soft_rest_ttl_renewal = temporary_overflow
+                    && !claim_independent_child_binding
+                    && bound_candidate.is_some_and(|primary| context.is_soft_resting(primary));
+                let claim = (!fallback_borrowed_resting && !skip_soft_rest_ttl_renewal)
+                    .then_some(claim_key)
+                    .flatten()
+                    .map(|key| ProviderSessionClaim {
+                        key,
+                        expected: claim_expected,
+                        account: claim_account,
+                        ttl: policy.session_affinity_ttl(),
+                    });
                 // 插件委托与普通内置选号共享轮询，显式选择、亲和命中及等待不消耗位置
                 let admission = match assignment_cursor {
                     Some(cursor)
@@ -2567,6 +2582,7 @@ impl CodexCredentialSelector {
                     && !selection_hint
                     && !temporary_overflow
                     && !borrowed_for_turn_state
+                    && !fallback_borrowed_resting
                     && image_primary_to_keep.is_none()
                     && affinity_mode != AccountAffinity::Relaxed
                     && let Some(session_key) = binding_key
@@ -3437,6 +3453,8 @@ use crate::credential::proxy_egress_key;
 
 const NEW_SESSION_BURST_IN_FLIGHT: u32 = 2;
 const NEW_SESSION_BURST_RECENT_REQUESTS: u64 = 10;
+/// 软休眠满 15 分钟后，纯缓存软粘性轮次（无原生续接 / turn_state / 文件直传依赖）优先排空分流到活跃健康号
+const SOFT_REST_CACHE_STICKY_GRACE: Duration = Duration::from_secs(15 * 60);
 
 fn new_session_spreading_allowed(
     context: &AccountSelectionContext,
@@ -3492,6 +3510,31 @@ fn select_equal_weight_alternate<'a>(
     }
     let alt = AccountSelector.select(candidates, &alt_context)?;
     within_smart_score_gap(primary, alt.candidate(), context).then_some(alt)
+}
+
+/// 软休眠满排空宽限期后，为纯缓存软粘性轮次选择活跃非休眠健康替代号（不限同权重，支持低权休眠号向高权健康主力排空）
+fn select_soft_rest_drain_alternate<'a>(
+    candidates: &'a [AccountCandidate],
+    context: &AccountSelectionContext,
+    primary: &AccountCandidate,
+    exclude_predicate: impl Fn(&AccountCandidate) -> bool,
+) -> Option<AccountSelection<'a>> {
+    let mut alt_context = context.clone();
+    alt_context.preferred_account = None;
+    alt_context.bound_session_account = None;
+    alt_context.verified_turn_state_owner = None;
+    alt_context.allow_soft_rest_fallback = false;
+    alt_context
+        .excluded_accounts
+        .insert(primary.account.id().clone());
+    for candidate in candidates {
+        if exclude_predicate(candidate) {
+            alt_context
+                .excluded_accounts
+                .insert(candidate.account.id().clone());
+        }
+    }
+    AccountSelector.select(candidates, &alt_context)
 }
 
 /// 新选号、不可用迁移（如 429/禁用/失效）及临时溢出时对共享出站代理做跨分组软性分散：
@@ -3732,11 +3775,14 @@ fn resolve_bound_overflow<'a>(
         && primary.signals.recent_requests >= NEW_SESSION_BURST_RECENT_REQUESTS;
     let primary_recent = primary.signals.recent_requests.max(model_switch_recent);
     let model_switch_burst = model_mismatch && primary_recent >= NEW_SESSION_BURST_RECENT_REQUESTS;
+    let soft_rest_past_grace =
+        !follow_only && context.is_soft_resting_past_grace(primary, SOFT_REST_CACHE_STICKY_GRACE);
     let hit_collides = hit_selection.is_some()
         && (concurrent_collision
             || cold_capped.contains(primary_id)
             || auto_burst
-            || model_switch_burst);
+            || model_switch_burst
+            || soft_rest_past_grace);
     let capacity_overflow = bound_capacity_blocked
         && selection.is_none_or(|sel| {
             sel.preferred()
@@ -3748,6 +3794,24 @@ fn resolve_bound_overflow<'a>(
     }
     if using_projection {
         return CollisionOverflow::NeedFullPool;
+    }
+    // 软休眠满 15m 后，纯缓存软粘性轮次（无原生续接 / turn_state / 文件直传依赖）优先分流到活跃非休眠健康号；
+    // 走 TemporaryOverflow 语义（不覆盖根绑定、自动触发跨号 ID 剥离），无活跃健康替代时回退原号保可用
+    if soft_rest_past_grace
+        && let Some(alt) =
+            select_soft_rest_drain_alternate(candidates, context, primary, |candidate| {
+                cold_capped.contains(candidate.account.id())
+                    || cold_ramping.contains(candidate.account.id())
+                    || is_bursting_candidate(candidate)
+            })
+            .or_else(|| {
+                select_soft_rest_drain_alternate(candidates, context, primary, |candidate| {
+                    cold_capped.contains(candidate.account.id())
+                })
+            })
+            .or_else(|| select_soft_rest_drain_alternate(candidates, context, primary, |_| false))
+    {
+        return CollisionOverflow::Resolved(Some(alt), SelectionReason::TemporaryOverflow);
     }
     // Preferred 模式在主账号容量/租约 Busy 受阻时沿用内置权重优先级（不强制同权重覆盖高权重后备），
     // 同时保持 TemporaryOverflow 语义不覆盖主绑定

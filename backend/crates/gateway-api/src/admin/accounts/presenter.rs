@@ -149,6 +149,8 @@ pub(super) fn account_view(
             sessions_24h: state.sessions_24h,
             requests_24h: state.requests_24h,
             usd_24h: (state.usd_24h_micros as f64 / 1_000_000.0 * 100.0).round() / 100.0,
+            requests_1h: state.requests_1h,
+            usd_1h: (state.usd_1h_micros as f64 / 1_000_000.0 * 100.0).round() / 100.0,
         }
     });
     AccountView {

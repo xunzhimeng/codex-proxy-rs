@@ -242,6 +242,14 @@ pub struct RotationalRestPolicy {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRestBurstCap {
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub usd: u32,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountRestPolicy {
     #[serde(default)]
     pub enabled: bool,
@@ -252,7 +260,13 @@ pub struct AccountRestPolicy {
     #[serde(default)]
     pub cap_rest_max_minutes: u32,
     #[serde(default)]
+    pub burst_rest_min_minutes: u32,
+    #[serde(default)]
+    pub burst_rest_max_minutes: u32,
+    #[serde(default)]
     pub plan_caps_24h: BTreeMap<String, AccountRestPlanCap>,
+    #[serde(default)]
+    pub plan_caps_1h: BTreeMap<String, AccountRestBurstCap>,
     #[serde(default)]
     pub account_overrides: BTreeMap<String, AccountRestOverride>,
     #[serde(default)]

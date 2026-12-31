@@ -165,6 +165,16 @@ impl RuntimeAccountDirectory {
     }
 
     #[must_use]
+    pub fn is_soft_resting_past_grace(
+        &self,
+        id: &ProviderAccountId,
+        now: std::time::SystemTime,
+        grace: std::time::Duration,
+    ) -> bool {
+        self.rest_states.is_soft_resting_past_grace(id, now, grace)
+    }
+
+    #[must_use]
     pub fn with_group_fast_modes(mut self, policies: BTreeMap<AccountGroupId, FastMode>) -> Self {
         self.group_fast_modes = policies;
         self

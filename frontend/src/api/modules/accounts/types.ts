@@ -172,6 +172,8 @@ export interface AccountRestState {
   sessions24h: number
   requests24h: number
   usd24h: number
+  requests1h?: number
+  usd1h?: number
 }
 
 export interface Account {

@@ -6,16 +6,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use gateway_core::account::rest::{
-    AccountRestPolicy, AccountRestState, REST_REASON_CAP_24H_REQUESTS,
-    REST_REASON_CAP_24H_SESSIONS, REST_REASON_CAP_24H_USD, REST_REASON_ROTATIONAL,
+    AccountRestPolicy, AccountRestState, REST_REASON_CAP_1H_REQUESTS, REST_REASON_CAP_1H_USD,
+    REST_REASON_CAP_24H_REQUESTS, REST_REASON_CAP_24H_SESSIONS, REST_REASON_CAP_24H_USD,
+    REST_REASON_ROTATIONAL, is_cap_1h_rest_reason, is_cap_24h_rest_reason,
 };
 
 use crate::ports::store::{AccountRestReconcileRow, AccountRestStateUpdate};
 
 use super::*;
 
-/// 手动唤醒或软休眠结束后对 24h 封顶的最小恢复冷却期（分钟），避免 60s 巡检立刻把刚唤醒的账号重新按回休眠
-const CAP_REST_GRACE_MINUTES: i64 = 120;
+/// 仅对管理员手动唤醒生效的封顶宽限期（分钟）；自动到期或轮休结束不享有此豁免
+const MANUAL_RESUME_GRACE_MINUTES: i64 = 60;
+/// 24h / 1h 封顶软休眠到期后必须回落至上限的 85% 以下才解锁，否则自动续期，防止周期性开闸接新客
+const CAP_HYSTERESIS_RELEASE_PERCENT: u64 = 85;
+const CAP_24H_HYSTERESIS_EXTEND_MIN_MINUTES: u32 = 60;
+const CAP_24H_HYSTERESIS_EXTEND_MAX_MINUTES: u32 = 90;
+const CAP_1H_HYSTERESIS_EXTEND_MIN_MINUTES: u32 = 20;
+const CAP_1H_HYSTERESIS_EXTEND_MAX_MINUTES: u32 = 40;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AccountRestPlan {
@@ -29,15 +36,17 @@ impl DefaultAccountsService {
         account_id: &ProviderAccountId,
         now: DateTime<Utc>,
     ) -> Result<AccountDirectoryItem, AdminError> {
+        let manual_grace_until = now + Duration::minutes(MANUAL_RESUME_GRACE_MINUTES);
         if let Some(revision) = self
             .accounts
-            .clear_account_rest_state(account_id, now)
+            .clear_account_rest_state(account_id, now, manual_grace_until)
             .await
             .map_err(|error| map_store_error(error, "clear account rest state"))?
         {
             publish_committed(self.snapshot.as_ref(), revision).await?;
             tracing::info!(
                 account_id = account_id.as_str(),
+                manual_resume_grace_minutes = MANUAL_RESUME_GRACE_MINUTES,
                 "管理员手动结束账号软休眠，已恢复接新会话"
             );
         }
@@ -116,25 +125,57 @@ fn jittered_rest_minutes(account_id: &str, now: DateTime<Utc>, min_min: u32, max
     i64::from(min_min) + (hash % span) as i64
 }
 
-fn cap_breach_reason(
+fn meets_percent_threshold(value: u64, limit: u64, percent: u64) -> bool {
+    limit > 0 && value.saturating_mul(100) >= limit.saturating_mul(percent)
+}
+
+fn cap_24h_reason_at_percent(
     row: &AccountRestReconcileRow,
     policy: &AccountRestPolicy,
+    percent: u64,
 ) -> Option<&'static str> {
     let cap = policy.effective_cap_for(row.account_id.as_str(), row.plan_type.as_deref())?;
-    if cap.effective_sessions > 0 && row.effective_sessions_24h >= cap.effective_sessions {
+    if meets_percent_threshold(
+        u64::from(row.effective_sessions_24h),
+        u64::from(cap.effective_sessions),
+        percent,
+    ) {
         return Some(REST_REASON_CAP_24H_SESSIONS);
     }
-    if cap.requests > 0 && row.requests_24h >= cap.requests {
+    if meets_percent_threshold(
+        u64::from(row.requests_24h),
+        u64::from(cap.requests),
+        percent,
+    ) {
         return Some(REST_REASON_CAP_24H_REQUESTS);
     }
-    if cap.usd > 0 && row.usd_24h_micros >= i64::from(cap.usd).saturating_mul(1_000_000) {
+    let usd_limit_micros = u64::from(cap.usd).saturating_mul(1_000_000);
+    if meets_percent_threshold(row.usd_24h_micros.max(0) as u64, usd_limit_micros, percent) {
         return Some(REST_REASON_CAP_24H_USD);
     }
     None
 }
 
+fn cap_1h_reason_at_percent(
+    row: &AccountRestReconcileRow,
+    policy: &AccountRestPolicy,
+    percent: u64,
+) -> Option<&'static str> {
+    let cap = policy.effective_burst_cap_for(row.account_id.as_str(), row.plan_type.as_deref())?;
+    if meets_percent_threshold(u64::from(row.requests_1h), u64::from(cap.requests), percent) {
+        return Some(REST_REASON_CAP_1H_REQUESTS);
+    }
+    let usd_limit_micros = u64::from(cap.usd).saturating_mul(1_000_000);
+    if meets_percent_threshold(row.usd_1h_micros.max(0) as u64, usd_limit_micros, percent) {
+        return Some(REST_REASON_CAP_1H_USD);
+    }
+    None
+}
+
 fn rest_transition_changed(before: &AccountRestState, after: &AccountRestState) -> bool {
-    before.rest_until != after.rest_until || before.rest_reason != after.rest_reason
+    before.rest_until != after.rest_until
+        || before.rest_reason != after.rest_reason
+        || before.rest_started_at != after.rest_started_at
 }
 
 pub(crate) fn plan_account_rest_updates(
@@ -146,20 +187,27 @@ pub(crate) fn plan_account_rest_updates(
     let mut next_states: Vec<AccountRestState> =
         rows.iter().map(|r| r.current_state.clone()).collect();
 
-    // 1. 始终先清理已到期软休眠；若总开关关闭或账号不再健康/被豁免，立即解除软休眠防止孤儿休眠
+    // 1. 同步实时统计并处理到期/失效软休眠；24h 与 1h 封顶到期时按 85% 回滞水位线决定解锁还是续期
     for (idx, row) in rows.iter().enumerate() {
         let state = &mut next_states[idx];
         state.sessions_24h = row.effective_sessions_24h;
         state.requests_24h = row.requests_24h;
         state.usd_24h_micros = row.usd_24h_micros;
+        state.requests_1h = row.requests_1h;
+        state.usd_1h_micros = row.usd_1h_micros;
+        if state
+            .manual_resume_grace_until
+            .is_some_and(|until| until <= now)
+        {
+            state.manual_resume_grace_until = None;
+        }
 
-        let expired = state.rest_until.is_some_and(|until| until <= now);
-        let must_clear = expired
-            || (state.rest_until.is_some()
-                && (!policy.enabled
-                    || !row.ready_healthy
-                    || policy.is_account_exempt(row.account_id.as_str())));
-        if must_clear {
+        let force_clear = state.rest_until.is_some()
+            && (!policy.enabled
+                || !row.ready_healthy
+                || policy.is_account_exempt(row.account_id.as_str()));
+        if force_clear {
+            let expired = state.rest_until.is_some_and(|until| until <= now);
             state.rest_until = None;
             state.rest_reason = None;
             state.rest_group_id = None;
@@ -167,27 +215,110 @@ pub(crate) fn plan_account_rest_updates(
             if expired {
                 state.last_rest_ended_at = Some(now);
             }
+            continue;
         }
+
+        let expired = state.rest_until.is_some_and(|until| until <= now);
+        if !expired {
+            continue;
+        }
+
+        let has_manual_grace = state
+            .manual_resume_grace_until
+            .is_some_and(|until| until > now);
+        if !has_manual_grace && is_cap_24h_rest_reason(state.rest_reason.as_deref()) {
+            if let Some(reason) =
+                cap_24h_reason_at_percent(row, policy, CAP_HYSTERESIS_RELEASE_PERCENT)
+            {
+                let min_ext =
+                    CAP_24H_HYSTERESIS_EXTEND_MIN_MINUTES.min(policy.cap_rest_max_minutes);
+                let max_ext = CAP_24H_HYSTERESIS_EXTEND_MAX_MINUTES
+                    .min(policy.cap_rest_max_minutes)
+                    .max(min_ext);
+                let mins = jittered_rest_minutes(row.account_id.as_str(), now, min_ext, max_ext);
+                state.rest_started_at.get_or_insert(now);
+                state.rest_until = Some(now + Duration::minutes(mins));
+                state.rest_reason = Some(reason.to_owned());
+                state.rest_group_id = None;
+                tracing::info!(
+                    account_id = row.account_id.as_str(),
+                    reason,
+                    sessions_24h = row.effective_sessions_24h,
+                    requests_24h = row.requests_24h,
+                    usd_24h = row.usd_24h_micros as f64 / 1_000_000.0,
+                    extend_minutes = mins,
+                    "账号 24h 负载尚未回落至 85% 回滞水位线以下，自动续期软休眠"
+                );
+                continue;
+            }
+        } else if !has_manual_grace && is_cap_1h_rest_reason(state.rest_reason.as_deref()) {
+            if let Some(reason_24h) = cap_24h_reason_at_percent(row, policy, 100) {
+                let mins = jittered_rest_minutes(
+                    row.account_id.as_str(),
+                    now,
+                    policy.cap_rest_min_minutes,
+                    policy.cap_rest_max_minutes,
+                );
+                state.rest_started_at.get_or_insert(now);
+                state.rest_until = Some(now + Duration::minutes(mins));
+                state.rest_reason = Some(reason_24h.to_owned());
+                state.rest_group_id = None;
+                tracing::info!(
+                    account_id = row.account_id.as_str(),
+                    reason = reason_24h,
+                    rest_minutes = mins,
+                    "账号 1h 突发休眠到期时已触达 24h 封顶，直接升级为 24h 软休眠"
+                );
+                continue;
+            }
+            if let Some(reason_1h) =
+                cap_1h_reason_at_percent(row, policy, CAP_HYSTERESIS_RELEASE_PERCENT)
+            {
+                let min_ext =
+                    CAP_1H_HYSTERESIS_EXTEND_MIN_MINUTES.min(policy.burst_rest_max_minutes);
+                let max_ext = CAP_1H_HYSTERESIS_EXTEND_MAX_MINUTES
+                    .min(policy.burst_rest_max_minutes)
+                    .max(min_ext);
+                let mins = jittered_rest_minutes(row.account_id.as_str(), now, min_ext, max_ext);
+                state.rest_started_at.get_or_insert(now);
+                state.rest_until = Some(now + Duration::minutes(mins));
+                state.rest_reason = Some(reason_1h.to_owned());
+                state.rest_group_id = None;
+                tracing::info!(
+                    account_id = row.account_id.as_str(),
+                    reason = reason_1h,
+                    requests_1h = row.requests_1h,
+                    usd_1h = row.usd_1h_micros as f64 / 1_000_000.0,
+                    extend_minutes = mins,
+                    "账号 1h 突发负载尚未回落至 85% 回滞水位线以下，自动续期软休眠"
+                );
+                continue;
+            }
+        }
+
+        state.rest_until = None;
+        state.rest_reason = None;
+        state.rest_group_id = None;
+        state.rest_started_at = None;
+        state.last_rest_ended_at = Some(now);
     }
 
     if !policy.enabled {
         return finalize_plan(rows, next_states);
     }
 
-    // 2. 24h 多维封顶软保护：任一维度（有效会话数 / 请求数 / USD）触线即进入 90–150m 软休眠
-    let cap_grace = Duration::minutes(CAP_REST_GRACE_MINUTES);
+    // 2. 24h 多维封顶与 1h 突发软保护：仅管理员手动唤醒宽限期内豁免，轮休结束不豁免
     for (idx, row) in rows.iter().enumerate() {
         if !row.ready_healthy || next_states[idx].is_resting_at_utc(now) {
             continue;
         }
-        // 刚结束软休眠或管理员手动唤醒后的冷却窗口内，不立刻重新触发 24h 封顶
         if next_states[idx]
-            .last_rest_ended_at
-            .is_some_and(|ended| now.signed_duration_since(ended) < cap_grace)
+            .manual_resume_grace_until
+            .is_some_and(|until| until > now)
         {
             continue;
         }
-        if let Some(reason) = cap_breach_reason(row, policy) {
+        if let Some(reason) = cap_24h_reason_at_percent(row, policy, 100) {
             let mins = jittered_rest_minutes(
                 row.account_id.as_str(),
                 now,
@@ -207,6 +338,26 @@ pub(crate) fn plan_account_rest_updates(
                 usd_24h = row.usd_24h_micros as f64 / 1_000_000.0,
                 rest_minutes = mins,
                 "账号触发 24h 软保护休眠（老会话继续接客，仅拦截新会话）"
+            );
+        } else if let Some(reason) = cap_1h_reason_at_percent(row, policy, 100) {
+            let mins = jittered_rest_minutes(
+                row.account_id.as_str(),
+                now,
+                policy.burst_rest_min_minutes,
+                policy.burst_rest_max_minutes,
+            );
+            let state = &mut next_states[idx];
+            state.rest_started_at = Some(now);
+            state.rest_until = Some(now + Duration::minutes(mins));
+            state.rest_reason = Some(reason.to_owned());
+            state.rest_group_id = None;
+            tracing::info!(
+                account_id = row.account_id.as_str(),
+                reason,
+                requests_1h = row.requests_1h,
+                usd_1h = row.usd_1h_micros as f64 / 1_000_000.0,
+                rest_minutes = mins,
+                "账号触发 1h 突发软保护休眠（老会话继续接客，仅拦截新会话）"
             );
         }
     }
@@ -305,11 +456,23 @@ pub(crate) fn plan_account_rest_updates(
                     .min(ready_healthy - rot.min_active_accounts);
 
                 loop {
-                    let current_resting = members
+                    // 仅将组内轮休号计入轮休名额，避免已被 24h/1h 封顶休眠的账号剥夺其余健康号的轮休机会，
+                    // 同时严格守住组内活跃健康号 > min_active_accounts 底线
+                    let current_rotational_resting = members
                         .iter()
-                        .filter(|&&idx| next_states[idx].is_resting_at_utc(now))
+                        .filter(|&&idx| {
+                            next_states[idx].is_resting_at_utc(now)
+                                && next_states[idx].rest_reason.as_deref()
+                                    == Some(REST_REASON_ROTATIONAL)
+                        })
                         .count() as u32;
-                    if current_resting >= max_resting {
+                    let current_active = members
+                        .iter()
+                        .filter(|&&idx| !next_states[idx].is_resting_at_utc(now))
+                        .count() as u32;
+                    if current_rotational_resting >= max_resting
+                        || current_active <= rot.min_active_accounts
+                    {
                         break;
                     }
                     let mut candidates: Vec<(u64, u32, usize)> = Vec::new();

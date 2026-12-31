@@ -24,12 +24,21 @@ function defaultAccountRestPolicy(): AccountRestPolicy {
     effectiveSessionMinTurns: 2,
     capRestMinMinutes: 90,
     capRestMaxMinutes: 150,
+    burstRestMinMinutes: 45,
+    burstRestMaxMinutes: 90,
     planCaps24h: {
       plus: { effectiveSessions: 40, requests: 1200, usd: 150 },
       team: { effectiveSessions: 60, requests: 2000, usd: 300 },
       self_serve_business_prolite: { effectiveSessions: 105, requests: 4500, usd: 1500 },
       pro: { effectiveSessions: 150, requests: 6000, usd: 2500 },
       pro500: { effectiveSessions: 250, requests: 12000, usd: 5000 },
+    },
+    planCaps1h: {
+      plus: { requests: 180, usd: 25 },
+      team: { requests: 300, usd: 50 },
+      self_serve_business_prolite: { requests: 450, usd: 180 },
+      pro: { requests: 700, usd: 300 },
+      pro500: { requests: 1400, usd: 600 },
     },
     accountOverrides: {},
     rotationalRest: {
@@ -265,7 +274,10 @@ export function useSettingsForm() {
       effectiveSessionMinTurns: incomingRest?.effectiveSessionMinTurns ?? defaults.effectiveSessionMinTurns,
       capRestMinMinutes: incomingRest?.capRestMinMinutes ?? defaults.capRestMinMinutes,
       capRestMaxMinutes: incomingRest?.capRestMaxMinutes ?? defaults.capRestMaxMinutes,
+      burstRestMinMinutes: incomingRest?.burstRestMinMinutes ?? defaults.burstRestMinMinutes,
+      burstRestMaxMinutes: incomingRest?.burstRestMaxMinutes ?? defaults.burstRestMaxMinutes,
       planCaps24h: cloneDeep(incomingRest?.planCaps24h ?? defaults.planCaps24h),
+      planCaps1h: cloneDeep(incomingRest?.planCaps1h ?? defaults.planCaps1h),
       accountOverrides: cloneDeep(incomingRest?.accountOverrides ?? defaults.accountOverrides),
       rotationalRest: {
         enabled: incomingRest?.rotationalRest?.enabled ?? defaults.rotationalRest.enabled,

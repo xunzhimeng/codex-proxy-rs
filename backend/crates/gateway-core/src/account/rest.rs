@@ -12,7 +12,25 @@ use super::ProviderAccountId;
 pub const REST_REASON_CAP_24H_SESSIONS: &str = "cap_24h_sessions";
 pub const REST_REASON_CAP_24H_REQUESTS: &str = "cap_24h_requests";
 pub const REST_REASON_CAP_24H_USD: &str = "cap_24h_usd";
+pub const REST_REASON_CAP_1H_REQUESTS: &str = "cap_1h_requests";
+pub const REST_REASON_CAP_1H_USD: &str = "cap_1h_usd";
 pub const REST_REASON_ROTATIONAL: &str = "rotational_rest";
+
+#[must_use]
+pub fn is_cap_24h_rest_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(REST_REASON_CAP_24H_SESSIONS | REST_REASON_CAP_24H_REQUESTS | REST_REASON_CAP_24H_USD)
+    )
+}
+
+#[must_use]
+pub fn is_cap_1h_rest_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(REST_REASON_CAP_1H_REQUESTS | REST_REASON_CAP_1H_USD)
+    )
+}
 
 const MAX_PLAN_CAPS: usize = 32;
 const MAX_ACCOUNT_OVERRIDES: usize = 512;
@@ -28,6 +46,54 @@ fn default_cap_rest_min_minutes() -> u32 {
 
 fn default_cap_rest_max_minutes() -> u32 {
     150
+}
+
+fn default_burst_rest_min_minutes() -> u32 {
+    45
+}
+
+fn default_burst_rest_max_minutes() -> u32 {
+    90
+}
+
+fn default_plan_caps_1h() -> BTreeMap<String, AccountRestBurstCap> {
+    BTreeMap::from([
+        (
+            "plus".to_owned(),
+            AccountRestBurstCap {
+                requests: 180,
+                usd: 25,
+            },
+        ),
+        (
+            "team".to_owned(),
+            AccountRestBurstCap {
+                requests: 300,
+                usd: 50,
+            },
+        ),
+        (
+            "self_serve_business_prolite".to_owned(),
+            AccountRestBurstCap {
+                requests: 450,
+                usd: 180,
+            },
+        ),
+        (
+            "pro".to_owned(),
+            AccountRestBurstCap {
+                requests: 700,
+                usd: 300,
+            },
+        ),
+        (
+            "pro500".to_owned(),
+            AccountRestBurstCap {
+                requests: 1400,
+                usd: 600,
+            },
+        ),
+    ])
 }
 
 fn default_plan_caps_24h() -> BTreeMap<String, AccountRestPlanCap> {
@@ -122,6 +188,23 @@ impl AccountRestPlanCap {
     }
 }
 
+/// 单个套餐（`plan_type`）的 1h 突发软休眠上限；任一维度为 0 表示不限制该维度
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRestBurstCap {
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub usd: u32,
+}
+
+impl AccountRestBurstCap {
+    #[must_use]
+    pub const fn is_unlimited(self) -> bool {
+        self.requests == 0 && self.usd == 0
+    }
+}
+
 /// 单账号覆盖配置；`disabled = true` 豁免 24h 封顶与组内轮休
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -189,8 +272,14 @@ pub struct AccountRestPolicy {
     pub cap_rest_min_minutes: u32,
     #[serde(default = "default_cap_rest_max_minutes")]
     pub cap_rest_max_minutes: u32,
+    #[serde(default = "default_burst_rest_min_minutes")]
+    pub burst_rest_min_minutes: u32,
+    #[serde(default = "default_burst_rest_max_minutes")]
+    pub burst_rest_max_minutes: u32,
     #[serde(default = "default_plan_caps_24h")]
     pub plan_caps_24h: BTreeMap<String, AccountRestPlanCap>,
+    #[serde(default = "default_plan_caps_1h")]
+    pub plan_caps_1h: BTreeMap<String, AccountRestBurstCap>,
     #[serde(default)]
     pub account_overrides: BTreeMap<String, AccountRestOverride>,
     #[serde(default)]
@@ -204,7 +293,10 @@ impl Default for AccountRestPolicy {
             effective_session_min_turns: default_effective_session_min_turns(),
             cap_rest_min_minutes: default_cap_rest_min_minutes(),
             cap_rest_max_minutes: default_cap_rest_max_minutes(),
+            burst_rest_min_minutes: default_burst_rest_min_minutes(),
+            burst_rest_max_minutes: default_burst_rest_max_minutes(),
             plan_caps_24h: default_plan_caps_24h(),
+            plan_caps_1h: default_plan_caps_1h(),
             account_overrides: BTreeMap::new(),
             rotational_rest: RotationalRestPolicy::default(),
         }
@@ -222,6 +314,12 @@ impl AccountRestPolicy {
         {
             return Err("account_rest_policy.cap_rest_minutes");
         }
+        if !(15..=720).contains(&self.burst_rest_min_minutes)
+            || !(15..=720).contains(&self.burst_rest_max_minutes)
+            || self.burst_rest_min_minutes > self.burst_rest_max_minutes
+        {
+            return Err("account_rest_policy.burst_rest_minutes");
+        }
         if self.plan_caps_24h.len() > MAX_PLAN_CAPS {
             return Err("account_rest_policy.plan_caps_24h");
         }
@@ -234,6 +332,20 @@ impl AccountRestPolicy {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             {
                 return Err("account_rest_policy.plan_caps_24h");
+            }
+        }
+        if self.plan_caps_1h.len() > MAX_PLAN_CAPS {
+            return Err("account_rest_policy.plan_caps_1h");
+        }
+        for plan_key in self.plan_caps_1h.keys() {
+            let trimmed = plan_key.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err("account_rest_policy.plan_caps_1h");
             }
         }
         if self.account_overrides.len() > MAX_ACCOUNT_OVERRIDES {
@@ -308,6 +420,28 @@ impl AccountRestPolicy {
         (!cap.is_unlimited()).then_some(cap)
     }
 
+    /// 计算单个账号生效的 1h 突发封顶策略；返回 `None` 表示该账号被豁免或未配置
+    #[must_use]
+    pub fn effective_burst_cap_for(
+        &self,
+        account_id: &str,
+        plan_type: Option<&str>,
+    ) -> Option<AccountRestBurstCap> {
+        if self.is_account_exempt(account_id) {
+            return None;
+        }
+        let cap = plan_type
+            .map(|p| p.trim().to_ascii_lowercase())
+            .and_then(|normalized| {
+                self.plan_caps_1h
+                    .iter()
+                    .find(|(k, _)| k.trim().to_ascii_lowercase() == normalized)
+                    .map(|(_, v)| *v)
+            })
+            .unwrap_or_default();
+        (!cap.is_unlimited()).then_some(cap)
+    }
+
     #[must_use]
     pub fn is_account_exempt(&self, account_id: &str) -> bool {
         self.account_overrides
@@ -316,7 +450,7 @@ impl AccountRestPolicy {
     }
 }
 
-/// 单账号持久化软休眠与 24h 统计快照
+/// 单账号持久化软休眠与 24h / 1h 统计快照
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRestState {
@@ -325,9 +459,15 @@ pub struct AccountRestState {
     pub rest_group_id: Option<String>,
     pub rest_started_at: Option<DateTime<Utc>>,
     pub last_rest_ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub manual_resume_grace_until: Option<DateTime<Utc>>,
     pub sessions_24h: u32,
     pub requests_24h: u32,
     pub usd_24h_micros: i64,
+    #[serde(default)]
+    pub requests_1h: u32,
+    #[serde(default)]
+    pub usd_1h_micros: i64,
 }
 
 impl AccountRestState {
@@ -340,6 +480,15 @@ impl AccountRestState {
     #[must_use]
     pub fn is_resting_at_utc(&self, now: DateTime<Utc>) -> bool {
         self.rest_until.is_some_and(|until| until > now)
+    }
+
+    #[must_use]
+    pub fn is_resting_past_grace(&self, now: SystemTime, grace: std::time::Duration) -> bool {
+        self.is_resting_at(now)
+            && self.rest_started_at.is_some_and(|started| {
+                now.duration_since(SystemTime::from(started))
+                    .is_ok_and(|elapsed| elapsed >= grace)
+            })
     }
 }
 
@@ -360,6 +509,18 @@ impl AccountRestSnapshot {
         self.states
             .get(id)
             .is_some_and(|state| state.is_resting_at(now))
+    }
+
+    #[must_use]
+    pub fn is_soft_resting_past_grace(
+        &self,
+        id: &ProviderAccountId,
+        now: SystemTime,
+        grace: std::time::Duration,
+    ) -> bool {
+        self.states
+            .get(id)
+            .is_some_and(|state| state.is_resting_past_grace(now, grace))
     }
 
     #[must_use]

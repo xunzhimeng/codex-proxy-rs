@@ -369,6 +369,8 @@ pub struct AccountRestStateView {
     pub sessions_24h: u32,
     pub requests_24h: u32,
     pub usd_24h: f64,
+    pub requests_1h: u32,
+    pub usd_1h: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
