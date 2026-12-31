@@ -522,7 +522,7 @@ impl<'a> AccountConstraints<'a> {
         Ok(())
     }
 
-    fn excluded_accounts(
+    fn pool_excluded_accounts(
         &self,
         candidates: &[AccountCandidate],
         session_exclusions: Option<&ProviderSessionExclusions>,
@@ -546,6 +546,15 @@ impl<'a> AccountConstraints<'a> {
         if let Some(state) = session_exclusions {
             excluded.extend(state.excluded_accounts().iter().cloned());
         }
+        excluded
+    }
+
+    fn excluded_accounts(
+        &self,
+        candidates: &[AccountCandidate],
+        session_exclusions: Option<&ProviderSessionExclusions>,
+    ) -> BTreeSet<ProviderAccountId> {
+        let mut excluded = self.pool_excluded_accounts(candidates, session_exclusions);
         // 原生续写归属和显式固定账号优先于会话偏好，不能把增量状态发送给其他账号
         if let Some(required) = self.pinned_account() {
             excluded.extend(
@@ -1182,6 +1191,9 @@ impl CodexCredentialSelector {
                 || !context.allows_shift(selected)
                 || !context.allows_soft_rest(selected))
         {
+            if let Some(key) = projection_key {
+                self.scheduling_projection.invalidate(key);
+            }
             return Ok(None);
         }
         Ok(Some((account, runtime)))
@@ -1382,9 +1394,29 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .and_then(|_| binding.as_ref().map(ProviderSessionBinding::account_id));
             let projection_started = std::time::Instant::now();
-            let only_account = pinned_account
-                .or(queued_account.as_ref())
-                .or(projected_account);
+            // 固定归属或排队目标处于软休眠且同范围内存在其他非休眠账号时，加载完整候选池以便客观评估池级兜底口径；
+            // 若同范围内已全员软休眠或目标未休眠，仍保持单号轻量查询
+            let needs_full_pool_for_soft_rest_fallback = !diagnostic
+                && pinned_account
+                    .or(queued_account.as_ref())
+                    .is_some_and(|id| {
+                        let now = SystemTime::now();
+                        request.attempt.account_scope().is_some_and(|scope| {
+                            scope.directory().is_soft_resting(id, now)
+                                && scope.allowed_account_ids().any(|peer| {
+                                    peer != id
+                                        && scope.account_provider(peer) == Some(&self.provider_kind)
+                                        && !scope.directory().is_soft_resting(peer, now)
+                                })
+                        })
+                    });
+            let only_account = if needs_full_pool_for_soft_rest_fallback {
+                None
+            } else {
+                pinned_account
+                    .or(queued_account.as_ref())
+                    .or(projected_account)
+            };
             let accounts = self
                 .load_candidate_accounts(
                     request.attempt,
@@ -1497,7 +1529,7 @@ impl CodexCredentialSelector {
                         }
                         // 非固定账号的损坏凭据不能阻断其余账号的传输资格检查
                         Err(CredentialRepositoryError::InvalidCredentialData(_))
-                            if pinned_account.is_none() =>
+                            if pinned_account != Some(account.id()) =>
                         {
                             continue;
                         }
@@ -1729,6 +1761,8 @@ impl CodexCredentialSelector {
             let session_exclusions = cyber_policy_scope
                 .as_ref()
                 .and_then(|scope| scope.state.as_ref());
+            let mut pool_excluded =
+                constraints.pool_excluded_accounts(&candidates, session_exclusions);
             let mut excluded = constraints.excluded_accounts(&candidates, session_exclusions);
             if !diagnostic
                 && pinned_account.is_none()
@@ -1782,6 +1816,7 @@ impl CodexCredentialSelector {
                                     == crate::credential::SIWC
                                 {
                                     excluded.insert(candidate.account.id().clone());
+                                    pool_excluded.insert(candidate.account.id().clone());
                                 }
                             }
                         }
@@ -1807,6 +1842,7 @@ impl CodexCredentialSelector {
                                 && (verified_owner_available || has_available_non_siwc)
                             {
                                 excluded.insert(candidate.account.id().clone());
+                                pool_excluded.insert(candidate.account.id().clone());
                             }
                         }
                     }
@@ -1938,11 +1974,11 @@ impl CodexCredentialSelector {
                         context.busy_accounts.insert(candidate.account.id().clone());
                     }
                 }
-                // 动态两阶段软轮休紧急兜底：范围内无任何非软轮休可用健康账号时，允许本请求借用软轮休账号而不改变全局状态；
-                // 放在 effective_limits 之前判定，确保兜底时并发上限与选号口径完全一致（不因软休眠折半）
-                if !diagnostic && pinned_account.is_none() {
-                    let has_eligible_without_fallback = candidates.iter().any(|candidate| {
-                        !context.excluded_accounts.contains(candidate.account.id())
+                // 动态两阶段软轮休紧急兜底：对全部非诊断请求统一按客观池状态判定，放在 effective_limits 之前确保
+                // 新会话、老绑定与原生续接在全池休眠或活跃号全部满载时同口径解除并发折半，不饿死老续接也不触发容量悬崖
+                if !diagnostic {
+                    let has_non_resting_with_capacity = candidates.iter().any(|candidate| {
+                        !pool_excluded.contains(candidate.account.id())
                             && context
                                 .account_scope
                                 .as_ref()
@@ -1953,24 +1989,28 @@ impl CodexCredentialSelector {
                                 .status
                                 == AccountStatus::Normal
                             && context.allows_shift(candidate)
-                            && context.allows_soft_rest(candidate)
+                            && !context.is_soft_resting(candidate)
+                            && !context.busy_accounts.contains(candidate.account.id())
+                            && context
+                                .concurrency_limit(candidate)
+                                .limit()
+                                .is_none_or(|limit| candidate.signals.in_flight < limit.get())
                     });
-                    if !has_eligible_without_fallback
-                        && candidates.iter().any(|candidate| {
-                            !context.excluded_accounts.contains(candidate.account.id())
-                                && context
-                                    .account_scope
-                                    .as_ref()
-                                    .is_none_or(|scope| scope.allows(candidate.account.id()))
-                                && candidate
-                                    .account
-                                    .status_projection(context.now, candidate.signals.cooldown)
-                                    .status
-                                    == AccountStatus::Normal
-                                && context.allows_shift(candidate)
-                                && context.is_soft_resting(candidate)
-                        })
-                    {
+                    let has_any_soft_resting_eligible = candidates.iter().any(|candidate| {
+                        !pool_excluded.contains(candidate.account.id())
+                            && context
+                                .account_scope
+                                .as_ref()
+                                .is_none_or(|scope| scope.allows(candidate.account.id()))
+                            && candidate
+                                .account
+                                .status_projection(context.now, candidate.signals.cooldown)
+                                .status
+                                == AccountStatus::Normal
+                            && context.allows_shift(candidate)
+                            && context.is_soft_resting(candidate)
+                    });
+                    if !has_non_resting_with_capacity && has_any_soft_resting_eligible {
                         context.allow_soft_rest_fallback = true;
                     }
                 }
@@ -2118,7 +2158,9 @@ impl CodexCredentialSelector {
                 };
                 let mut wait_candidates = AccountSelector.wait_candidates(&candidates, &context);
                 if let Some(queued) = queued_account.as_ref() {
-                    if waiting.can_try(queued) && selection.is_some() {
+                    if waiting.can_try(queued)
+                        && selection.is_some_and(|sel| sel.candidate().account.id() == queued)
+                    {
                         // 目标已有空位，恢复完整容量观测后再尝试准入
                         refresh_candidates = true;
                     } else if (follow_only && auth_failed.is_none())
@@ -2524,14 +2566,13 @@ impl CodexCredentialSelector {
                         claim_account == primary.account_id()
                             && primary.account_id() != account.id()
                     });
-                // 全组休眠紧急兜底借用软休眠账号时只借不绑，避免把新会话永久焊死在超标休眠号上；
-                // 软休眠主账号临时溢出分流时也不顺带续期原休眠号的会话绑定 TTL
+                // 全组休眠或活跃号满载紧急兜底借用软休眠账号时，仅纯新会话（binding.is_none()）只借不绑，
+                // 避免把新会话焊死在超标休眠号上，同时确保 UnavailableMigration 仍更新根绑定不触发 ContinuationOwnerChanged；
+                // 软休眠主账号临时溢出分流或 turn_state 续轮借用他号时也不顺带续期原休眠号的会话绑定 TTL
                 let fallback_borrowed_resting = context.allow_soft_rest_fallback
                     && context.is_soft_resting(selected)
-                    && binding
-                        .as_ref()
-                        .is_none_or(|primary| primary.account_id() != account.id());
-                let skip_soft_rest_ttl_renewal = temporary_overflow
+                    && binding.is_none();
+                let skip_soft_rest_ttl_renewal = (temporary_overflow || borrowed_for_turn_state)
                     && !claim_independent_child_binding
                     && bound_candidate.is_some_and(|primary| context.is_soft_resting(primary));
                 let claim = (!fallback_borrowed_resting && !skip_soft_rest_ttl_renewal)
@@ -2669,6 +2710,7 @@ impl CodexCredentialSelector {
                 self.record_account_dispatch(account.id(), Instant::now());
                 if !temporary_overflow
                     && !borrowed_for_turn_state
+                    && !fallback_borrowed_resting
                     && !selection_hint
                     && let (Some(key), Some(model_name)) = (binding_key, model.model())
                 {
@@ -2693,10 +2735,11 @@ impl CodexCredentialSelector {
                     affinity_telemetry,
                     admitted_session: admitted_session.filter(|_| !selection_hint).cloned(),
                     borrowed_image_account: image_primary_to_keep.is_some(),
-                    // 仅纯临时借用（未建立独立子绑定）抑制根会话 401 锁；
+                    // 仅纯临时借用（未建立独立子绑定）及全池兜底借用抑制根会话 401 锁；
                     // 首次建立独立 child_binding_key -> B 时，B 的 401 仍应保护 child_binding_key 而不触及根 A
-                    temporary_overflow_borrow: (temporary_overflow || borrowed_for_turn_state)
-                        && !claim_independent_child_binding,
+                    temporary_overflow_borrow: ((temporary_overflow || borrowed_for_turn_state)
+                        && !claim_independent_child_binding)
+                        || fallback_borrowed_resting,
                     admitted_auth_failure_generation,
                     capacity: capacity.map(AccountCapacitySnapshot::with_acquired_request),
                     _active_session_guard: active_session_guard,
@@ -3453,8 +3496,6 @@ use crate::credential::proxy_egress_key;
 
 const NEW_SESSION_BURST_IN_FLIGHT: u32 = 2;
 const NEW_SESSION_BURST_RECENT_REQUESTS: u64 = 10;
-/// 软休眠满 15 分钟后，纯缓存软粘性轮次（无原生续接 / turn_state / 文件直传依赖）优先排空分流到活跃健康号
-const SOFT_REST_CACHE_STICKY_GRACE: Duration = Duration::from_secs(15 * 60);
 
 fn new_session_spreading_allowed(
     context: &AccountSelectionContext,
@@ -3510,31 +3551,6 @@ fn select_equal_weight_alternate<'a>(
     }
     let alt = AccountSelector.select(candidates, &alt_context)?;
     within_smart_score_gap(primary, alt.candidate(), context).then_some(alt)
-}
-
-/// 软休眠满排空宽限期后，为纯缓存软粘性轮次选择活跃非休眠健康替代号（不限同权重，支持低权休眠号向高权健康主力排空）
-fn select_soft_rest_drain_alternate<'a>(
-    candidates: &'a [AccountCandidate],
-    context: &AccountSelectionContext,
-    primary: &AccountCandidate,
-    exclude_predicate: impl Fn(&AccountCandidate) -> bool,
-) -> Option<AccountSelection<'a>> {
-    let mut alt_context = context.clone();
-    alt_context.preferred_account = None;
-    alt_context.bound_session_account = None;
-    alt_context.verified_turn_state_owner = None;
-    alt_context.allow_soft_rest_fallback = false;
-    alt_context
-        .excluded_accounts
-        .insert(primary.account.id().clone());
-    for candidate in candidates {
-        if exclude_predicate(candidate) {
-            alt_context
-                .excluded_accounts
-                .insert(candidate.account.id().clone());
-        }
-    }
-    AccountSelector.select(candidates, &alt_context)
 }
 
 /// 新选号、不可用迁移（如 429/禁用/失效）及临时溢出时对共享出站代理做跨分组软性分散：
@@ -3775,14 +3791,11 @@ fn resolve_bound_overflow<'a>(
         && primary.signals.recent_requests >= NEW_SESSION_BURST_RECENT_REQUESTS;
     let primary_recent = primary.signals.recent_requests.max(model_switch_recent);
     let model_switch_burst = model_mismatch && primary_recent >= NEW_SESSION_BURST_RECENT_REQUESTS;
-    let soft_rest_past_grace =
-        !follow_only && context.is_soft_resting_past_grace(primary, SOFT_REST_CACHE_STICKY_GRACE);
     let hit_collides = hit_selection.is_some()
         && (concurrent_collision
             || cold_capped.contains(primary_id)
             || auto_burst
-            || model_switch_burst
-            || soft_rest_past_grace);
+            || model_switch_burst);
     let capacity_overflow = bound_capacity_blocked
         && selection.is_none_or(|sel| {
             sel.preferred()
@@ -3794,24 +3807,6 @@ fn resolve_bound_overflow<'a>(
     }
     if using_projection {
         return CollisionOverflow::NeedFullPool;
-    }
-    // 软休眠满 15m 后，纯缓存软粘性轮次（无原生续接 / turn_state / 文件直传依赖）优先分流到活跃非休眠健康号；
-    // 走 TemporaryOverflow 语义（不覆盖根绑定、自动触发跨号 ID 剥离），无活跃健康替代时回退原号保可用
-    if soft_rest_past_grace
-        && let Some(alt) =
-            select_soft_rest_drain_alternate(candidates, context, primary, |candidate| {
-                cold_capped.contains(candidate.account.id())
-                    || cold_ramping.contains(candidate.account.id())
-                    || is_bursting_candidate(candidate)
-            })
-            .or_else(|| {
-                select_soft_rest_drain_alternate(candidates, context, primary, |candidate| {
-                    cold_capped.contains(candidate.account.id())
-                })
-            })
-            .or_else(|| select_soft_rest_drain_alternate(candidates, context, primary, |_| false))
-    {
-        return CollisionOverflow::Resolved(Some(alt), SelectionReason::TemporaryOverflow);
     }
     // Preferred 模式在主账号容量/租约 Busy 受阻时沿用内置权重优先级（不强制同权重覆盖高权重后备），
     // 同时保持 TemporaryOverflow 语义不覆盖主绑定

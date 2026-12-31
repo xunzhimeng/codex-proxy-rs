@@ -8897,7 +8897,205 @@ async fn turn_state_preferred_bypasses_warm_scheduling_projection_for_newly_avai
 }
 
 #[tokio::test]
-async fn soft_rest_drains_stateless_after_grace_keeps_native_and_skips_fallback_claim() {
+async fn soft_rest_root_preserves_verified_turn_state_owner_and_outbound_header() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountRestSnapshot, AccountRestState,
+        AccountSelectionPolicy, RotationStrategy,
+    };
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_srts_a", "acct_srts_b"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_srts_a").unwrap();
+    let b = ProviderAccountId::new("acct_srts_b").unwrap();
+    let now = SystemTime::now();
+
+    let mut rest_map = BTreeMap::new();
+    rest_map.insert(
+        a.clone(),
+        AccountRestState {
+            rest_started_at: Some((now - Duration::from_secs(20 * 60)).into()),
+            rest_until: Some((now + Duration::from_secs(3600)).into()),
+            rest_reason: Some("cap_24h_requests".to_owned()),
+            ..Default::default()
+        },
+    );
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(
+            RuntimeAccountDirectory::new(
+                [a.clone(), b.clone()]
+                    .into_iter()
+                    .map(|id| {
+                        (
+                            id,
+                            RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                        )
+                    })
+                    .collect(),
+            )
+            .with_rest_states(AccountRestSnapshot::new(rest_map)),
+        ),
+        ClientRoutingScope::all_accounts(),
+    ));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "ts-sr-b")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_srts_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_srts_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_srts_2\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_srts_2\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let root_key = test_root_affinity_key("sess-sr-ts", "key_contract");
+    affinity
+        .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    // 软休眠根 A 并发折半（4 -> 2）满载时触发临时溢出到活跃健康号 B
+    leases
+        .signals
+        .lock()
+        .unwrap()
+        .insert(a.clone(), make_signals(2, 0, None));
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+
+    let make_ctx = |req_id: &str| {
+        AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_contract").unwrap(),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(5),
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                .with_account_affinity(AccountAffinity::Strict),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(scope.clone()),
+            None,
+            CancellationToken::new(),
+        )
+    };
+    let make_turn = |turn_state: Option<&str>| {
+        let mut ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!("sess-sr-ts")),
+            ("thread_id".to_owned(), json!("sess-sr-ts")),
+        ]);
+        if let Some(ts) = turn_state {
+            ctx.insert("turn_state".to_owned(), json!(ts));
+            ctx.insert(
+                "opaque_request_headers".to_owned(),
+                json!([["x-codex-turn-state", STANDARD.encode(ts)]]),
+            );
+        }
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": "sess-sr-ts",
+                            "thread_id": "sess-sr-ts"
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // Turn 1: 根 A 软休眠且满载（2/2）-> 溢出到 B 并返回 x-codex-turn-state: ts-sr-b
+    let mut r1 = provider
+        .clone()
+        .execute(make_turn(None), make_ctx("req_srts_1"))
+        .await
+        .unwrap();
+    assert_eq!(r1.metadata().provider_account_id(), &b);
+    while let Some(ev) = r1.next().await {
+        ev.expect("turn 1 ok");
+    }
+
+    // Turn 2: A 仍有空槽但仍处于软休眠；携带 B 签发的 ts-sr-b 时必须继续锁在 B 且保留出站 x-codex-turn-state
+    leases.signals.lock().unwrap().clear();
+    let mut r2 = provider
+        .clone()
+        .execute(make_turn(Some("ts-sr-b")), make_ctx("req_srts_2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.metadata().provider_account_id(),
+        &b,
+        "soft-resting root A must not override verified turn_state owner B"
+    );
+    while let Some(ev) = r2.next().await {
+        ev.expect("turn 2 ok");
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("x-codex-turn-state")
+            .and_then(|v| v.to_str().ok()),
+        Some("ts-sr-b"),
+        "outbound x-codex-turn-state must be preserved without account_switch"
+    );
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &root_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&a),
+        "root session binding should remain on A during turn_state borrow"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn soft_rest_keeps_bound_root_skips_new_session_fallback_claim_and_updates_migration_binding()
+{
     use gateway_core::account::{
         AccountAffinity, AccountConcurrencyLimit, AccountRestSnapshot, AccountRestState,
         AccountSelectionPolicy, RotationStrategy,
@@ -8964,16 +9162,27 @@ async fn soft_rest_drains_stateless_after_grace_keeps_native_and_skips_fallback_
                     "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_sr_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
                 )),
         )
-        .expect(2)
+        .expect(4)
         .mount(&server)
         .await;
 
     let affinity = Arc::new(MemorySessionAffinity::default());
-    let root_key = test_root_affinity_key("sess-sr-drain", "key_contract");
+    let root_key = test_root_affinity_key("sess-sr-keep", "key_contract");
     affinity
         .bind(&provider_kind, &root_key, &a, Duration::from_secs(3600))
         .await
         .unwrap();
+    let migration_key = test_root_affinity_key("sess-sr-mig", "key_contract");
+    affinity
+        .bind(
+            &provider_kind,
+            &migration_key,
+            &a,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+
     let leases = Arc::new(TestLeaseCoordinator::default());
     let provider = provider_with_affinity_and_base_url_and_leases(
         &store,
@@ -8982,21 +9191,27 @@ async fn soft_rest_drains_stateless_after_grace_keeps_native_and_skips_fallback_
         leases,
     );
 
-    let make_ctx = |req_id: &str, scope: Arc<FrozenAccountScope>| {
-        AttemptContext::new(
-            RequestAttemptContext::new(
-                ModelRequestId::new(req_id).unwrap(),
-                ClientApiKeyId::new("key_contract").unwrap(),
-            ),
-            NonZeroU32::new(1).unwrap(),
-            SystemTime::now() + Duration::from_secs(5),
-            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
-                .with_account_affinity(AccountAffinity::Strict),
-            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
-            None,
-            CancellationToken::new(),
-        )
-    };
+    let make_ctx =
+        |req_id: &str, scope: Arc<FrozenAccountScope>, cont: Option<ContinuationBinding>| {
+            let ctx = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(req_id).unwrap(),
+                    ClientApiKeyId::new("key_contract").unwrap(),
+                ),
+                NonZeroU32::new(1).unwrap(),
+                SystemTime::now() + Duration::from_secs(5),
+                AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                    .with_account_affinity(AccountAffinity::Strict),
+                AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+                cont.clone(),
+                CancellationToken::new(),
+            );
+            if cont.is_some() {
+                ctx.with_continuation_attempt(ContinuationAttempt::Native)
+            } else {
+                ctx
+            }
+        };
     let make_stateless = |session_id: &str| {
         let ctx = Map::from_iter([
             ("use_websocket".to_owned(), json!(false)),
@@ -9026,37 +9241,30 @@ async fn soft_rest_drains_stateless_after_grace_keeps_native_and_skips_fallback_
         )
     };
 
-    // 1. 软休眠已满 20m (>15m) 的低权根账号 A，纯无状态缓存粘性轮次优先排空到活跃健康号 B，
-    //    且保持 TemporaryOverflow 语义：根绑定仍为 A（不破坏并发原生续接校验）
+    // 1. 已移除 15m soft_rest_past_grace 排空：软休眠 20m 且有空余折半并发槽的根 A 继续服务原绑定会话
     let mut r1 = provider
         .clone()
         .execute(
-            make_stateless("sess-sr-drain"),
-            make_ctx("req_sr_drain_1", make_scope(false)),
+            make_stateless("sess-sr-keep"),
+            make_ctx("req_sr_keep_1", make_scope(false), None),
         )
         .await
         .unwrap();
     assert_eq!(
         r1.metadata().provider_account_id(),
-        &b,
-        "stateless bound turn on account soft-resting past 15m should drain to active peer B"
+        &a,
+        "bound session on soft-resting healthy root A should stay on A without 15m drain"
     );
     while let Some(ev) = r1.next().await {
-        ev.expect("drain ok");
+        ev.expect("keep ok");
     }
-    let root_binding_after = affinity.load(&provider_kind, &root_key).await.unwrap();
-    assert_eq!(
-        root_binding_after.as_ref(),
-        Some(&a),
-        "soft-rest drain must preserve root binding A without overwriting it"
-    );
 
-    // 2. 全组软休眠紧急兜底：新会话借用软休眠账号正常放行，但只借不绑（不落长 TTL 根绑定）
+    // 2. 全池软休眠下纯新会话（binding.is_none()）借号成功且不落长 TTL 根绑定
     let mut r2 = provider
         .clone()
         .execute(
             make_stateless("sess-sr-fallback"),
-            make_ctx("req_sr_fallback_1", make_scope(true)),
+            make_ctx("req_sr_fallback_1", make_scope(true), None),
         )
         .await
         .unwrap();
@@ -9067,7 +9275,279 @@ async fn soft_rest_drains_stateless_after_grace_keeps_native_and_skips_fallback_
     let fallback_binding = affinity.load(&provider_kind, &fallback_key).await.unwrap();
     assert!(
         fallback_binding.is_none(),
-        "emergency soft-rest fallback must not persist a long session binding on a resting account"
+        "emergency soft-rest fallback must not persist a long session binding for new sessions"
+    );
+
+    // 3. UnavailableMigration（原绑定号 A 停用，剩余号 B 软休眠）：借用 B 后必须更新根绑定为 B，
+    //    第 2 轮携带 previous_response_id 正常续接在 B，绝不报 ContinuationOwnerChanged
+    store.set_enabled(&a, false).await.unwrap();
+    let both_resting_scope = make_scope(true);
+    let mut r3 = provider
+        .clone()
+        .execute(
+            make_stateless("sess-sr-mig"),
+            make_ctx("req_sr_mig_1", both_resting_scope.clone(), None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.metadata().provider_account_id(), &b);
+    while let Some(ev) = r3.next().await {
+        ev.expect("mig turn 1 ok");
+    }
+    assert_eq!(
+        affinity
+            .load(&provider_kind, &migration_key)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&b),
+        "UnavailableMigration onto a soft-resting fallback account must update root binding to B"
+    );
+
+    let cont_pin = ContinuationBinding::Pinned(NativeContinuationPin::new(
+        PreviousResponseId::new("resp_sr_ok"),
+        PreviousResponseId::new("resp_sr_ok"),
+        ClientApiKeyId::new("key_contract").unwrap(),
+        provider_kind.clone(),
+        b.clone(),
+    ));
+    let mut r4 = provider
+        .clone()
+        .execute(
+            make_stateless("sess-sr-mig"),
+            make_ctx("req_sr_mig_2", both_resting_scope, Some(cont_pin)),
+        )
+        .await
+        .expect("turn 2 native continuation on migrated soft-resting B must not fail with ContinuationOwnerChanged");
+    assert_eq!(r4.metadata().provider_account_id(), &b);
+    while let Some(ev) = r4.next().await {
+        ev.expect("mig turn 2 ok");
+    }
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn soft_rest_fallback_unifies_concurrency_across_bound_native_and_saturated_active_pool() {
+    use gateway_core::account::{
+        AccountAffinity, AccountConcurrencyLimit, AccountRestSnapshot, AccountRestState,
+        AccountSelectionPolicy, RotationStrategy,
+    };
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_srf_a", "acct_srf_b"] {
+        create_account(&store, id).await;
+        store.set_scheduling(id, AccountConcurrencyLimit::new(4), AccountWeight::DEFAULT);
+    }
+
+    let provider_kind = ProviderKind::new("openai").unwrap();
+    let a = ProviderAccountId::new("acct_srf_a").unwrap();
+    let b = ProviderAccountId::new("acct_srf_b").unwrap();
+    let now = SystemTime::now();
+
+    let make_scope = |b_resting: bool| {
+        let mut rest_map = BTreeMap::new();
+        let resting_state = AccountRestState {
+            rest_started_at: Some((now - Duration::from_secs(10 * 60)).into()),
+            rest_until: Some((now + Duration::from_secs(3600)).into()),
+            rest_reason: Some("cap_24h_requests".to_owned()),
+            ..Default::default()
+        };
+        rest_map.insert(a.clone(), resting_state.clone());
+        if b_resting {
+            rest_map.insert(b.clone(), resting_state);
+        }
+        Arc::new(FrozenAccountScope::new(
+            Arc::new(
+                RuntimeAccountDirectory::new(
+                    [a.clone(), b.clone()]
+                        .into_iter()
+                        .map(|id| {
+                            (
+                                id,
+                                RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                            )
+                        })
+                        .collect(),
+                )
+                .with_rest_states(AccountRestSnapshot::new(rest_map)),
+            ),
+            ClientRoutingScope::all_accounts(),
+        ))
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_srf_ok\",\"model\":\"gpt-5.4\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_srf_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                )),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let bound_key = test_root_affinity_key("sess-srf-bound", "key_contract");
+    affinity
+        .bind(&provider_kind, &bound_key, &a, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+
+    let make_ctx =
+        |req_id: &str, scope: Arc<FrozenAccountScope>, cont: Option<ContinuationBinding>| {
+            let ctx = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(req_id).unwrap(),
+                    ClientApiKeyId::new("key_contract").unwrap(),
+                ),
+                NonZeroU32::new(1).unwrap(),
+                SystemTime::now() + Duration::from_secs(5),
+                AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(4).unwrap())
+                    .with_account_affinity(AccountAffinity::Strict)
+                    .with_queue(ConcurrencyQueuePolicy {
+                        max_waiting: 0,
+                        timeout: Duration::from_millis(50),
+                    }),
+                AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+                cont.clone(),
+                CancellationToken::new(),
+            );
+            if cont.is_some() {
+                ctx.with_continuation_attempt(ContinuationAttempt::Native)
+            } else {
+                ctx
+            }
+        };
+    let make_req = |session_id: &str| {
+        let ctx = Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("session_id".to_owned(), json!(session_id)),
+            ("thread_id".to_owned(), json!(session_id)),
+        ]);
+        planned_request(
+            "openai",
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    json!({
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "client_metadata": {
+                            "session_id": session_id,
+                            "thread_id": session_id
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap()
+                .with_context(ctx),
+            )),
+        )
+    };
+
+    // 1. 全池软休眠且 A、B 均已达折半并发（2/4）：
+    //    老绑定会话与原生续接（pinned_account）均与新会话同口径解除折半（按满并发 4 放行，不被饿死）
+    {
+        let mut sigs = leases.signals.lock().unwrap();
+        sigs.insert(a.clone(), make_signals(2, 0, None));
+        sigs.insert(b.clone(), make_signals(2, 0, None));
+    }
+    let all_resting = make_scope(true);
+    let mut r_bound = provider
+        .clone()
+        .execute(
+            make_req("sess-srf-bound"),
+            make_ctx("req_srf_bound", all_resting.clone(), None),
+        )
+        .await
+        .expect("bound session must not be halved when entire pool is soft-resting");
+    assert_eq!(r_bound.metadata().provider_account_id(), &a);
+    while let Some(ev) = r_bound.next().await {
+        ev.expect("bound ok");
+    }
+
+    let pin_a = ContinuationBinding::Pinned(NativeContinuationPin::new(
+        PreviousResponseId::new("resp_srf_prev"),
+        PreviousResponseId::new("resp_srf_prev"),
+        ClientApiKeyId::new("key_contract").unwrap(),
+        provider_kind.clone(),
+        a.clone(),
+    ));
+    let mut r_native = provider
+        .clone()
+        .execute(
+            make_req("sess-srf-bound"),
+            make_ctx("req_srf_native_all_rest", all_resting, Some(pin_a.clone())),
+        )
+        .await
+        .expect("native continuation must not be halved when entire pool is soft-resting");
+    assert_eq!(r_native.metadata().provider_account_id(), &a);
+    while let Some(ev) = r_native.next().await {
+        ev.expect("native ok");
+    }
+
+    // 2. 对照：当活跃号 B 有空余容量（0/4）时，软休眠 A 上的原生续接仍按折半并发 2 限流
+    {
+        let mut sigs = leases.signals.lock().unwrap();
+        sigs.clear();
+        sigs.insert(a.clone(), make_signals(2, 0, None));
+    }
+    let one_active = make_scope(false);
+    let native_halved_err = provider
+        .clone()
+        .execute(
+            make_req("sess-srf-bound"),
+            make_ctx("req_srf_native_halved", one_active.clone(), Some(pin_a)),
+        )
+        .await
+        .err()
+        .expect("native continuation on soft-resting A must stay halved when active peer B has capacity");
+    assert_eq!(
+        native_halved_err.kind(),
+        ProviderErrorKind::AccountCapacityUnavailable
+    );
+
+    // 3. 容量悬崖：1 满载活跃号 B（4/4）+ 1 空闲休眠号 A（0/4）-> 纯新会话可借用空闲休眠号 A 且不落长绑定
+    {
+        let mut sigs = leases.signals.lock().unwrap();
+        sigs.clear();
+        sigs.insert(b.clone(), make_signals(4, 0, None));
+    }
+    let mut r_cliff = provider
+        .clone()
+        .execute(
+            make_req("sess-srf-cliff"),
+            make_ctx("req_srf_cliff", one_active, None),
+        )
+        .await
+        .expect("new session should borrow idle soft-resting A when active peer B is saturated");
+    assert_eq!(r_cliff.metadata().provider_account_id(), &a);
+    while let Some(ev) = r_cliff.next().await {
+        ev.expect("cliff ok");
+    }
+    let cliff_key = test_root_affinity_key("sess-srf-cliff", "key_contract");
+    assert!(
+        affinity
+            .load(&provider_kind, &cliff_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "borrowing idle soft-resting A under active saturation must not persist a long binding"
     );
 
     server.verify().await;

@@ -340,46 +340,63 @@ async fn manually_resumed_account_respects_manual_grace_but_plain_last_rest_end_
 }
 
 #[tokio::test]
-async fn cap_24h_hysteresis_extends_above_85_percent_and_wakes_below() {
+async fn cap_24h_hysteresis_uses_92_percent_and_enforces_5h_max_with_breathing_grace() {
     let now = Utc::now();
     let mut policy = AccountRestPolicy {
         enabled: true,
         ..Default::default()
     };
     policy.rotational_rest.enabled = false;
-    let started = now - Duration::minutes(180);
+    let started_under_max = now - Duration::minutes(180);
+    let started_at_max = now - Duration::minutes(300);
 
-    // 90% of 4500 (4050) -> 到期不解锁，直接续期并保留原 rest_started_at
+    // 94% of 4500 (4230) 且未满 5h -> 到期不解锁，直接续期并保留原 rest_started_at
     let mut still_high = make_row(
         "acct_00000000000000000000000000000001",
         "self_serve_business_prolite",
         &["grp_00000000000000000000000000000001"],
         40,
-        4050,
+        4230,
         800,
         10,
         200,
     );
-    still_high.current_state.rest_started_at = Some(started);
+    still_high.current_state.rest_started_at = Some(started_under_max);
     still_high.current_state.rest_until = Some(now - Duration::minutes(1));
     still_high.current_state.rest_reason = Some(REST_REASON_CAP_24H_REQUESTS.to_owned());
 
-    // 80% of 4500 (3600) -> 已回落至 85% 以下，正常解锁唤醒
-    let mut cooled_down = make_row(
+    // 88% of 4500 (3960, 介于 85% 与 92% 之间) -> 24h 回滞为 92%，应正常解锁唤醒且不给呼吸窗
+    let mut cooled_below_92 = make_row(
         "acct_00000000000000000000000000000002",
         "self_serve_business_prolite",
         &["grp_00000000000000000000000000000001"],
         40,
-        3600,
+        3960,
         800,
         10,
         200,
     );
-    cooled_down.current_state.rest_started_at = Some(started);
-    cooled_down.current_state.rest_until = Some(now - Duration::minutes(1));
-    cooled_down.current_state.rest_reason = Some(REST_REASON_CAP_24H_REQUESTS.to_owned());
+    cooled_below_92.current_state.rest_started_at = Some(started_under_max);
+    cooled_below_92.current_state.rest_until = Some(now - Duration::minutes(1));
+    cooled_below_92.current_state.rest_reason = Some(REST_REASON_CAP_24H_REQUESTS.to_owned());
 
-    let (services, store) = build_rest_harness(vec![still_high, cooled_down], policy).await;
+    // 105% of 4500 (4725) 但连续休眠已满 5h (300m) -> 强行解锁并给 45m 呼吸窗防止 60s 巡检立刻反按回去
+    let mut reached_5h_cap = make_row(
+        "acct_00000000000000000000000000000003",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        40,
+        4725,
+        800,
+        10,
+        200,
+    );
+    reached_5h_cap.current_state.rest_started_at = Some(started_at_max);
+    reached_5h_cap.current_state.rest_until = Some(now - Duration::minutes(1));
+    reached_5h_cap.current_state.rest_reason = Some(REST_REASON_CAP_24H_REQUESTS.to_owned());
+
+    let (services, store) =
+        build_rest_harness(vec![still_high, cooled_below_92, reached_5h_cap], policy).await;
     services
         .accounts()
         .reconcile_account_rest_policy(now)
@@ -392,8 +409,9 @@ async fn cap_24h_hysteresis_extends_above_85_percent_and_wakes_below() {
         .iter()
         .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000001")
         .unwrap();
+    assert!(acct1.transition_changed);
     assert!(acct1.state.is_resting_at_utc(now));
-    assert_eq!(acct1.state.rest_started_at, Some(started));
+    assert_eq!(acct1.state.rest_started_at, Some(started_under_max));
     assert_eq!(
         acct1.state.rest_reason.as_deref(),
         Some(REST_REASON_CAP_24H_REQUESTS)
@@ -404,13 +422,26 @@ async fn cap_24h_hysteresis_extends_above_85_percent_and_wakes_below() {
         .iter()
         .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000002")
         .unwrap();
+    assert!(acct2.transition_changed);
     assert!(!acct2.state.is_resting_at_utc(now));
     assert_eq!(acct2.state.last_rest_ended_at, Some(now));
     assert!(acct2.state.manual_resume_grace_until.is_none());
+
+    let acct3 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000003")
+        .unwrap();
+    assert!(acct3.transition_changed);
+    assert!(!acct3.state.is_resting_at_utc(now));
+    assert_eq!(acct3.state.last_rest_ended_at, Some(now));
+    assert_eq!(
+        acct3.state.manual_resume_grace_until,
+        Some(now + Duration::minutes(45))
+    );
 }
 
 #[tokio::test]
-async fn cap_1h_burst_triggers_and_hysteresis_extends_or_escalates() {
+async fn cap_1h_burst_triggers_and_hysteresis_extends_escalates_or_caps_at_2h() {
     let now = Utc::now();
     let mut policy = AccountRestPolicy {
         enabled: true,
@@ -443,8 +474,8 @@ async fn cap_1h_burst_triggers_and_hysteresis_extends_or_escalates() {
     usd_burst.requests_1h = 200;
     usd_burst.usd_1h_micros = 380 * 1_000_000;
 
-    // 1h 休眠到期时 24h 已超标 -> 直接升级为 cap_24h_requests
-    let started = now - Duration::minutes(60);
+    // 1h 休眠到期且已满 2h，但 24h 已超标 -> 仍必须升级为 cap_24h_requests
+    let started_over_2h = now - Duration::minutes(130);
     let mut escalate = make_row(
         "acct_00000000000000000000000000000003",
         "self_serve_business_prolite",
@@ -456,11 +487,49 @@ async fn cap_1h_burst_triggers_and_hysteresis_extends_or_escalates() {
         400,
     );
     escalate.requests_1h = 100;
-    escalate.current_state.rest_started_at = Some(started);
+    escalate.current_state.rest_started_at = Some(started_over_2h);
     escalate.current_state.rest_until = Some(now - Duration::minutes(1));
     escalate.current_state.rest_reason = Some(REST_REASON_CAP_1H_REQUESTS.to_owned());
 
-    let (services, store) = build_rest_harness(vec![req_burst, usd_burst, escalate], policy).await;
+    // 1h 休眠到期未满 2h 且仍在 85% 以上 (740 / 850 = 87%) -> 续期 cap_1h_requests
+    let started_1h = now - Duration::minutes(60);
+    let mut extend_1h = make_row(
+        "acct_00000000000000000000000000000004",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        20,
+        1200,
+        400,
+        10,
+        400,
+    );
+    extend_1h.requests_1h = 740;
+    extend_1h.current_state.rest_started_at = Some(started_1h);
+    extend_1h.current_state.rest_until = Some(now - Duration::minutes(1));
+    extend_1h.current_state.rest_reason = Some(REST_REASON_CAP_1H_REQUESTS.to_owned());
+
+    // 1h 休眠到期且已满 2h (120m)，24h 未超标，即便 1h 仍超标 -> 强行解锁并给 45m 呼吸窗
+    let started_2h = now - Duration::minutes(120);
+    let mut reached_2h_cap = make_row(
+        "acct_00000000000000000000000000000005",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        20,
+        1200,
+        400,
+        10,
+        400,
+    );
+    reached_2h_cap.requests_1h = 900;
+    reached_2h_cap.current_state.rest_started_at = Some(started_2h);
+    reached_2h_cap.current_state.rest_until = Some(now - Duration::minutes(1));
+    reached_2h_cap.current_state.rest_reason = Some(REST_REASON_CAP_1H_REQUESTS.to_owned());
+
+    let (services, store) = build_rest_harness(
+        vec![req_burst, usd_burst, escalate, extend_1h, reached_2h_cap],
+        policy,
+    )
+    .await;
     services
         .accounts()
         .reconcile_account_rest_policy(now)
@@ -493,15 +562,37 @@ async fn cap_1h_burst_triggers_and_hysteresis_extends_or_escalates() {
         .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000003")
         .unwrap();
     assert!(a3.state.is_resting_at_utc(now));
-    assert_eq!(a3.state.rest_started_at, Some(started));
+    assert_eq!(a3.state.rest_started_at, Some(started_over_2h));
     assert_eq!(
         a3.state.rest_reason.as_deref(),
         Some(REST_REASON_CAP_24H_REQUESTS)
     );
+
+    let a4 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000004")
+        .unwrap();
+    assert!(a4.state.is_resting_at_utc(now));
+    assert_eq!(a4.state.rest_started_at, Some(started_1h));
+    assert_eq!(
+        a4.state.rest_reason.as_deref(),
+        Some(REST_REASON_CAP_1H_REQUESTS)
+    );
+
+    let a5 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000005")
+        .unwrap();
+    assert!(!a5.state.is_resting_at_utc(now));
+    assert_eq!(a5.state.last_rest_ended_at, Some(now));
+    assert_eq!(
+        a5.state.manual_resume_grace_until,
+        Some(now + Duration::minutes(45))
+    );
 }
 
 #[tokio::test]
-async fn cap_resting_accounts_do_not_starve_rotational_rest_above_min_active() {
+async fn cap_resting_accounts_count_toward_rotational_rest_quota() {
     let now = Utc::now();
     let mut policy = AccountRestPolicy {
         enabled: true,
@@ -511,8 +602,8 @@ async fn cap_resting_accounts_do_not_starve_rotational_rest_above_min_active() {
     policy.rotational_rest.max_resting_ratio_percent = 25;
     let grp = "grp_00000000000000000000000000000001";
 
-    // 6 个健康号：2 个已在 cap_24h_requests 休眠，4 个活跃（> min_active=3）；
-    // 旧逻辑会把 cap 休眠号计入 25% 名额导致剩余 4 个永远无轮休，新逻辑应挑出最重负载的 03 轮休并保留 3 个活跃
+    // 6 个健康号、maxRestingRatioPercent=25% -> max_resting = 1；
+    // 已有 2 个因 cap_24h_requests 休眠，cap + rotational 总休眠已超过 max_resting，禁止再叠加新轮休压垮活跃池
     let mut cap1 = make_row(
         "acct_00000000000000000000000000000001",
         "plus",
@@ -579,18 +670,34 @@ async fn cap_resting_accounts_do_not_starve_rotational_rest_above_min_active() {
         40,
     );
 
-    let (services, store) = build_rest_harness(
-        vec![cap1, cap2, active_heavy, active_2, active_3, active_4],
-        policy,
-    )
-    .await;
+    let rows = vec![cap1, cap2, active_heavy, active_2, active_3, active_4];
+    let (services, store) = build_rest_harness(rows.clone(), policy.clone()).await;
     services
         .accounts()
         .reconcile_account_rest_policy(now)
         .await
         .unwrap();
-    let updates = store.rest_updates.lock().unwrap();
-    let rot_resting: Vec<&str> = updates
+    {
+        let updates = store.rest_updates.lock().unwrap();
+        assert!(
+            !updates.iter().any(|u| {
+                u.state.is_resting_at_utc(now)
+                    && u.state.rest_reason.as_deref() == Some(REST_REASON_ROTATIONAL)
+            }),
+            "cap resting accounts must count toward max_resting quota"
+        );
+    }
+
+    // 放宽 maxRestingRatioPercent=50%（max_resting=3）时，已有 2 个 cap 休眠 -> 仅允许再轮休 1 个（保底 3 活跃）
+    policy.rotational_rest.max_resting_ratio_percent = 50;
+    let (services2, store2) = build_rest_harness(rows, policy).await;
+    services2
+        .accounts()
+        .reconcile_account_rest_policy(now)
+        .await
+        .unwrap();
+    let updates2 = store2.rest_updates.lock().unwrap();
+    let rot_resting2: Vec<&str> = updates2
         .iter()
         .filter(|u| {
             u.state.is_resting_at_utc(now)
@@ -598,5 +705,54 @@ async fn cap_resting_accounts_do_not_starve_rotational_rest_above_min_active() {
         })
         .map(|u| u.account_id.as_str())
         .collect();
-    assert_eq!(rot_resting, vec!["acct_00000000000000000000000000000003"]);
+    assert_eq!(rot_resting2, vec!["acct_00000000000000000000000000000003"]);
+}
+
+#[tokio::test]
+async fn stats_only_update_marks_transition_changed_false_and_grace_expiry_marks_true() {
+    let now = Utc::now();
+    let mut policy = AccountRestPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    policy.rotational_rest.enabled = false;
+
+    // 仅统计字段变化 -> transition_changed = false 且不推进 config_revision
+    let stats_only = make_row(
+        "acct_00000000000000000000000000000001",
+        "plus",
+        &[],
+        5,
+        120,
+        10,
+        2,
+        40,
+    );
+    let (services, store) = build_rest_harness(vec![stats_only.clone()], policy.clone()).await;
+    services
+        .accounts()
+        .reconcile_account_rest_policy(now)
+        .await
+        .unwrap();
+    assert!(!*store.rest_bumped.lock().unwrap());
+    {
+        let updates = store.rest_updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(!updates[0].transition_changed);
+    }
+
+    // 宽限期到期清空 manual_resume_grace_until -> transition_changed = true 并推进 revision
+    let mut grace_expired = stats_only;
+    grace_expired.current_state.manual_resume_grace_until = Some(now - Duration::minutes(1));
+    let (services2, store2) = build_rest_harness(vec![grace_expired], policy).await;
+    services2
+        .accounts()
+        .reconcile_account_rest_policy(now)
+        .await
+        .unwrap();
+    assert!(*store2.rest_bumped.lock().unwrap());
+    let updates2 = store2.rest_updates.lock().unwrap();
+    assert_eq!(updates2.len(), 1);
+    assert!(updates2[0].transition_changed);
+    assert!(updates2[0].state.manual_resume_grace_until.is_none());
 }

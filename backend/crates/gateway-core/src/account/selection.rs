@@ -780,20 +780,6 @@ impl AccountSelectionContext {
         })
     }
 
-    /// 账号是否已进入软休眠并超过指定排空宽限期（用于纯缓存软粘性轮次安全分流）
-    #[must_use]
-    pub fn is_soft_resting_past_grace(
-        &self,
-        candidate: &AccountCandidate,
-        grace: std::time::Duration,
-    ) -> bool {
-        self.account_scope.as_ref().is_some_and(|scope| {
-            scope
-                .directory()
-                .is_soft_resting_past_grace(candidate.account.id(), self.now, grace)
-        })
-    }
-
     /// 软轮休期间所有已有会话（显式会话绑定、续接归属或已验证 turn_state）均继续由原账号接客；仅拦截新会话
     #[must_use]
     pub fn allows_soft_rest(&self, candidate: &AccountCandidate) -> bool {
@@ -805,7 +791,8 @@ impl AccountSelectionContext {
             || self.verified_turn_state_owner.as_ref() == Some(id)
     }
 
-    /// 下班后选择沿用原账号，或原账号处于软轮休时，已有绑定优先于一般亲和与权重，健康和并发仍由共用资格判断约束
+    /// 下班后选择沿用原账号，或原账号处于软轮休时，已有绑定优先于一般亲和与权重，健康和并发仍由共用资格判断约束；
+    /// 若请求已明确携带另一健康在班账号的已验签 `turn_state` 归属，则软休眠根账号不得覆写该 `turn_state` 归属（下班 `Keep` 仍按排班保留）。
     pub fn prefer_retained_shift_owner(&mut self, candidates: &[AccountCandidate]) {
         if self.eligibility.bypasses_local_eligibility() {
             return;
@@ -818,12 +805,18 @@ impl AccountSelectionContext {
         let Some(id) = owner_id else {
             return;
         };
-        if let Some(candidate) = candidates.iter().find(|c| c.account.id() == &id)
-            && (self.off_shift_policy(candidate) == Some(super::duty::OffShiftSession::Keep)
-                || self.is_soft_resting(candidate))
-        {
-            self.preferred_account = Some(id);
-            self.preferred_account_overrides_weight = true;
+        let preserving_other_turn_state = self.preferred_account.is_some()
+            && self.preferred_account == self.verified_turn_state_owner
+            && self.preferred_account.as_ref() != Some(&id);
+        if let Some(candidate) = candidates.iter().find(|c| c.account.id() == &id) {
+            let retained_off_shift =
+                self.off_shift_policy(candidate) == Some(super::duty::OffShiftSession::Keep);
+            let retained_soft_rest =
+                !preserving_other_turn_state && self.is_soft_resting(candidate);
+            if retained_off_shift || retained_soft_rest {
+                self.preferred_account = Some(id);
+                self.preferred_account_overrides_weight = true;
+            }
         }
     }
 

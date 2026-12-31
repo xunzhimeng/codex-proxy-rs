@@ -414,6 +414,8 @@ pub struct AccountRestReconcileRow {
 pub struct AccountRestStateUpdate {
     pub account_id: gateway_core::account::ProviderAccountId,
     pub state: gateway_core::account::AccountRestState,
+    /// `true` 表示休眠控制列有状态切换；`false` 表示纯 60s 统计同步，存储层不得覆盖并发手动唤醒写入的控制列
+    pub transition_changed: bool,
 }
 
 /// 可丢失账号运行态的管理读端口；跨存储编排由 Admin application service 拥有

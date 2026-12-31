@@ -1324,7 +1324,7 @@ fn account_rest_default_policy_validates_and_resolves_plan_caps() {
 }
 
 #[test]
-fn soft_rest_halves_concurrency_limit_and_tracks_grace_elapsed() {
+fn soft_rest_halves_concurrency_limit() {
     use gateway_core::account::AccountConcurrency;
     use gateway_core::account::rest::{AccountRestSnapshot, AccountRestState};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1368,8 +1368,6 @@ fn soft_rest_halves_concurrency_limit_and_tracks_grace_elapsed() {
     assert_eq!(ctx.concurrency_limit(&cand_4), AccountConcurrency::new(2));
     assert_eq!(ctx.concurrency_limit(&cand_3), AccountConcurrency::new(1));
     assert_eq!(ctx.concurrency_limit(&cand_1), AccountConcurrency::new(1));
-    assert!(ctx.is_soft_resting_past_grace(&cand_4, Duration::from_secs(15 * 60)));
-    assert!(!ctx.is_soft_resting_past_grace(&cand_4, Duration::from_secs(25 * 60)));
 
     // 紧急兜底或诊断模式下保持原配置并发，不折半
     let mut fallback_ctx = ctx.clone();
@@ -1384,4 +1382,101 @@ fn soft_rest_halves_concurrency_limit_and_tracks_grace_elapsed() {
         diag_ctx.concurrency_limit(&cand_4),
         AccountConcurrency::new(4)
     );
+}
+
+#[test]
+fn prefer_retained_shift_owner_preserves_verified_turn_state_over_soft_resting_root() {
+    use gateway_core::account::duty::{AccountSchedules, OffShiftSession, SchedulePolicy};
+    use gateway_core::account::rest::{AccountRestSnapshot, AccountRestState};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let provider = ProviderKind::new("openai").unwrap();
+    let acct_a = ProviderAccountId::new("acct_a").unwrap();
+    let acct_b = ProviderAccountId::new("acct_b").unwrap();
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        acct_a.clone(),
+        RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+    );
+    accounts.insert(
+        acct_b.clone(),
+        RuntimeAccount::new(provider, BTreeSet::new()),
+    );
+    let mut rest_map = BTreeMap::new();
+    rest_map.insert(
+        acct_a.clone(),
+        AccountRestState {
+            rest_started_at: Some((now - Duration::from_secs(600)).into()),
+            rest_until: Some((now + Duration::from_secs(3600)).into()),
+            rest_reason: Some("cap_24h_requests".to_owned()),
+            ..Default::default()
+        },
+    );
+
+    let candidates = [
+        weighted_candidate("acct_a", 100, 0),
+        weighted_candidate("acct_b", 1, 0),
+    ];
+
+    // 1. A 仅因软休眠（在班）命中，请求已携带健康在班 B 的 verified_turn_state_owner -> 严禁用 A 覆写 preferred_account
+    let soft_rest_scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(
+            RuntimeAccountDirectory::new(accounts.clone())
+                .with_rest_states(AccountRestSnapshot::new(rest_map.clone())),
+        ),
+        ClientRoutingScope::AllAccounts,
+    ));
+    let mut ctx = context(RotationStrategy::Smart);
+    ctx.now = now;
+    ctx.account_scope = Some(soft_rest_scope.clone());
+    ctx.bound_session_account = Some(acct_a.clone());
+    ctx.verified_turn_state_owner = Some(acct_b.clone());
+    ctx.preferred_account = Some(acct_b.clone());
+    ctx.prefer_retained_shift_owner(&candidates);
+    assert_eq!(ctx.preferred_account, Some(acct_b.clone()));
+
+    // 2. 无 verified_turn_state_owner 或与 bound_session_account 一致时，软休眠根 A 仍保留优先
+    let mut same_owner_ctx = context(RotationStrategy::Smart);
+    same_owner_ctx.now = now;
+    same_owner_ctx.account_scope = Some(soft_rest_scope);
+    same_owner_ctx.bound_session_account = Some(acct_a.clone());
+    same_owner_ctx.verified_turn_state_owner = Some(acct_a.clone());
+    same_owner_ctx.preferred_account = Some(acct_a.clone());
+    same_owner_ctx.preferred_account_overrides_weight = false;
+    same_owner_ctx.prefer_retained_shift_owner(&candidates);
+    assert_eq!(same_owner_ctx.preferred_account, Some(acct_a.clone()));
+    assert!(same_owner_ctx.preferred_account_overrides_weight);
+
+    // 3. A 下班且 OffShiftSession::Keep（即便同时软休眠）-> 仍按排班契约覆写为 A
+    let mut schedules = AccountSchedules {
+        policy: SchedulePolicy {
+            enabled: true,
+            off_shift_session: OffShiftSession::Keep,
+            early_finish: false,
+            limit_percent: 80,
+        },
+        ..AccountSchedules::default()
+    };
+    schedules
+        .accounts
+        .insert(acct_a.as_str().to_owned(), vec![]);
+    let off_shift_scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(
+            RuntimeAccountDirectory::new(accounts)
+                .with_schedules(schedules)
+                .with_rest_states(AccountRestSnapshot::new(rest_map)),
+        ),
+        ClientRoutingScope::AllAccounts,
+    ));
+    let mut off_shift_ctx = context(RotationStrategy::Smart);
+    off_shift_ctx.now = now;
+    off_shift_ctx.account_scope = Some(off_shift_scope);
+    off_shift_ctx.bound_session_account = Some(acct_a.clone());
+    off_shift_ctx.verified_turn_state_owner = Some(acct_b.clone());
+    off_shift_ctx.preferred_account = Some(acct_b);
+    off_shift_ctx.prefer_retained_shift_owner(&candidates);
+    assert_eq!(off_shift_ctx.preferred_account, Some(acct_a));
+    assert!(off_shift_ctx.preferred_account_overrides_weight);
 }

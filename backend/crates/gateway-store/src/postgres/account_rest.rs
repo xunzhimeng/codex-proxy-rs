@@ -303,39 +303,8 @@ pub(crate) async fn apply_account_rest_updates_pg(
     if updates.is_empty() {
         return Ok(None);
     }
-    let account_ids: Vec<&str> = updates.iter().map(|u| u.account_id.as_str()).collect();
-    let rest_untils: Vec<Option<DateTime<Utc>>> =
-        updates.iter().map(|u| u.state.rest_until).collect();
-    let rest_reasons: Vec<Option<&str>> = updates
-        .iter()
-        .map(|u| u.state.rest_reason.as_deref())
-        .collect();
-    let rest_group_ids: Vec<Option<&str>> = updates
-        .iter()
-        .map(|u| u.state.rest_group_id.as_deref())
-        .collect();
-    let rest_started_ats: Vec<Option<DateTime<Utc>>> =
-        updates.iter().map(|u| u.state.rest_started_at).collect();
-    let last_rest_ended_ats: Vec<Option<DateTime<Utc>>> =
-        updates.iter().map(|u| u.state.last_rest_ended_at).collect();
-    let manual_resume_grace_untils: Vec<Option<DateTime<Utc>>> = updates
-        .iter()
-        .map(|u| u.state.manual_resume_grace_until)
-        .collect();
-    let sessions_24h: Vec<i32> = updates
-        .iter()
-        .map(|u| i32::try_from(u.state.sessions_24h).unwrap_or(i32::MAX))
-        .collect();
-    let requests_24h: Vec<i32> = updates
-        .iter()
-        .map(|u| i32::try_from(u.state.requests_24h).unwrap_or(i32::MAX))
-        .collect();
-    let usd_24h_micros: Vec<i64> = updates.iter().map(|u| u.state.usd_24h_micros).collect();
-    let requests_1h: Vec<i32> = updates
-        .iter()
-        .map(|u| i32::try_from(u.state.requests_1h).unwrap_or(i32::MAX))
-        .collect();
-    let usd_1h_micros: Vec<i64> = updates.iter().map(|u| u.state.usd_1h_micros).collect();
+    let (transition_updates, stats_only_updates): (Vec<_>, Vec<_>) =
+        updates.iter().partition(|u| u.transition_changed);
 
     let mut transaction = pool.begin().await.map_err(|source| {
         admin_store_error(
@@ -354,66 +323,184 @@ pub(crate) async fn apply_account_rest_updates_pg(
                 postgres_unavailable("lock runtime settings for account rest updates", source)
             })?;
         }
-        sqlx::query(
-            "insert into account_rest_states (
-                provider_account_id, rest_until, rest_reason, rest_group_id,
-                rest_started_at, last_rest_ended_at, manual_resume_grace_until,
-                sessions_24h, requests_24h, usd_24h_micros,
-                requests_1h, usd_1h_micros, updated_at
-             )
-             select t.account_id, t.rest_until, t.rest_reason, t.rest_group_id,
-                    t.rest_started_at, t.last_rest_ended_at, t.manual_resume_grace_until,
-                    t.sessions_24h, t.requests_24h, t.usd_24h_micros,
-                    t.requests_1h, t.usd_1h_micros, now()
-               from unnest(
-                    $1::text[],
-                    $2::timestamptz[],
-                    $3::text[],
-                    $4::text[],
-                    $5::timestamptz[],
-                    $6::timestamptz[],
-                    $7::timestamptz[],
-                    $8::int4[],
-                    $9::int4[],
-                    $10::int8[],
-                    $11::int4[],
-                    $12::int8[]
-               ) as t(
-                    account_id, rest_until, rest_reason, rest_group_id,
+        if !transition_updates.is_empty() {
+            let account_ids: Vec<&str> = transition_updates
+                .iter()
+                .map(|u| u.account_id.as_str())
+                .collect();
+            let rest_untils: Vec<Option<DateTime<Utc>>> = transition_updates
+                .iter()
+                .map(|u| u.state.rest_until)
+                .collect();
+            let rest_reasons: Vec<Option<&str>> = transition_updates
+                .iter()
+                .map(|u| u.state.rest_reason.as_deref())
+                .collect();
+            let rest_group_ids: Vec<Option<&str>> = transition_updates
+                .iter()
+                .map(|u| u.state.rest_group_id.as_deref())
+                .collect();
+            let rest_started_ats: Vec<Option<DateTime<Utc>>> = transition_updates
+                .iter()
+                .map(|u| u.state.rest_started_at)
+                .collect();
+            let last_rest_ended_ats: Vec<Option<DateTime<Utc>>> = transition_updates
+                .iter()
+                .map(|u| u.state.last_rest_ended_at)
+                .collect();
+            let manual_resume_grace_untils: Vec<Option<DateTime<Utc>>> = transition_updates
+                .iter()
+                .map(|u| u.state.manual_resume_grace_until)
+                .collect();
+            let sessions_24h: Vec<i32> = transition_updates
+                .iter()
+                .map(|u| i32::try_from(u.state.sessions_24h).unwrap_or(i32::MAX))
+                .collect();
+            let requests_24h: Vec<i32> = transition_updates
+                .iter()
+                .map(|u| i32::try_from(u.state.requests_24h).unwrap_or(i32::MAX))
+                .collect();
+            let usd_24h_micros: Vec<i64> = transition_updates
+                .iter()
+                .map(|u| u.state.usd_24h_micros)
+                .collect();
+            let requests_1h: Vec<i32> = transition_updates
+                .iter()
+                .map(|u| i32::try_from(u.state.requests_1h).unwrap_or(i32::MAX))
+                .collect();
+            let usd_1h_micros: Vec<i64> = transition_updates
+                .iter()
+                .map(|u| u.state.usd_1h_micros)
+                .collect();
+
+            sqlx::query(
+                "insert into account_rest_states (
+                    provider_account_id, rest_until, rest_reason, rest_group_id,
                     rest_started_at, last_rest_ended_at, manual_resume_grace_until,
                     sessions_24h, requests_24h, usd_24h_micros,
-                    requests_1h, usd_1h_micros
-               )
-               join provider_accounts a on a.id = t.account_id
-             on conflict (provider_account_id) do update
-                set rest_until = excluded.rest_until,
-                    rest_reason = excluded.rest_reason,
-                    rest_group_id = excluded.rest_group_id,
-                    rest_started_at = excluded.rest_started_at,
-                    last_rest_ended_at = excluded.last_rest_ended_at,
-                    manual_resume_grace_until = excluded.manual_resume_grace_until,
-                    sessions_24h = excluded.sessions_24h,
-                    requests_24h = excluded.requests_24h,
-                    usd_24h_micros = excluded.usd_24h_micros,
-                    requests_1h = excluded.requests_1h,
-                    usd_1h_micros = excluded.usd_1h_micros,
-                    updated_at = now()",
-        )
-        .bind(&account_ids)
-        .bind(&rest_untils)
-        .bind(&rest_reasons)
-        .bind(&rest_group_ids)
-        .bind(&rest_started_ats)
-        .bind(&last_rest_ended_ats)
-        .bind(&manual_resume_grace_untils)
-        .bind(&sessions_24h)
-        .bind(&requests_24h)
-        .bind(&usd_24h_micros)
-        .bind(&requests_1h)
-        .bind(&usd_1h_micros)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|source| postgres_unavailable("upsert account rest states", source))?;
+                    requests_1h, usd_1h_micros, updated_at
+                 )
+                 select t.account_id, t.rest_until, t.rest_reason, t.rest_group_id,
+                        t.rest_started_at, t.last_rest_ended_at, t.manual_resume_grace_until,
+                        t.sessions_24h, t.requests_24h, t.usd_24h_micros,
+                        t.requests_1h, t.usd_1h_micros, now()
+                   from unnest(
+                        $1::text[],
+                        $2::timestamptz[],
+                        $3::text[],
+                        $4::text[],
+                        $5::timestamptz[],
+                        $6::timestamptz[],
+                        $7::timestamptz[],
+                        $8::int4[],
+                        $9::int4[],
+                        $10::int8[],
+                        $11::int4[],
+                        $12::int8[]
+                   ) as t(
+                        account_id, rest_until, rest_reason, rest_group_id,
+                        rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                        sessions_24h, requests_24h, usd_24h_micros,
+                        requests_1h, usd_1h_micros
+                   )
+                   join provider_accounts a on a.id = t.account_id
+                 on conflict (provider_account_id) do update
+                    set rest_until = excluded.rest_until,
+                        rest_reason = excluded.rest_reason,
+                        rest_group_id = excluded.rest_group_id,
+                        rest_started_at = excluded.rest_started_at,
+                        last_rest_ended_at = excluded.last_rest_ended_at,
+                        manual_resume_grace_until = excluded.manual_resume_grace_until,
+                        sessions_24h = excluded.sessions_24h,
+                        requests_24h = excluded.requests_24h,
+                        usd_24h_micros = excluded.usd_24h_micros,
+                        requests_1h = excluded.requests_1h,
+                        usd_1h_micros = excluded.usd_1h_micros,
+                        updated_at = now()",
+            )
+            .bind(&account_ids)
+            .bind(&rest_untils)
+            .bind(&rest_reasons)
+            .bind(&rest_group_ids)
+            .bind(&rest_started_ats)
+            .bind(&last_rest_ended_ats)
+            .bind(&manual_resume_grace_untils)
+            .bind(&sessions_24h)
+            .bind(&requests_24h)
+            .bind(&usd_24h_micros)
+            .bind(&requests_1h)
+            .bind(&usd_1h_micros)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|source| postgres_unavailable("upsert account rest states", source))?;
+        }
+        // 纯 60s 统计同步仅更新统计列，绝不覆盖并发手动唤醒写入的 rest_until / manual_resume_grace_until 等控制列
+        if !stats_only_updates.is_empty() {
+            let account_ids: Vec<&str> = stats_only_updates
+                .iter()
+                .map(|u| u.account_id.as_str())
+                .collect();
+            let sessions_24h: Vec<i32> = stats_only_updates
+                .iter()
+                .map(|u| i32::try_from(u.state.sessions_24h).unwrap_or(i32::MAX))
+                .collect();
+            let requests_24h: Vec<i32> = stats_only_updates
+                .iter()
+                .map(|u| i32::try_from(u.state.requests_24h).unwrap_or(i32::MAX))
+                .collect();
+            let usd_24h_micros: Vec<i64> = stats_only_updates
+                .iter()
+                .map(|u| u.state.usd_24h_micros)
+                .collect();
+            let requests_1h: Vec<i32> = stats_only_updates
+                .iter()
+                .map(|u| i32::try_from(u.state.requests_1h).unwrap_or(i32::MAX))
+                .collect();
+            let usd_1h_micros: Vec<i64> = stats_only_updates
+                .iter()
+                .map(|u| u.state.usd_1h_micros)
+                .collect();
+
+            sqlx::query(
+                "insert into account_rest_states (
+                    provider_account_id,
+                    sessions_24h, requests_24h, usd_24h_micros,
+                    requests_1h, usd_1h_micros, updated_at
+                 )
+                 select t.account_id,
+                        t.sessions_24h, t.requests_24h, t.usd_24h_micros,
+                        t.requests_1h, t.usd_1h_micros, now()
+                   from unnest(
+                        $1::text[],
+                        $2::int4[],
+                        $3::int4[],
+                        $4::int8[],
+                        $5::int4[],
+                        $6::int8[]
+                   ) as t(
+                        account_id,
+                        sessions_24h, requests_24h, usd_24h_micros,
+                        requests_1h, usd_1h_micros
+                   )
+                   join provider_accounts a on a.id = t.account_id
+                 on conflict (provider_account_id) do update
+                    set sessions_24h = excluded.sessions_24h,
+                        requests_24h = excluded.requests_24h,
+                        usd_24h_micros = excluded.usd_24h_micros,
+                        requests_1h = excluded.requests_1h,
+                        usd_1h_micros = excluded.usd_1h_micros,
+                        updated_at = now()",
+            )
+            .bind(&account_ids)
+            .bind(&sessions_24h)
+            .bind(&requests_24h)
+            .bind(&usd_24h_micros)
+            .bind(&requests_1h)
+            .bind(&usd_1h_micros)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|source| postgres_unavailable("upsert account rest stats", source))?;
+        }
 
         if bump_revision {
             let revision = bump_config_revision_in_transaction(&mut transaction).await?;

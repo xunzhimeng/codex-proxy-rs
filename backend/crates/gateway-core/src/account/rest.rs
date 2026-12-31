@@ -481,15 +481,6 @@ impl AccountRestState {
     pub fn is_resting_at_utc(&self, now: DateTime<Utc>) -> bool {
         self.rest_until.is_some_and(|until| until > now)
     }
-
-    #[must_use]
-    pub fn is_resting_past_grace(&self, now: SystemTime, grace: std::time::Duration) -> bool {
-        self.is_resting_at(now)
-            && self.rest_started_at.is_some_and(|started| {
-                now.duration_since(SystemTime::from(started))
-                    .is_ok_and(|elapsed| elapsed >= grace)
-            })
-    }
 }
 
 /// 冻结在 `RuntimeAccountDirectory` 中的全量软休眠状态表（O(1) 内存查询）
@@ -509,18 +500,6 @@ impl AccountRestSnapshot {
         self.states
             .get(id)
             .is_some_and(|state| state.is_resting_at(now))
-    }
-
-    #[must_use]
-    pub fn is_soft_resting_past_grace(
-        &self,
-        id: &ProviderAccountId,
-        now: SystemTime,
-        grace: std::time::Duration,
-    ) -> bool {
-        self.states
-            .get(id)
-            .is_some_and(|state| state.is_resting_past_grace(now, grace))
     }
 
     #[must_use]
