@@ -164,6 +164,14 @@ impl RuntimeAccountDirectory {
         self.rest_states.is_soft_resting(id, now)
     }
 
+    pub fn is_burst_soft_resting(
+        &self,
+        id: &ProviderAccountId,
+        now: std::time::SystemTime,
+    ) -> bool {
+        self.rest_states.is_burst_soft_resting(id, now)
+    }
+
     #[must_use]
     pub fn with_group_fast_modes(mut self, policies: BTreeMap<AccountGroupId, FastMode>) -> Self {
         self.group_fast_modes = policies;

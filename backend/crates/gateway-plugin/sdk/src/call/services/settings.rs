@@ -223,6 +223,10 @@ pub struct AccountRestOverride {
     pub requests: Option<u32>,
     #[serde(default)]
     pub usd: Option<u32>,
+    #[serde(default)]
+    pub requests_1h: Option<u32>,
+    #[serde(default)]
+    pub usd_1h: Option<u32>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

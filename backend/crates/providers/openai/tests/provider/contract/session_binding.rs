@@ -9259,7 +9259,7 @@ async fn soft_rest_keeps_bound_root_skips_new_session_fallback_claim_and_updates
         ev.expect("keep ok");
     }
 
-    // 2. 全池软休眠下纯新会话（binding.is_none()）借号成功且不落长 TTL 根绑定
+    // 2. 全池软休眠下纯新会话（binding.is_none()）借号成功且仅落 15m 短 TTL 软绑定（避免高峰逐轮漂移，也不焊死 3h）
     let mut r2 = provider
         .clone()
         .execute(
@@ -9268,14 +9268,21 @@ async fn soft_rest_keeps_bound_root_skips_new_session_fallback_claim_and_updates
         )
         .await
         .unwrap();
+    let borrowed_acct = r2.metadata().provider_account_id().clone();
     while let Some(ev) = r2.next().await {
         ev.expect("fallback ok");
     }
     let fallback_key = test_root_affinity_key("sess-sr-fallback", "key_contract");
     let fallback_binding = affinity.load(&provider_kind, &fallback_key).await.unwrap();
-    assert!(
-        fallback_binding.is_none(),
-        "emergency soft-rest fallback must not persist a long session binding for new sessions"
+    assert_eq!(
+        fallback_binding.as_ref(),
+        Some(&borrowed_acct),
+        "emergency soft-rest fallback must persist a short soft binding to prevent per-turn thrashing"
+    );
+    assert_eq!(
+        affinity.renewal_ttls().last().copied(),
+        Some(Duration::from_secs(15 * 60)),
+        "emergency soft-rest fallback binding must be capped to 15m short TTL"
     );
 
     // 3. UnavailableMigration（原绑定号 A 停用，剩余号 B 软休眠）：借用 B 后必须更新根绑定为 B，
@@ -9541,13 +9548,19 @@ async fn soft_rest_fallback_unifies_concurrency_across_bound_native_and_saturate
         ev.expect("cliff ok");
     }
     let cliff_key = test_root_affinity_key("sess-srf-cliff", "key_contract");
-    assert!(
+    assert_eq!(
         affinity
             .load(&provider_kind, &cliff_key)
             .await
             .unwrap()
-            .is_none(),
-        "borrowing idle soft-resting A under active saturation must not persist a long binding"
+            .as_ref(),
+        Some(&a),
+        "borrowing idle soft-resting A under active saturation writes a 15m short soft binding"
+    );
+    assert_eq!(
+        affinity.renewal_ttls().last().copied(),
+        Some(Duration::from_secs(15 * 60)),
+        "borrowing idle soft-resting A must cap TTL to 15m instead of full sticky TTL"
     );
 
     server.verify().await;

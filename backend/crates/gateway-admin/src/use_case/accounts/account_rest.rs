@@ -6,19 +6,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use gateway_core::account::rest::{
-    AccountRestPolicy, AccountRestState, REST_REASON_CAP_1H_REQUESTS, REST_REASON_CAP_1H_USD,
-    REST_REASON_CAP_24H_REQUESTS, REST_REASON_CAP_24H_SESSIONS, REST_REASON_CAP_24H_USD,
-    REST_REASON_ROTATIONAL, is_cap_1h_rest_reason, is_cap_24h_rest_reason,
+    AccountRestPolicy, AccountRestState, BREATHING_GRACE_KIND_CAP_1H, BREATHING_GRACE_KIND_CAP_24H,
+    REST_REASON_CAP_1H_REQUESTS, REST_REASON_CAP_1H_USD, REST_REASON_CAP_24H_REQUESTS,
+    REST_REASON_CAP_24H_SESSIONS, REST_REASON_CAP_24H_USD, REST_REASON_ROTATIONAL,
+    is_cap_1h_rest_reason, is_cap_24h_rest_reason,
 };
 
 use crate::ports::store::{AccountRestReconcileRow, AccountRestStateUpdate};
 
 use super::*;
 
-/// 仅对管理员手动唤醒生效的封顶宽限期（分钟）；自动到期或轮休结束不享有此豁免
+/// 仅对管理员手动唤醒生效的全维度封顶宽限期（分钟）；自动到期或轮休结束不享有此豁免
 const MANUAL_RESUME_GRACE_MINUTES: i64 = 60;
-/// 24h / 1h 封顶连续休眠触达最长时长上限后强制解锁给予的短暂呼吸窗（分钟），防止 60s 巡检立刻反按回休眠
+/// 24h / 1h 封顶连续休眠触达最长时长上限后强制解锁给予的短暂呼吸窗（分钟），
+/// 与管理员手动唤醒隔离：24h 呼吸窗仍照查 1h 突发帽，1h 呼吸窗仍照查 24h 帽与 110% 紧急突发帽
 const MAX_CAP_REST_BREATHING_GRACE_MINUTES: i64 = 45;
+/// 1h 呼吸窗期间的紧急突发保护水位（110%），允许平滑消化残余流量同时兜住失控尖峰
+const CAP_1H_BREATHING_EMERGENCY_PERCENT: u64 = 110;
+/// 巡检周期为 60s；对距离到期不足 90s 的封顶休眠号提前做回滞续期/升级判定，彻底消除到期后最多 60s 的新会话放行空窗
+const PRE_EXPIRY_RENEWAL_LEAD_SECONDS: i64 = 90;
 /// 24h 封顶软休眠到期后回落至 92% 以下即解锁（避免白昼触顶受昨夜基数影响连环长锁 10–16h 损失 ROI），且单次连续休眠最长 5h
 const CAP_24H_HYSTERESIS_RELEASE_PERCENT: u64 = 92;
 const MAX_CAP_24H_REST_MINUTES: i64 = 300;
@@ -184,6 +190,8 @@ fn rest_transition_changed(before: &AccountRestState, after: &AccountRestState) 
         || before.rest_group_id != after.rest_group_id
         || before.rest_started_at != after.rest_started_at
         || before.manual_resume_grace_until != after.manual_resume_grace_until
+        || before.breathing_grace_until != after.breathing_grace_until
+        || before.breathing_grace_kind != after.breathing_grace_kind
 }
 
 pub(crate) fn plan_account_rest_updates(
@@ -209,6 +217,13 @@ pub(crate) fn plan_account_rest_updates(
         {
             state.manual_resume_grace_until = None;
         }
+        if state
+            .breathing_grace_until
+            .is_some_and(|until| until <= now)
+        {
+            state.breathing_grace_until = None;
+            state.breathing_grace_kind = None;
+        }
 
         let force_clear = state.rest_until.is_some()
             && (!policy.enabled
@@ -220,6 +235,8 @@ pub(crate) fn plan_account_rest_updates(
             state.rest_reason = None;
             state.rest_group_id = None;
             state.rest_started_at = None;
+            state.breathing_grace_until = None;
+            state.breathing_grace_kind = None;
             if expired {
                 state.last_rest_ended_at = Some(now);
             }
@@ -227,7 +244,11 @@ pub(crate) fn plan_account_rest_updates(
         }
 
         let expired = state.rest_until.is_some_and(|until| until <= now);
-        if !expired {
+        let approaching_expiry = !expired
+            && state.rest_until.is_some_and(|until| {
+                until <= now + Duration::seconds(PRE_EXPIRY_RENEWAL_LEAD_SECONDS)
+            });
+        if !expired && !approaching_expiry {
             continue;
         }
 
@@ -238,22 +259,25 @@ pub(crate) fn plan_account_rest_updates(
             let elapsed_24h = state
                 .rest_started_at
                 .map(|started| now.signed_duration_since(started));
-            if elapsed_24h
-                .is_some_and(|elapsed| elapsed >= Duration::minutes(MAX_CAP_24H_REST_MINUTES))
-            {
-                state.rest_until = None;
-                state.rest_reason = None;
-                state.rest_group_id = None;
-                state.rest_started_at = None;
-                state.last_rest_ended_at = Some(now);
-                state.manual_resume_grace_until =
-                    Some(now + Duration::minutes(MAX_CAP_REST_BREATHING_GRACE_MINUTES));
-                tracing::info!(
-                    account_id = row.account_id.as_str(),
-                    max_rest_minutes = MAX_CAP_24H_REST_MINUTES,
-                    breathing_grace_minutes = MAX_CAP_REST_BREATHING_GRACE_MINUTES,
-                    "账号 24h 软休眠已达最长连续时长上限，强制解锁并给予短暂呼吸窗"
-                );
+            let reached_max_24h = elapsed_24h
+                .is_some_and(|elapsed| elapsed >= Duration::minutes(MAX_CAP_24H_REST_MINUTES));
+            if reached_max_24h {
+                if expired {
+                    state.rest_until = None;
+                    state.rest_reason = None;
+                    state.rest_group_id = None;
+                    state.rest_started_at = None;
+                    state.last_rest_ended_at = Some(now);
+                    state.breathing_grace_until =
+                        Some(now + Duration::minutes(MAX_CAP_REST_BREATHING_GRACE_MINUTES));
+                    state.breathing_grace_kind = Some(BREATHING_GRACE_KIND_CAP_24H.to_owned());
+                    tracing::info!(
+                        account_id = row.account_id.as_str(),
+                        max_rest_minutes = MAX_CAP_24H_REST_MINUTES,
+                        breathing_grace_minutes = MAX_CAP_REST_BREATHING_GRACE_MINUTES,
+                        "账号 24h 软休眠已达最长连续时长上限，强制解锁并给予 24h 维度呼吸窗（期间继续检查 1h 突发帽）"
+                    );
+                }
                 continue;
             }
             if let Some(reason) =
@@ -276,6 +300,7 @@ pub(crate) fn plan_account_rest_updates(
                 tracing::info!(
                     account_id = row.account_id.as_str(),
                     reason,
+                    pre_expiry = approaching_expiry,
                     sessions_24h = row.effective_sessions_24h,
                     requests_24h = row.requests_24h,
                     usd_24h = row.usd_24h_micros as f64 / 1_000_000.0,
@@ -299,30 +324,34 @@ pub(crate) fn plan_account_rest_updates(
                 tracing::info!(
                     account_id = row.account_id.as_str(),
                     reason = reason_24h,
+                    pre_expiry = approaching_expiry,
                     rest_minutes = mins,
-                    "账号 1h 突发休眠到期时已触达 24h 封顶，直接升级为 24h 软休眠"
+                    "账号 1h 突发休眠临期/到期时已触达 24h 封顶，直接升级为 24h 软休眠"
                 );
                 continue;
             }
             let elapsed_1h = state
                 .rest_started_at
                 .map(|started| now.signed_duration_since(started));
-            if elapsed_1h
-                .is_some_and(|elapsed| elapsed >= Duration::minutes(MAX_CAP_1H_REST_MINUTES))
-            {
-                state.rest_until = None;
-                state.rest_reason = None;
-                state.rest_group_id = None;
-                state.rest_started_at = None;
-                state.last_rest_ended_at = Some(now);
-                state.manual_resume_grace_until =
-                    Some(now + Duration::minutes(MAX_CAP_REST_BREATHING_GRACE_MINUTES));
-                tracing::info!(
-                    account_id = row.account_id.as_str(),
-                    max_rest_minutes = MAX_CAP_1H_REST_MINUTES,
-                    breathing_grace_minutes = MAX_CAP_REST_BREATHING_GRACE_MINUTES,
-                    "账号 1h 突发软休眠已达最长连续时长上限，强制解锁并给予短暂呼吸窗"
-                );
+            let reached_max_1h = elapsed_1h
+                .is_some_and(|elapsed| elapsed >= Duration::minutes(MAX_CAP_1H_REST_MINUTES));
+            if reached_max_1h {
+                if expired {
+                    state.rest_until = None;
+                    state.rest_reason = None;
+                    state.rest_group_id = None;
+                    state.rest_started_at = None;
+                    state.last_rest_ended_at = Some(now);
+                    state.breathing_grace_until =
+                        Some(now + Duration::minutes(MAX_CAP_REST_BREATHING_GRACE_MINUTES));
+                    state.breathing_grace_kind = Some(BREATHING_GRACE_KIND_CAP_1H.to_owned());
+                    tracing::info!(
+                        account_id = row.account_id.as_str(),
+                        max_rest_minutes = MAX_CAP_1H_REST_MINUTES,
+                        breathing_grace_minutes = MAX_CAP_REST_BREATHING_GRACE_MINUTES,
+                        "账号 1h 突发软休眠已达最长连续时长上限，强制解锁并给予 1h 维度呼吸窗（期间继续检查 24h 与 110% 紧急突发帽）"
+                    );
+                }
                 continue;
             }
             if let Some(reason_1h) =
@@ -345,6 +374,7 @@ pub(crate) fn plan_account_rest_updates(
                 tracing::info!(
                     account_id = row.account_id.as_str(),
                     reason = reason_1h,
+                    pre_expiry = approaching_expiry,
                     requests_1h = row.requests_1h,
                     usd_1h = row.usd_1h_micros as f64 / 1_000_000.0,
                     extend_minutes = mins,
@@ -352,6 +382,10 @@ pub(crate) fn plan_account_rest_updates(
                 );
                 continue;
             }
+        }
+
+        if approaching_expiry {
+            continue;
         }
 
         state.rest_until = None;
@@ -365,7 +399,10 @@ pub(crate) fn plan_account_rest_updates(
         return finalize_plan(rows, next_states);
     }
 
-    // 2. 24h 多维封顶与 1h 突发软保护：仅管理员手动唤醒宽限期内豁免，轮休结束不豁免
+    // 2. 24h 多维封顶与 1h 突发软保护：
+    //    - 管理员手动唤醒宽限期豁免全部封顶；
+    //    - 24h 呼吸窗仅豁免 24h 封顶，1h 突发帽照常按 100% 触发；
+    //    - 1h 呼吸窗仍照常检查 24h 封顶，且 1h 突发帽按 110% 紧急水位兜底
     for (idx, row) in rows.iter().enumerate() {
         if !row.ready_healthy || next_states[idx].is_resting_at_utc(now) {
             continue;
@@ -376,7 +413,21 @@ pub(crate) fn plan_account_rest_updates(
         {
             continue;
         }
-        if let Some(reason) = cap_24h_reason_at_percent(row, policy, 100) {
+        let breathing_active = next_states[idx]
+            .breathing_grace_until
+            .is_some_and(|until| until > now);
+        let skip_24h_for_breathing = breathing_active
+            && next_states[idx].breathing_grace_kind.as_deref()
+                == Some(BREATHING_GRACE_KIND_CAP_24H);
+        let burst_trigger_percent = if breathing_active
+            && next_states[idx].breathing_grace_kind.as_deref() == Some(BREATHING_GRACE_KIND_CAP_1H)
+        {
+            CAP_1H_BREATHING_EMERGENCY_PERCENT
+        } else {
+            100
+        };
+        if !skip_24h_for_breathing && let Some(reason) = cap_24h_reason_at_percent(row, policy, 100)
+        {
             let mins = jittered_rest_minutes(
                 row.account_id.as_str(),
                 now,
@@ -397,7 +448,7 @@ pub(crate) fn plan_account_rest_updates(
                 rest_minutes = mins,
                 "账号触发 24h 软保护休眠（老会话继续接客，仅拦截新会话）"
             );
-        } else if let Some(reason) = cap_1h_reason_at_percent(row, policy, 100) {
+        } else if let Some(reason) = cap_1h_reason_at_percent(row, policy, burst_trigger_percent) {
             let mins = jittered_rest_minutes(
                 row.account_id.as_str(),
                 now,

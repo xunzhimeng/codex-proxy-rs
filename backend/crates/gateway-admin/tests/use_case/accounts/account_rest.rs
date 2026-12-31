@@ -434,10 +434,12 @@ async fn cap_24h_hysteresis_uses_92_percent_and_enforces_5h_max_with_breathing_g
     assert!(acct3.transition_changed);
     assert!(!acct3.state.is_resting_at_utc(now));
     assert_eq!(acct3.state.last_rest_ended_at, Some(now));
+    assert!(acct3.state.manual_resume_grace_until.is_none());
     assert_eq!(
-        acct3.state.manual_resume_grace_until,
+        acct3.state.breathing_grace_until,
         Some(now + Duration::minutes(45))
     );
+    assert_eq!(acct3.state.breathing_grace_kind.as_deref(), Some("cap_24h"));
 }
 
 #[tokio::test]
@@ -585,10 +587,12 @@ async fn cap_1h_burst_triggers_and_hysteresis_extends_escalates_or_caps_at_2h() 
         .unwrap();
     assert!(!a5.state.is_resting_at_utc(now));
     assert_eq!(a5.state.last_rest_ended_at, Some(now));
+    assert!(a5.state.manual_resume_grace_until.is_none());
     assert_eq!(
-        a5.state.manual_resume_grace_until,
+        a5.state.breathing_grace_until,
         Some(now + Duration::minutes(45))
     );
+    assert_eq!(a5.state.breathing_grace_kind.as_deref(), Some("cap_1h"));
 }
 
 #[tokio::test]
@@ -755,4 +759,182 @@ async fn stats_only_update_marks_transition_changed_false_and_grace_expiry_marks
     assert_eq!(updates2.len(), 1);
     assert!(updates2[0].transition_changed);
     assert!(updates2[0].state.manual_resume_grace_until.is_none());
+}
+
+#[tokio::test]
+async fn breathing_grace_still_enforces_1h_burst_and_pre_expiry_closes_60s_leak_window() {
+    let now = Utc::now();
+    let mut policy = AccountRestPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    policy.rotational_rest.enabled = false;
+    policy.account_overrides.insert(
+        "acct_00000000000000000000000000000004".to_owned(),
+        AccountRestOverride {
+            disabled: false,
+            effective_sessions: None,
+            requests: Some(4800),
+            usd: Some(1800),
+            requests_1h: Some(575),
+            usd_1h: Some(240),
+        },
+    );
+
+    // 1. 处于 24h 呼吸窗中（24h 仍超标，跳过 24h 帽），但 1h 突发超标 -> 必须立即触发 cap_1h_requests
+    let mut breather_24h_bursting = make_row(
+        "acct_00000000000000000000000000000001",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        40,
+        5000,
+        900,
+        10,
+        400,
+    );
+    breather_24h_bursting.requests_1h = 880;
+    breather_24h_bursting.current_state.breathing_grace_until = Some(now + Duration::minutes(30));
+    breather_24h_bursting.current_state.breathing_grace_kind = Some("cap_24h".to_owned());
+
+    // 2. 处于 1h 呼吸窗中：104% 1h（884/850）在 110% 紧急线以下放行；若飙升到 112%（952/850）则立刻重按回 cap_1h
+    let mut breather_1h_mild = make_row(
+        "acct_00000000000000000000000000000002",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        20,
+        1500,
+        400,
+        10,
+        400,
+    );
+    breather_1h_mild.requests_1h = 884;
+    breather_1h_mild.current_state.breathing_grace_until = Some(now + Duration::minutes(30));
+    breather_1h_mild.current_state.breathing_grace_kind = Some("cap_1h".to_owned());
+
+    let mut breather_1h_runaway = make_row(
+        "acct_00000000000000000000000000000003",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        20,
+        1500,
+        400,
+        10,
+        400,
+    );
+    breather_1h_runaway.requests_1h = 952;
+    breather_1h_runaway.current_state.breathing_grace_until = Some(now + Duration::minutes(30));
+    breather_1h_runaway.current_state.breathing_grace_kind = Some("cap_1h".to_owned());
+
+    // 3. 单号 1h override (575 / $240) 生效：600 req/h (<850 套餐帽，但 >=575 override) 触发 cap_1h_requests
+    let mut shared_pair_1h = make_row(
+        "acct_00000000000000000000000000000004",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        20,
+        1200,
+        400,
+        10,
+        300,
+    );
+    shared_pair_1h.requests_1h = 600;
+
+    // 4. 距离到期仅剩 40s（< 90s 提前续期窗）且仍在 92% 水位以上 -> 提前续期，无缝堵死 60s 放行空窗
+    let mut pre_expiry_high = make_row(
+        "acct_00000000000000000000000000000005",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        40,
+        4300,
+        800,
+        10,
+        200,
+    );
+    pre_expiry_high.current_state.rest_started_at = Some(now - Duration::minutes(90));
+    pre_expiry_high.current_state.rest_until = Some(now + Duration::seconds(40));
+    pre_expiry_high.current_state.rest_reason = Some(REST_REASON_CAP_24H_REQUESTS.to_owned());
+
+    // 5. 距离到期仅剩 40s 但已回落至 92% 以下 -> 不提前释放，保留原 rest_until 至准点唤醒
+    let mut pre_expiry_cooled = make_row(
+        "acct_00000000000000000000000000000006",
+        "self_serve_business_prolite",
+        &["grp_00000000000000000000000000000001"],
+        40,
+        3500,
+        800,
+        10,
+        200,
+    );
+    let exact_until = now + Duration::seconds(40);
+    pre_expiry_cooled.current_state.rest_started_at = Some(now - Duration::minutes(90));
+    pre_expiry_cooled.current_state.rest_until = Some(exact_until);
+    pre_expiry_cooled.current_state.rest_reason = Some(REST_REASON_CAP_24H_REQUESTS.to_owned());
+
+    let (services, store) = build_rest_harness(
+        vec![
+            breather_24h_bursting,
+            breather_1h_mild,
+            breather_1h_runaway,
+            shared_pair_1h,
+            pre_expiry_high,
+            pre_expiry_cooled,
+        ],
+        policy,
+    )
+    .await;
+    services
+        .accounts()
+        .reconcile_account_rest_policy(now)
+        .await
+        .unwrap();
+    let updates = store.rest_updates.lock().unwrap();
+
+    let u1 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000001")
+        .unwrap();
+    assert!(u1.state.is_resting_at_utc(now));
+    assert_eq!(
+        u1.state.rest_reason.as_deref(),
+        Some(REST_REASON_CAP_1H_REQUESTS)
+    );
+
+    let u2 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000002")
+        .unwrap();
+    assert!(!u2.state.is_resting_at_utc(now));
+
+    let u3 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000003")
+        .unwrap();
+    assert!(u3.state.is_resting_at_utc(now));
+    assert_eq!(
+        u3.state.rest_reason.as_deref(),
+        Some(REST_REASON_CAP_1H_REQUESTS)
+    );
+
+    let u4 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000004")
+        .unwrap();
+    assert!(u4.state.is_resting_at_utc(now));
+    assert_eq!(
+        u4.state.rest_reason.as_deref(),
+        Some(REST_REASON_CAP_1H_REQUESTS)
+    );
+
+    let u5 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000005")
+        .unwrap();
+    assert!(u5.transition_changed);
+    assert!(u5.state.rest_until.unwrap() > now + Duration::minutes(30));
+
+    let u6 = updates
+        .iter()
+        .find(|u| u.account_id.as_str() == "acct_00000000000000000000000000000006")
+        .unwrap();
+    assert!(!u6.transition_changed);
+    assert_eq!(u6.state.rest_until, Some(exact_until));
 }

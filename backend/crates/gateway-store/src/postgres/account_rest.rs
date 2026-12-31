@@ -30,6 +30,8 @@ struct RestStateRow {
     rest_started_at: Option<DateTime<Utc>>,
     last_rest_ended_at: Option<DateTime<Utc>>,
     manual_resume_grace_until: Option<DateTime<Utc>>,
+    breathing_grace_until: Option<DateTime<Utc>>,
+    breathing_grace_kind: Option<String>,
     sessions_24h: i32,
     requests_24h: i32,
     usd_24h_micros: i64,
@@ -48,6 +50,8 @@ impl From<RestStateRow> for (String, AccountRestState) {
                 rest_started_at: row.rest_started_at,
                 last_rest_ended_at: row.last_rest_ended_at,
                 manual_resume_grace_until: row.manual_resume_grace_until,
+                breathing_grace_until: row.breathing_grace_until,
+                breathing_grace_kind: row.breathing_grace_kind,
                 sessions_24h: u32::try_from(row.sessions_24h.max(0)).unwrap_or(0),
                 requests_24h: u32::try_from(row.requests_24h.max(0)).unwrap_or(0),
                 usd_24h_micros: row.usd_24h_micros.max(0),
@@ -64,6 +68,7 @@ pub(super) async fn load_rest_states(
     let rows = sqlx::query_as::<_, RestStateRow>(
         "select provider_account_id, rest_until, rest_reason, rest_group_id,
                 rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                breathing_grace_until, breathing_grace_kind,
                 sessions_24h, requests_24h, usd_24h_micros, requests_1h, usd_1h_micros
            from account_rest_states",
     )
@@ -91,6 +96,7 @@ pub(crate) async fn load_account_rest_states_pg(
     let rows = sqlx::query_as::<_, RestStateRow>(
         "select provider_account_id, rest_until, rest_reason, rest_group_id,
                 rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                breathing_grace_until, breathing_grace_kind,
                 sessions_24h, requests_24h, usd_24h_micros, requests_1h, usd_1h_micros
            from account_rest_states
           where provider_account_id = any($1::text[])",
@@ -123,6 +129,8 @@ struct ReconcileSqlRow {
     rest_started_at: Option<DateTime<Utc>>,
     last_rest_ended_at: Option<DateTime<Utc>>,
     manual_resume_grace_until: Option<DateTime<Utc>>,
+    breathing_grace_until: Option<DateTime<Utc>>,
+    breathing_grace_kind: Option<String>,
     stored_sessions_24h: i32,
     stored_requests_24h: i32,
     stored_usd_24h_micros: i64,
@@ -219,6 +227,8 @@ pub(crate) async fn load_account_rest_reconcile_rows_pg(
                 rs.rest_started_at,
                 rs.last_rest_ended_at,
                 rs.manual_resume_grace_until,
+                rs.breathing_grace_until,
+                rs.breathing_grace_kind,
                 coalesce(rs.sessions_24h, 0) as stored_sessions_24h,
                 coalesce(rs.requests_24h, 0) as stored_requests_24h,
                 coalesce(rs.usd_24h_micros, 0) as stored_usd_24h_micros,
@@ -275,6 +285,8 @@ pub(crate) async fn load_account_rest_reconcile_rows_pg(
                     rest_started_at: row.rest_started_at,
                     last_rest_ended_at: row.last_rest_ended_at,
                     manual_resume_grace_until: row.manual_resume_grace_until,
+                    breathing_grace_until: row.breathing_grace_until,
+                    breathing_grace_kind: row.breathing_grace_kind,
                     sessions_24h: u32::try_from(row.stored_sessions_24h.max(0)).unwrap_or(0),
                     requests_24h: u32::try_from(row.stored_requests_24h.max(0)).unwrap_or(0),
                     usd_24h_micros: row.stored_usd_24h_micros.max(0),
@@ -352,6 +364,14 @@ pub(crate) async fn apply_account_rest_updates_pg(
                 .iter()
                 .map(|u| u.state.manual_resume_grace_until)
                 .collect();
+            let breathing_grace_untils: Vec<Option<DateTime<Utc>>> = transition_updates
+                .iter()
+                .map(|u| u.state.breathing_grace_until)
+                .collect();
+            let breathing_grace_kinds: Vec<Option<&str>> = transition_updates
+                .iter()
+                .map(|u| u.state.breathing_grace_kind.as_deref())
+                .collect();
             let sessions_24h: Vec<i32> = transition_updates
                 .iter()
                 .map(|u| i32::try_from(u.state.sessions_24h).unwrap_or(i32::MAX))
@@ -377,11 +397,13 @@ pub(crate) async fn apply_account_rest_updates_pg(
                 "insert into account_rest_states (
                     provider_account_id, rest_until, rest_reason, rest_group_id,
                     rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                    breathing_grace_until, breathing_grace_kind,
                     sessions_24h, requests_24h, usd_24h_micros,
                     requests_1h, usd_1h_micros, updated_at
                  )
                  select t.account_id, t.rest_until, t.rest_reason, t.rest_group_id,
                         t.rest_started_at, t.last_rest_ended_at, t.manual_resume_grace_until,
+                        t.breathing_grace_until, t.breathing_grace_kind,
                         t.sessions_24h, t.requests_24h, t.usd_24h_micros,
                         t.requests_1h, t.usd_1h_micros, now()
                    from unnest(
@@ -392,14 +414,17 @@ pub(crate) async fn apply_account_rest_updates_pg(
                         $5::timestamptz[],
                         $6::timestamptz[],
                         $7::timestamptz[],
-                        $8::int4[],
-                        $9::int4[],
-                        $10::int8[],
+                        $8::timestamptz[],
+                        $9::text[],
+                        $10::int4[],
                         $11::int4[],
-                        $12::int8[]
+                        $12::int8[],
+                        $13::int4[],
+                        $14::int8[]
                    ) as t(
                         account_id, rest_until, rest_reason, rest_group_id,
                         rest_started_at, last_rest_ended_at, manual_resume_grace_until,
+                        breathing_grace_until, breathing_grace_kind,
                         sessions_24h, requests_24h, usd_24h_micros,
                         requests_1h, usd_1h_micros
                    )
@@ -411,6 +436,8 @@ pub(crate) async fn apply_account_rest_updates_pg(
                         rest_started_at = excluded.rest_started_at,
                         last_rest_ended_at = excluded.last_rest_ended_at,
                         manual_resume_grace_until = excluded.manual_resume_grace_until,
+                        breathing_grace_until = excluded.breathing_grace_until,
+                        breathing_grace_kind = excluded.breathing_grace_kind,
                         sessions_24h = excluded.sessions_24h,
                         requests_24h = excluded.requests_24h,
                         usd_24h_micros = excluded.usd_24h_micros,
@@ -425,6 +452,8 @@ pub(crate) async fn apply_account_rest_updates_pg(
             .bind(&rest_started_ats)
             .bind(&last_rest_ended_ats)
             .bind(&manual_resume_grace_untils)
+            .bind(&breathing_grace_untils)
+            .bind(&breathing_grace_kinds)
             .bind(&sessions_24h)
             .bind(&requests_24h)
             .bind(&usd_24h_micros)
@@ -548,6 +577,8 @@ pub(crate) async fn clear_account_rest_state_pg(
                     rest_started_at = null,
                     last_rest_ended_at = $2,
                     manual_resume_grace_until = $3,
+                    breathing_grace_until = null,
+                    breathing_grace_kind = null,
                     updated_at = now()
               where provider_account_id = $1
                 and rest_until is not null

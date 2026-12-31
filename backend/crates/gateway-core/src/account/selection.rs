@@ -780,6 +780,16 @@ impl AccountSelectionContext {
         })
     }
 
+    /// 账号当前是否处于 1h 突发过热软休眠窗口内（`cap_1h_*`）
+    #[must_use]
+    pub fn is_burst_soft_resting(&self, candidate: &AccountCandidate) -> bool {
+        self.account_scope.as_ref().is_some_and(|scope| {
+            scope
+                .directory()
+                .is_burst_soft_resting(candidate.account.id(), self.now)
+        })
+    }
+
     /// 软轮休期间所有已有会话（显式会话绑定、续接归属或已验证 turn_state）均继续由原账号接客；仅拦截新会话
     #[must_use]
     pub fn allows_soft_rest(&self, candidate: &AccountCandidate) -> bool {
@@ -821,8 +831,8 @@ impl AccountSelectionContext {
     }
 
     /// 本请求在该账号上可使用的并发上限；资格判断、租约与策略投影必须共用这一口径。
-    /// 账号处于软休眠期间（非诊断且非全组休眠紧急兜底）自动将有效并发降至 75%（向下取整、保底 1，如 `8 -> 6`、`4 -> 3`），
-    /// 让存量续写老会话留在原号排队削峰而不破坏换号隔离
+    /// - 1h 突发过热软休眠（`cap_1h_*`）：非诊断下始终折半至 50%（保底 1，如 `8 -> 4`），即便触发紧急兜底也不恢复满并发；
+    /// - 24h 封顶或轮休软休眠：非诊断且非全池紧急兜底下降至 75%（向下取整、保底 1，如 `8 -> 6`、`4 -> 3`），紧急兜底时恢复原并发
     #[must_use]
     pub fn concurrency_limit(&self, candidate: &AccountCandidate) -> AccountConcurrency {
         if self.reserved_concurrency > 0 {
@@ -834,15 +844,21 @@ impl AccountSelectionContext {
                     limit.into_non_zero().into()
                 });
             let configured = candidate.account.effective_concurrency(default);
-            if !self.eligibility.bypasses_local_eligibility()
-                && !self.allow_soft_rest_fallback
-                && self.is_soft_resting(candidate)
-            {
-                match configured.limit() {
-                    Some(limit) => {
-                        AccountConcurrency::new((limit.get().saturating_mul(3) / 4).max(1))
+            if !self.eligibility.bypasses_local_eligibility() && self.is_soft_resting(candidate) {
+                if self.is_burst_soft_resting(candidate) {
+                    match configured.limit() {
+                        Some(limit) => AccountConcurrency::new((limit.get() / 2).max(1)),
+                        None => configured,
                     }
-                    None => configured,
+                } else if !self.allow_soft_rest_fallback {
+                    match configured.limit() {
+                        Some(limit) => {
+                            AccountConcurrency::new((limit.get().saturating_mul(3) / 4).max(1))
+                        }
+                        None => configured,
+                    }
+                } else {
+                    configured
                 }
             } else {
                 configured
@@ -1045,6 +1061,20 @@ impl AccountSelector {
             }
         }
         eligible.retain(|candidate| candidate.account.weight() == highest_weight);
+        // 紧急兜底分层选号：优先非休眠号 -> 其次 24h/轮休号 -> 最后才借用 1h 突发过热号（cap_1h_*）
+        if context.allow_soft_rest_fallback {
+            if eligible
+                .iter()
+                .any(|candidate| !context.is_soft_resting(candidate))
+            {
+                eligible.retain(|candidate| !context.is_soft_resting(candidate));
+            } else if eligible
+                .iter()
+                .any(|candidate| !context.is_burst_soft_resting(candidate))
+            {
+                eligible.retain(|candidate| !context.is_burst_soft_resting(candidate));
+            }
+        }
 
         let candidate = match context.policy.strategy() {
             RotationStrategy::QuotaResetPriority => select_quota_candidate(&eligible, context)?,

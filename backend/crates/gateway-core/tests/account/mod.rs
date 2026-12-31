@@ -1191,6 +1191,8 @@ fn soft_rest_blocks_new_sessions_but_retains_existing_and_allows_emergency_fallb
             rest_group_id: None,
             last_rest_ended_at: None,
             manual_resume_grace_until: None,
+            breathing_grace_until: None,
+            breathing_grace_kind: None,
             sessions_24h: 20,
             requests_24h: 500,
             usd_24h_micros: 12_000_000,
@@ -1306,6 +1308,8 @@ fn account_rest_default_policy_validates_and_resolves_plan_caps() {
             effective_sessions: Some(0),
             requests: Some(0),
             usd: Some(0),
+            requests_1h: Some(575),
+            usd_1h: Some(240),
         },
     );
     assert!(
@@ -1313,6 +1317,14 @@ fn account_rest_default_policy_validates_and_resolves_plan_caps() {
             .effective_cap_for("acct_0123456789abcdef0123456789abcdef", Some("team"))
             .is_none()
     );
+    let burst_override = overridden
+        .effective_burst_cap_for(
+            "acct_0123456789abcdef0123456789abcdef",
+            Some("self_serve_business_prolite"),
+        )
+        .unwrap();
+    assert_eq!(burst_override.requests, 575);
+    assert_eq!(burst_override.usd, 240);
     let burst = policy
         .effective_burst_cap_for(
             "acct_0123456789abcdef0123456789abcdef",
@@ -1388,6 +1400,86 @@ fn soft_rest_scales_concurrency_limit_to_three_quarters() {
         diag_ctx.concurrency_limit(&cand_8),
         AccountConcurrency::new(8)
     );
+}
+
+#[test]
+fn soft_rest_cap_1h_stays_halved_and_is_borrowed_last_in_fallback() {
+    use gateway_core::account::AccountConcurrency;
+    use gateway_core::account::rest::{
+        AccountRestSnapshot, AccountRestState, REST_REASON_CAP_1H_REQUESTS,
+        REST_REASON_CAP_24H_REQUESTS,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let provider = ProviderKind::new("openai").unwrap();
+    let acct_24h = ProviderAccountId::new("acct_24h").unwrap();
+    let acct_1h = ProviderAccountId::new("acct_1h").unwrap();
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        acct_24h.clone(),
+        RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+    );
+    accounts.insert(
+        acct_1h.clone(),
+        RuntimeAccount::new(provider, BTreeSet::new()),
+    );
+    let mut rest_map = BTreeMap::new();
+    rest_map.insert(
+        acct_24h,
+        AccountRestState {
+            rest_started_at: Some((now - Duration::from_secs(1800)).into()),
+            rest_until: Some((now + Duration::from_secs(3600)).into()),
+            rest_reason: Some(REST_REASON_CAP_24H_REQUESTS.to_owned()),
+            ..Default::default()
+        },
+    );
+    rest_map.insert(
+        acct_1h,
+        AccountRestState {
+            rest_started_at: Some((now - Duration::from_secs(600)).into()),
+            rest_until: Some((now + Duration::from_secs(1800)).into()),
+            rest_reason: Some(REST_REASON_CAP_1H_REQUESTS.to_owned()),
+            ..Default::default()
+        },
+    );
+    let directory = Arc::new(
+        RuntimeAccountDirectory::new(accounts).with_rest_states(AccountRestSnapshot::new(rest_map)),
+    );
+    let scope = Arc::new(FrozenAccountScope::new(
+        directory,
+        ClientRoutingScope::AllAccounts,
+    ));
+
+    let cand_24h = candidate_with_concurrency("acct_24h", 3, 8);
+    let cand_1h = candidate_with_concurrency("acct_1h", 0, 8);
+
+    let mut ctx = context(RotationStrategy::Smart);
+    ctx.now = now;
+    ctx.account_scope = Some(scope);
+
+    // 非兜底：cap_24h 降为 75% (8->6)，cap_1h 过热号降为 50% (8->4)
+    assert_eq!(ctx.concurrency_limit(&cand_24h), AccountConcurrency::new(6));
+    assert_eq!(ctx.concurrency_limit(&cand_1h), AccountConcurrency::new(4));
+
+    // 兜底：cap_24h 恢复满并发 8 且优先被借用；cap_1h 保持 50% (4) 且仅在无非 cap_1h 候选时才借用
+    ctx.allow_soft_rest_fallback = true;
+    assert_eq!(ctx.concurrency_limit(&cand_24h), AccountConcurrency::new(8));
+    assert_eq!(ctx.concurrency_limit(&cand_1h), AccountConcurrency::new(4));
+
+    let both = [cand_24h, cand_1h.clone()];
+    let picked = AccountSelector
+        .select(&both, &ctx)
+        .expect("fallback prefers cap_24h over cap_1h even if cap_1h has lower in_flight");
+    assert_eq!(picked.candidate().account.id().as_str(), "acct_24h");
+
+    // 仅剩 cap_1h 号时仍可兜底借用，防止 503
+    let only_1h = [cand_1h];
+    let picked_1h = AccountSelector
+        .select(&only_1h, &ctx)
+        .expect("fallback borrows cap_1h when no other resting account is available");
+    assert_eq!(picked_1h.candidate().account.id().as_str(), "acct_1h");
 }
 
 #[test]

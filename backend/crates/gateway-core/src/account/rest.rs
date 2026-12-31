@@ -15,6 +15,8 @@ pub const REST_REASON_CAP_24H_USD: &str = "cap_24h_usd";
 pub const REST_REASON_CAP_1H_REQUESTS: &str = "cap_1h_requests";
 pub const REST_REASON_CAP_1H_USD: &str = "cap_1h_usd";
 pub const REST_REASON_ROTATIONAL: &str = "rotational_rest";
+pub const BREATHING_GRACE_KIND_CAP_24H: &str = "cap_24h";
+pub const BREATHING_GRACE_KIND_CAP_1H: &str = "cap_1h";
 
 #[must_use]
 pub fn is_cap_24h_rest_reason(reason: Option<&str>) -> bool {
@@ -205,7 +207,7 @@ impl AccountRestBurstCap {
     }
 }
 
-/// 单账号覆盖配置；`disabled = true` 豁免 24h 封顶与组内轮休
+/// 单账号覆盖配置；`disabled = true` 豁免 24h / 1h 封顶与组内轮休
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountRestOverride {
@@ -217,6 +219,10 @@ pub struct AccountRestOverride {
     pub requests: Option<u32>,
     #[serde(default)]
     pub usd: Option<u32>,
+    #[serde(default)]
+    pub requests_1h: Option<u32>,
+    #[serde(default)]
+    pub usd_1h: Option<u32>,
 }
 
 /// 组内高负载账号 1–2h 轮换软休眠策略
@@ -427,10 +433,11 @@ impl AccountRestPolicy {
         account_id: &str,
         plan_type: Option<&str>,
     ) -> Option<AccountRestBurstCap> {
-        if self.is_account_exempt(account_id) {
+        let override_cfg = self.account_overrides.get(account_id).copied();
+        if override_cfg.is_some_and(|ov| ov.disabled) {
             return None;
         }
-        let cap = plan_type
+        let base = plan_type
             .map(|p| p.trim().to_ascii_lowercase())
             .and_then(|normalized| {
                 self.plan_caps_1h
@@ -439,6 +446,13 @@ impl AccountRestPolicy {
                     .map(|(_, v)| *v)
             })
             .unwrap_or_default();
+        let cap = match override_cfg {
+            Some(ov) => AccountRestBurstCap {
+                requests: ov.requests_1h.unwrap_or(base.requests),
+                usd: ov.usd_1h.unwrap_or(base.usd),
+            },
+            None => base,
+        };
         (!cap.is_unlimited()).then_some(cap)
     }
 
@@ -461,6 +475,10 @@ pub struct AccountRestState {
     pub last_rest_ended_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub manual_resume_grace_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub breathing_grace_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub breathing_grace_kind: Option<String>,
     pub sessions_24h: u32,
     pub requests_24h: u32,
     pub usd_24h_micros: i64,
@@ -475,6 +493,11 @@ impl AccountRestState {
     pub fn is_resting_at(&self, now: SystemTime) -> bool {
         self.rest_until
             .is_some_and(|until| SystemTime::from(until) > now)
+    }
+
+    #[must_use]
+    pub fn is_burst_resting_at(&self, now: SystemTime) -> bool {
+        self.is_resting_at(now) && is_cap_1h_rest_reason(self.rest_reason.as_deref())
     }
 
     #[must_use]
@@ -500,6 +523,13 @@ impl AccountRestSnapshot {
         self.states
             .get(id)
             .is_some_and(|state| state.is_resting_at(now))
+    }
+
+    #[must_use]
+    pub fn is_burst_soft_resting(&self, id: &ProviderAccountId, now: SystemTime) -> bool {
+        self.states
+            .get(id)
+            .is_some_and(|state| state.is_burst_resting_at(now))
     }
 
     #[must_use]

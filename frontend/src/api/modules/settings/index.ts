@@ -93,6 +93,8 @@ export interface AccountRestOverride {
   effectiveSessions?: number | null
   requests?: number | null
   usd?: number | null
+  requests1h?: number | null
+  usd1h?: number | null
 }
 
 export interface RotationalRestPolicy {

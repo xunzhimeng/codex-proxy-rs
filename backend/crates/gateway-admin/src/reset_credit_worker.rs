@@ -15,17 +15,22 @@ use gateway_core::{
     },
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const WEEKLY_QUOTA_AUTO_SLEEP_INTERVAL: Duration = Duration::from_secs(60);
+const REST_RECONCILE_ERROR_ALERT_THRESHOLD: u32 = 3;
 
 pub(crate) struct ResetCreditAutomationTask {
     accounts: Arc<dyn AccountsService>,
     store: Arc<dyn AccountStore>,
     settings: Arc<dyn SettingsStore>,
     last_weekly_auto_sleep_at: Mutex<Option<Instant>>,
+    rest_reconcile_consecutive_failures: AtomicU32,
 }
 
 impl ResetCreditAutomationTask {
@@ -39,6 +44,7 @@ impl ResetCreditAutomationTask {
             store,
             settings,
             last_weekly_auto_sleep_at: Mutex::new(None),
+            rest_reconcile_consecutive_failures: AtomicU32::new(0),
         }
     }
 
@@ -104,8 +110,30 @@ impl ResetCreditAutomationTask {
             if let Err(error) = self.accounts.reconcile_weekly_quota_auto_sleep(now).await {
                 tracing::warn!(error_kind = error.kind().as_str(), "周额度自动休眠巡检失败");
             }
-            if let Err(error) = self.accounts.reconcile_account_rest_policy(now).await {
-                tracing::warn!(error_kind = error.kind().as_str(), "账号智能软休眠巡检失败");
+            match self.accounts.reconcile_account_rest_policy(now).await {
+                Ok(()) => {
+                    self.rest_reconcile_consecutive_failures
+                        .store(0, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    let failures = self
+                        .rest_reconcile_consecutive_failures
+                        .fetch_add(1, Ordering::Relaxed)
+                        + 1;
+                    if failures >= REST_RECONCILE_ERROR_ALERT_THRESHOLD {
+                        tracing::error!(
+                            error_kind = error.kind().as_str(),
+                            consecutive_failures = failures,
+                            "账号智能软休眠巡检连续失败，休眠/回滞保护可能已停滞"
+                        );
+                    } else {
+                        tracing::warn!(
+                            error_kind = error.kind().as_str(),
+                            consecutive_failures = failures,
+                            "账号智能软休眠巡检失败"
+                        );
+                    }
+                }
             }
         }
         let settings = self

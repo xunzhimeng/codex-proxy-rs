@@ -2566,23 +2566,33 @@ impl CodexCredentialSelector {
                         claim_account == primary.account_id()
                             && primary.account_id() != account.id()
                     });
-                // 全组休眠或活跃号满载紧急兜底借用软休眠账号时，仅纯新会话（binding.is_none()）只借不绑，
-                // 避免把新会话焊死在超标休眠号上，同时确保 UnavailableMigration 仍更新根绑定不触发 ContinuationOwnerChanged；
-                // 软休眠主账号临时溢出分流或 turn_state 续轮借用他号时也不顺带续期原休眠号的会话绑定 TTL
+                // 全池休眠或活跃号满载紧急兜底借用软休眠账号时，写入 15m 短 TTL 软绑定（避免高峰期逐轮漂移失缓存，也不焊死 3h）；
+                // 软休眠账号上继续续写的会话同样将本次续期 TTL 上限收敛到 15m（活跃对话不断联，闲置 15m 后自然释放）；
+                // 软休眠主账号临时溢出分流或 turn_state 续轮借用他号时仍不顺带续期原休眠号的会话绑定 TTL
+                const SOFT_REST_SHORT_BINDING_TTL: Duration = Duration::from_secs(15 * 60);
                 let fallback_borrowed_resting = context.allow_soft_rest_fallback
                     && context.is_soft_resting(selected)
                     && binding.is_none();
+                let short_soft_rest_claim =
+                    context.is_soft_resting(selected) && claim_account == selected.account.id();
                 let skip_soft_rest_ttl_renewal = (temporary_overflow || borrowed_for_turn_state)
                     && !claim_independent_child_binding
                     && bound_candidate.is_some_and(|primary| context.is_soft_resting(primary));
-                let claim = (!fallback_borrowed_resting && !skip_soft_rest_ttl_renewal)
+                let claim_ttl = if short_soft_rest_claim {
+                    policy
+                        .session_affinity_ttl()
+                        .min(SOFT_REST_SHORT_BINDING_TTL)
+                } else {
+                    policy.session_affinity_ttl()
+                };
+                let claim = (!skip_soft_rest_ttl_renewal)
                     .then_some(claim_key)
                     .flatten()
                     .map(|key| ProviderSessionClaim {
                         key,
                         expected: claim_expected,
                         account: claim_account,
-                        ttl: policy.session_affinity_ttl(),
+                        ttl: claim_ttl,
                     });
                 // 插件委托与普通内置选号共享轮询，显式选择、亲和命中及等待不消耗位置
                 let admission = match assignment_cursor {
@@ -2623,7 +2633,6 @@ impl CodexCredentialSelector {
                     && !selection_hint
                     && !temporary_overflow
                     && !borrowed_for_turn_state
-                    && !fallback_borrowed_resting
                     && image_primary_to_keep.is_none()
                     && affinity_mode != AccountAffinity::Relaxed
                     && let Some(session_key) = binding_key
@@ -2710,7 +2719,6 @@ impl CodexCredentialSelector {
                 self.record_account_dispatch(account.id(), Instant::now());
                 if !temporary_overflow
                     && !borrowed_for_turn_state
-                    && !fallback_borrowed_resting
                     && !selection_hint
                     && let (Some(key), Some(model_name)) = (binding_key, model.model())
                 {
