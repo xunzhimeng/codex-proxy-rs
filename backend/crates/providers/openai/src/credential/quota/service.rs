@@ -941,6 +941,10 @@ impl CodexCredentialQuotaService {
                 continue;
             }
             self.scheduling.observe(&snapshot);
+            if let Some(previous) = previous.as_ref() {
+                self.scheduling
+                    .observe_early_weekly_reset(previous, &snapshot);
+            }
             return Ok(snapshot);
         }
         Err(CodexCredentialQuotaError::RevisionConflict)

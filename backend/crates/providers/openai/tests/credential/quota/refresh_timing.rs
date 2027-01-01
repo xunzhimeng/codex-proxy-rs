@@ -842,3 +842,276 @@ async fn weekly_quota_paused_account_rechecks_every_two_hours_and_recovers_on_ea
     );
     assert!(!store.account(id).expect("account").quota_paused());
 }
+
+#[tokio::test]
+async fn early_weekly_reset_on_one_account_triggers_catchup_refresh_across_used_accounts() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_canary").await;
+    create_account(&store, "acct_peer_active").await;
+    create_account(&store, "acct_peer_zero").await;
+    create_account_with_enabled(&store, "acct_manual_disabled", false).await;
+
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+    let now_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old_week_reset = now_secs + 4 * 86_400;
+    let new_week_reset = now_secs + 7 * 86_400;
+    let weekly_usage = |used: u32, reset_at: i64| {
+        json!({
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": used,
+                    "reset_at": reset_at,
+                    "limit_window_seconds": 604_800,
+                }
+            }
+        })
+    };
+
+    for (id, used) in [
+        ("acct_canary", 42),
+        ("acct_peer_active", 65),
+        ("acct_peer_zero", 0),
+        ("acct_manual_disabled", 50),
+    ] {
+        mount_usage(&server, weekly_usage(used, old_week_reset)).await;
+        let account = store.account(id).expect("account");
+        service
+            .refresh_account(account.id())
+            .await
+            .expect("seed initial weekly snapshot");
+    }
+
+    server.reset().await;
+    mount_usage(&server, weekly_usage(0, new_week_reset)).await;
+    let now = SystemTime::now();
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("no early reset yet")
+            .updated,
+        0
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+
+    // 任意活跃账号在真实请求响应头中先观测到上游提前重置周额度（42% -> 1%，reset_at 跳到 7 天后）
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let canary = store.account("acct_canary").expect("canary");
+    let headers = vec![
+        ("x-codex-active-limit".to_owned(), "codex".to_owned()),
+        ("x-codex-primary-used-percent".to_owned(), "1".to_owned()),
+        (
+            "x-codex-primary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        ),
+        (
+            "x-codex-primary-reset-at".to_owned(),
+            new_week_reset.to_string(),
+        ),
+    ];
+    assert!(
+        service
+            .synchronize_passive_rate_limits(
+                &canary,
+                &crate::support::quota_header_observations(&headers, SystemTime::now()),
+            )
+            .await
+            .expect("passive early weekly reset")
+    );
+
+    // 下一轮后台同步立即仅跟进刷新其余已启用且周用量非零的账号（跳过已为 0% 与手动禁用账号）
+    let summary = service
+        .synchronize_at(SystemTime::now())
+        .await
+        .expect("catch-up refresh after early weekly reset");
+    assert_eq!(summary.updated, 1);
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1);
+    let auth_header = requests[0]
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok());
+    assert_eq!(auth_header, Some("Bearer token-acct_peer_active"));
+
+    let peer_snapshot = service
+        .read_account(store.account("acct_peer_active").unwrap().id())
+        .await
+        .expect("read peer snapshot")
+        .expect("snapshot");
+    assert_eq!(peer_snapshot.windows()[0].used_percent(), Some(0.0));
+
+    // 已完成跟进刷新后不再重复级联请求
+    assert_eq!(
+        service
+            .synchronize_at(SystemTime::now())
+            .await
+            .expect("no cascade repeat")
+            .updated,
+        0
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+}
+
+#[tokio::test]
+async fn active_used_weekly_account_rechecks_every_four_hours_when_idle_and_wakes_peers_on_reset() {
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_idle_a", "acct_idle_b"] {
+        let mut verified_account = profile(&format!("chatgpt-{id}"));
+        verified_account.access_token_expires_at = Some(Utc::now() + chrono::Duration::hours(24));
+        store
+            .seed_oauth_credential(ImportCodexOAuthCredential {
+                account_id: id.to_owned(),
+                name: id.to_owned(),
+                secret: secret(&format!("token-{id}")),
+                verified_account,
+                next_refresh_at: Some(Utc::now() + chrono::Duration::hours(12)),
+                enabled: true,
+            })
+            .await;
+    }
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+
+    let base_now = SystemTime::now();
+    let now_secs = base_now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old_week_reset = now_secs + 5 * 86_400;
+    let new_week_reset = now_secs + 7 * 86_400;
+    let weekly_usage = |used: u32, reset_at: i64| {
+        json!({
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": used,
+                    "reset_at": reset_at,
+                    "limit_window_seconds": 604_800,
+                }
+            }
+        })
+    };
+
+    // acct_idle_a 比 acct_idle_b 早 30 分钟进入静默，模拟池内错峰空闲探针
+    let acct_a = store.account("acct_idle_a").expect("acct_idle_a");
+    let seeded_a_at = base_now - Duration::from_secs(30 * 60);
+    let seeded_a_headers = vec![
+        ("x-codex-active-limit".to_owned(), "codex".to_owned()),
+        ("x-codex-primary-used-percent".to_owned(), "35".to_owned()),
+        (
+            "x-codex-primary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        ),
+        (
+            "x-codex-primary-reset-at".to_owned(),
+            old_week_reset.to_string(),
+        ),
+    ];
+    assert!(
+        service
+            .synchronize_passive_rate_limits(
+                &acct_a,
+                &crate::support::quota_header_observations(&seeded_a_headers, seeded_a_at),
+            )
+            .await
+            .expect("seed acct_idle_a 30m earlier")
+    );
+
+    mount_usage(&server, weekly_usage(58, old_week_reset)).await;
+    let acct_b = store.account("acct_idle_b").expect("acct_idle_b");
+    service
+        .refresh_account(acct_b.id())
+        .await
+        .expect("seed acct_idle_b");
+    let mut now = SystemTime::now();
+    server.reset().await;
+
+    // 距离 acct_idle_a 观测 3h59m（未满 4 小时）时不发起请求
+    mount_usage(&server, weekly_usage(35, old_week_reset)).await;
+    advance_clock(&mut now, 209 * 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("before 4h idle check")
+            .updated,
+        0
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+
+    // 满 4 小时时仅探针刷新 acct_idle_a；此时上游尚未重置，不触发广播，acct_idle_b（3h30m）不刷新
+    advance_clock(&mut now, 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("4h idle check on acct_idle_a")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    // 再过 30 分钟（acct_idle_b 满 4 小时，acct_idle_a 距上次复核仅 30 分钟），此时上游已提前全局重置
+    mount_usage(&server, weekly_usage(0, new_week_reset)).await;
+    advance_clock(&mut now, 30 * 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("acct_idle_b 4h check catches global reset")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    // 紧接着下一轮 worker tick（无需再等 3.5 小时），acct_idle_a 被跨账号重置波次立即唤醒并同步归零
+    advance_clock(&mut now, 30).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("acct_idle_a wakes immediately on broadcast")
+            .updated,
+        1
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 2);
+    for id in ["acct_idle_a", "acct_idle_b"] {
+        let snap = service
+            .read_account(store.account(id).unwrap().id())
+            .await
+            .expect("read snapshot")
+            .expect("snapshot");
+        assert_eq!(snap.windows()[0].used_percent(), Some(0.0));
+    }
+
+    // 归零后即使继续静默 5 小时也不再产生后台轮询
+    advance_clock(&mut now, 5 * 60 * 60).await;
+    assert_eq!(
+        service
+            .synchronize_at(now)
+            .await
+            .expect("zero usage accounts stay quiet")
+            .updated,
+        0
+    );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 2);
+}

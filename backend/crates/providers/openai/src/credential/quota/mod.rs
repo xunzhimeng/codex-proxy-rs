@@ -82,6 +82,14 @@ const QUOTA_HYDRATION_FAILURE_TTL: Duration = Duration::from_secs(5);
 const PERIODIC_QUOTA_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// 7 天周额度保护暂停（如 7d >= 98%）期间，每 2 小时低频复核一次上游额度，以应对 OpenAI 提前全局重置周额度
 const WEEKLY_PAUSED_EARLY_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
+/// 正常启用且周额度非零的静默账号，每 4 小时低频复核一次上游额度，作为无流量/无暂停号时的提前全局重置探针
+const ACTIVE_WEEKLY_EARLY_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+/// 判定周窗口发生“提前重置”而非自然到期的最小剩余寿命
+const EARLY_WEEKLY_RESET_MIN_REMAINING: Duration = Duration::from_secs(30 * 60);
+/// 周窗口未自然到期时，若新 reset_at 向前跳变至少 1 小时，视为上游提前重锚定周周期
+const EARLY_WEEKLY_RESET_MIN_SHIFT: Duration = Duration::from_secs(60 * 60);
+/// 周窗口未自然到期时，若非零 used_percent 回落至少 2 个百分点（或直接归零），视为上游提前清零周额度
+const EARLY_WEEKLY_RESET_MIN_DROP_PERCENT: f64 = 2.0;
 const QUOTA_RESET_FAST_REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUOTA_RESET_FAST_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const QUOTA_RESET_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);

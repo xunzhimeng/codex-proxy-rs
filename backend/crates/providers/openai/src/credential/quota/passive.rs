@@ -70,16 +70,7 @@ impl CodexCredentialQuotaService {
                     !plan.trim().is_empty() && !plan.trim().eq_ignore_ascii_case("unknown")
                 })
             });
-            let previous = existing
-                .as_ref()
-                .filter(|obs| {
-                    !account.quota_settings().is_empty()
-                        || !obs
-                            .quota
-                            .expose_to_provider()
-                            .contains_key(WEEKLY_PROGRESS_FIELD)
-                })
-                .and_then(quota_snapshot_from_observation);
+            let previous = existing.as_ref().and_then(quota_snapshot_from_observation);
             if !has_quota_facts && existing.is_none() {
                 return Ok(false);
             }
@@ -154,11 +145,14 @@ impl CodexCredentialQuotaService {
                 continue;
             }
             if has_quota_facts {
-                self.scheduling.observe(
-                    &snapshot
-                        .with_observed_at(observed_at)
-                        .with_quota_state(state),
-                );
+                let observed_snapshot = snapshot
+                    .with_observed_at(observed_at)
+                    .with_quota_state(state);
+                self.scheduling.observe(&observed_snapshot);
+                if let Some(previous) = previous.as_ref() {
+                    self.scheduling
+                        .observe_early_weekly_reset(previous, &observed_snapshot);
+                }
             }
             return Ok(true);
         }
